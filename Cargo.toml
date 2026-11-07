@@ -1,0 +1,15 @@
+[package]
+name = "torcular-xfa"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Read-only static XFA packet parsing for Torcular"
+
+[dependencies]
+torcular-syntax = { path = "../torcular-syntax" }
+quick-xml = "0.42"
+
+[lints]
+workspace = true
