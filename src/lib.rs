@@ -207,6 +207,107 @@ impl XfaForm {
     }
 }
 
+/// Which form model owns the document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FormModel {
+    /// The AcroForm widget tree is the model (XFA, if present, is data-only
+    /// or a foreground overlay).
+    AcroForm,
+    /// XFA is the model: the catalog sets `/NeedsRendering` and `/Fields`
+    /// holds no non-signature field.
+    Xfa,
+}
+
+/// Chooses the form model for a document
+/// (pdfium `CPDF_InteractiveForm::NeedConstructAP`/`CountFields`; pdf.js
+/// `annotation.js:213` and `pdf_editor.js:2049`).
+///
+/// XFA owns the form only when the catalog says the document needs rendering
+/// and the AcroForm has no field that a widget tree would have to render.
+/// Signature-only `/Fields` does not keep the widget model alive.
+pub fn form_model(document: &Document) -> FormModel {
+    let Ok(catalog) = document.catalog() else {
+        return FormModel::AcroForm;
+    };
+    let acroform = match catalog.get_deref(b"AcroForm", document) {
+        Ok(Object::Dictionary(dict)) => dict,
+        Ok(Object::Reference(id)) => match document.get_dictionary(*id) {
+            Ok(dict) => dict,
+            Err(_) => return FormModel::AcroForm,
+        },
+        _ => return FormModel::AcroForm,
+    };
+    if acroform.get_deref(b"XFA", document).is_err() {
+        return FormModel::AcroForm;
+    }
+    let needs_rendering = catalog
+        .get(b"NeedsRendering")
+        .map(|object| match object {
+            Object::Boolean(value) => *value,
+            Object::Name(name) => name == b"true",
+            _ => false,
+        })
+        .unwrap_or(false);
+    if !needs_rendering {
+        return FormModel::AcroForm;
+    }
+    let fields = acroform
+        .get_deref(b"Fields", document)
+        .ok()
+        .and_then(|object| object.as_array().ok())
+        .map(|fields| fields.as_slice())
+        .unwrap_or(&[]);
+    if has_non_signature_field(document, fields, None, 0) {
+        FormModel::AcroForm
+    } else {
+        FormModel::Xfa
+    }
+}
+
+fn field_type_of(dict: &Dictionary, inherited: Option<&[u8]>) -> Option<Vec<u8>> {
+    dict.get(b"FT")
+        .ok()
+        .and_then(|object| object.as_name().ok())
+        .map(|name| name.to_vec())
+        .or_else(|| inherited.map(|name| name.to_vec()))
+}
+
+fn has_non_signature_field(
+    document: &Document,
+    fields: &[Object],
+    inherited: Option<&[u8]>,
+    depth: usize,
+) -> bool {
+    if depth > 32 {
+        return true;
+    }
+    for field in fields {
+        let dict = match field {
+            Object::Reference(id) => match document.get_dictionary(*id) {
+                Ok(dict) => dict,
+                Err(_) => continue,
+            },
+            Object::Dictionary(dict) => dict,
+            _ => continue,
+        };
+        let field_type = field_type_of(dict, inherited);
+        if let Some(field_type) = field_type.as_deref() {
+            if field_type != b"Sig" {
+                return true;
+            }
+        } else if dict.has(b"T") && dict.get(b"Kids").is_err() {
+            // A nameless terminal node is not a signature field.
+            return true;
+        }
+        if let Ok(kids) = dict.get_deref(b"Kids", document).and_then(Object::as_array) {
+            if has_non_signature_field(document, kids, field_type.as_deref(), depth + 1) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn packet_pairs(document: &Document, items: &[Object]) -> Result<Vec<XfaPacket>, XfaError> {
     if !items.len().is_multiple_of(2) {
         return Err(XfaError::Malformed(format!(
@@ -814,5 +915,78 @@ mod tests {
             XfaForm::from_document(&document),
             Err(XfaError::Malformed(_))
         ));
+    }
+
+    fn xfa_model_document(fields: Vec<Object>, needs_rendering: bool) -> Document {
+        let mut document = xfa_document(Object::Array(vec![
+            Object::string_literal(b"template".to_vec()),
+            packet_stream("<template/>"),
+        ]));
+        document
+            .catalog_mut()
+            .unwrap()
+            .set("NeedsRendering", Object::Boolean(needs_rendering));
+        let acroform_id = document
+            .catalog()
+            .unwrap()
+            .get(b"AcroForm")
+            .unwrap()
+            .as_reference()
+            .unwrap();
+        document
+            .get_dictionary_mut(acroform_id)
+            .unwrap()
+            .set("Fields", Object::Array(fields));
+        document
+    }
+
+    #[test]
+    fn xfa_model_requires_needs_rendering_and_no_value_fields() {
+        let signature = Object::Dictionary(dictionary! {
+            "FT" => "Sig",
+            "T" => Object::string_literal(b"signature".to_vec()),
+        });
+        let text = Object::Dictionary(dictionary! {
+            "FT" => "Tx",
+            "T" => Object::string_literal(b"name".to_vec()),
+        });
+        assert_eq!(
+            form_model(&xfa_model_document(vec![signature.clone()], true)),
+            FormModel::Xfa
+        );
+        assert_eq!(
+            form_model(&xfa_model_document(vec![signature], false)),
+            FormModel::AcroForm
+        );
+        assert_eq!(
+            form_model(&xfa_model_document(vec![text], true)),
+            FormModel::AcroForm
+        );
+        assert_eq!(
+            form_model(&xfa_model_document(Vec::new(), true)),
+            FormModel::Xfa
+        );
+        // No /XFA at all: the widget tree is always the model.
+        let mut plain = Document::new();
+        let pages_id = plain.new_object_id();
+        let acroform_id = plain.add_object(dictionary! {
+            "Fields" => Vec::<Object>::new(),
+        });
+        plain.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => Vec::<Object>::new(),
+                "Count" => 0,
+            }),
+        );
+        let catalog_id = plain.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+            "AcroForm" => Object::Reference(acroform_id),
+            "NeedsRendering" => true,
+        });
+        plain.trailer.set("Root", catalog_id);
+        assert_eq!(form_model(&plain), FormModel::AcroForm);
     }
 }
