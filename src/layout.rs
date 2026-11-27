@@ -653,11 +653,16 @@ impl<'a> Builder<'a> {
             let mut item = XfaItem::border(&name, rect);
             item.edge = Some(style);
             item.edge_thickness = thickness;
-            item.fill = explicit_fill.or(if is_widget && !caption_inside {
-                Some(DEFAULT_WIDGET_FILL)
-            } else {
-                None
-            });
+            // The goldens leave a check box white; every editable field is
+            // filled.  pdfium's theme uses white for both, so this only
+            // affects the check box and follows the golden.
+            item.fill = explicit_fill.or(
+                if is_widget && !caption_inside && ui.as_deref() != Some("checkButton") {
+                    Some(DEFAULT_WIDGET_FILL)
+                } else {
+                    None
+                },
+            );
             item.ui = ui.clone();
             self.items.push(item);
         }
@@ -1322,6 +1327,8 @@ mod tests {
         let border = &page.items[0];
         assert!((border.rect.width() - 10.0).abs() < 0.01);
         assert!((border.rect.height() - 10.0).abs() < 0.01);
+        // A check box stays white; the goldens fill only editable fields.
+        assert_eq!(border.fill, None);
         // Field x is 171pt, margin 1mm -> 173.835; y is 180 + 4 (centred).
         assert!((border.rect.left - 173.835).abs() < 0.01);
         assert!((border.rect.top - 608.0).abs() < 0.01);
