@@ -5,18 +5,23 @@
 //! name/stream pairs or a single XDP stream), splits a single XDP stream into
 //! its top-level packets, and exposes static data values.
 //!
-//! It deliberately does **not** lay out or render XFA.  Rendering keeps using
-//! the AcroForm widget appearances; a document that carries only XFA and no
-//! widget appearances reports no page marks, and that is a recorded scope
-//! boundary rather than a silent failure.  Dynamic XFA scripts are the R6
-//! sandbox's concern when both features are enabled.
+//! The `layout` module turns the `template` packet into page-space boxes and
+//! single-line text runs for the absolute-positioned subset the checked-in
+//! corpus uses: page areas, fields, draws, captions, margins, borders and
+//! values.  It does not execute FormCalc/JavaScript, format locale values,
+//! generate barcodes or lay out tables; those cases are reported as warnings.
+//! Painting the result into `LayoutPage`/`DisplayList` is still a separate
+//! step, so rendering keeps using the AcroForm widget appearances for now.
+//! A document that carries only XFA and no widget appearances reports no page
+//! marks, and that is a recorded scope boundary rather than a silent failure.
 //!
-//! Scope (2026-11-08): packet container, packet lookup, XDP splitting,
-//! `datasets`/XFDF value extraction, `dynamicRender` classification.  Build
-//! the XFA template into the layout tree only behind an explicit later
-//! decision.
+//! Scope (2026-11-08, extended 2026-11-27): packet container, packet lookup,
+//! XDP splitting, `datasets`/XFDF value extraction, `dynamicRender`
+//! classification, and absolute-position template layout.
 
 use std::fmt;
+
+pub mod layout;
 
 use quick_xml::events::Event;
 use quick_xml::reader::Reader;

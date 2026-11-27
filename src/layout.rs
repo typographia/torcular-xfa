@@ -1,0 +1,1331 @@
+//! XFA template layout (spike).
+//!
+//! This module turns the template packet into page-space boxes and text
+//! anchors.  It covers the subset the checked-in XFA corpus actually uses:
+//! absolute-positioned fields and draws, captions with a reserve, margins,
+//! borders/fills, and the page-area selection needed to pick one page.
+//!
+//! It does **not** run FormCalc/JavaScript, flow subforms that lack
+//! coordinates, format locale values, generate barcodes, or lay out tables.
+//! Those are reported as warnings instead of being silently dropped.
+//!
+//! Coordinates inside the template are top-left, y down.  XfaLayoutPage
+//! exposes PDF user space (bottom-left, y up, points), so a painter can push
+//! the boxes straight into a display list.
+
+use quick_xml::events::Event;
+use quick_xml::reader::Reader;
+use quick_xml::XmlVersion;
+
+use crate::{XfaError, XfaForm};
+
+/// XFA default font size (cxfa_font.cpp:40, GetFontSize falls back to 10).
+pub const DEFAULT_FONT_SIZE: f64 = 10.0;
+/// XFA default edge thickness (cxfa_edge.cpp:28).
+pub const DEFAULT_EDGE_THICKNESS: f64 = 0.5;
+/// Acrobat's default field background.  The checked-in goldens paint an
+/// unfilled widget with #F1F4FF; pdfium's own XFA theme uses white
+/// (cfwl_edittp.cpp:49), so this value follows the golden (the content
+/// reference for XFA), not pdfium.
+pub const DEFAULT_WIDGET_FILL: [u8; 4] = [0xF1, 0xF4, 0xFF, 0xFF];
+/// CXFA_Node::GetLineHeight uses font size * 1.2 (cxfa_node.cpp:2430).
+pub const LINE_HEIGHT_FACTOR: f64 = 1.2;
+/// Baseline offset inside the line box.  pdfium uses the resolved font's
+/// ascent (CFDE_TextOut); without font metrics this is a placeholder that
+/// must be replaced by the painter's font.
+pub const ASCENT_FACTOR: f64 = 0.8;
+
+/// A rectangle in PDF user space: bottom-left origin, y up, points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct XfaBox {
+    pub left: f64,
+    pub bottom: f64,
+    pub right: f64,
+    pub top: f64,
+}
+
+impl XfaBox {
+    pub fn width(self) -> f64 {
+        self.right - self.left
+    }
+
+    pub fn height(self) -> f64 {
+        self.top - self.bottom
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XfaItemKind {
+    Border,
+    Text,
+    Barcode,
+    Image,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XfaTextAlign {
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XfaVerticalAlign {
+    Top,
+    Middle,
+    Bottom,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XfaEdgeStyle {
+    Solid,
+    Lowered,
+    Raised,
+    Etched,
+    Engraved,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct XfaFont {
+    pub family: String,
+    pub size: f64,
+    pub bold: bool,
+    pub italic: bool,
+    pub color: [u8; 4],
+}
+
+impl Default for XfaFont {
+    fn default() -> Self {
+        Self {
+            family: String::new(),
+            size: DEFAULT_FONT_SIZE,
+            bold: false,
+            italic: false,
+            color: [0, 0, 0, 0xFF],
+        }
+    }
+}
+
+/// One positioned text run.  origin_x/baseline are in PDF user space;
+/// baseline is the y coordinate a painter passes to a text shaper.
+#[derive(Clone, Debug, PartialEq)]
+pub struct XfaTextRun {
+    /// caption, value or draw; useful for diffing against goldens.
+    pub role: &'static str,
+    pub text: String,
+    pub rect: XfaBox,
+    pub origin_x: f64,
+    pub baseline: f64,
+    pub font: XfaFont,
+    pub align: XfaTextAlign,
+    pub valign: XfaVerticalAlign,
+    /// font size * 1.2, the XFA line step.
+    pub line_height: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct XfaItem {
+    pub kind: XfaItemKind,
+    pub name: String,
+    /// Widget/border box in PDF user space.
+    pub rect: XfaBox,
+    pub fill: Option<[u8; 4]>,
+    pub edge: Option<XfaEdgeStyle>,
+    pub edge_thickness: f64,
+    pub ui: Option<String>,
+    pub bind: Option<String>,
+    pub text: Option<XfaTextRun>,
+}
+
+impl XfaItem {
+    fn border(name: &str, rect: XfaBox) -> Self {
+        Self {
+            kind: XfaItemKind::Border,
+            name: name.to_string(),
+            rect,
+            fill: None,
+            edge: Some(XfaEdgeStyle::Solid),
+            edge_thickness: DEFAULT_EDGE_THICKNESS,
+            ui: None,
+            bind: None,
+            text: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct XfaLayoutPage {
+    pub page_number: u32,
+    pub page_count: u32,
+    pub width: f64,
+    pub height: f64,
+    pub page_area: String,
+    pub items: Vec<XfaItem>,
+    pub warnings: Vec<String>,
+}
+
+/// Measures a single line of text.  The spike uses an average-width
+/// approximation; a painter should pass the real shaper.
+pub trait TextMeasure {
+    fn width(&self, text: &str, font: &XfaFont) -> f64;
+}
+
+/// Approximate width: 0.5 em per character.  Only used for centre/right
+/// alignment in the standalone spike; never for left-aligned runs (the
+/// origin is then independent of the font).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ApproxMeasure;
+
+impl TextMeasure for ApproxMeasure {
+    fn width(&self, text: &str, font: &XfaFont) -> f64 {
+        text.chars().count() as f64 * font.size * 0.5
+    }
+}
+
+/// Lays out page 1 of a single-page form.
+pub fn layout(form: &XfaForm) -> Result<XfaLayoutPage, XfaError> {
+    layout_page(form, 1, 1, &ApproxMeasure)
+}
+
+/// Lays out one page.  page_number is 1-based; page_count is the number
+/// of pages the XFA page set resolves to for this document.
+pub fn layout_page(
+    form: &XfaForm,
+    page_number: u32,
+    page_count: u32,
+    measure: &dyn TextMeasure,
+) -> Result<XfaLayoutPage, XfaError> {
+    let template = form
+        .packet("template")
+        .ok_or_else(|| XfaError::Malformed("no template packet".to_string()))?;
+    let root = parse_xml(template)?;
+    let mut builder = Builder {
+        page_height: 792.0,
+        page_width: 612.0,
+        items: Vec::new(),
+        warnings: Vec::new(),
+        page_area: String::new(),
+        measure,
+    };
+    builder.run(&root, page_number.max(1), page_count.max(1))?;
+    Ok(XfaLayoutPage {
+        page_number: page_number.max(1),
+        page_count: page_count.max(1),
+        width: builder.page_width,
+        height: builder.page_height,
+        page_area: builder.page_area,
+        items: builder.items,
+        warnings: builder.warnings,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// XML tree
+
+#[derive(Clone, Debug)]
+struct El {
+    name: String,
+    attrs: Vec<(String, String)>,
+    text: String,
+    children: Vec<El>,
+}
+
+impl El {
+    fn attr(&self, name: &str) -> Option<&str> {
+        self.attrs
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn child(&self, name: &str) -> Option<&El> {
+        self.children.iter().find(|child| child.name == name)
+    }
+
+    fn kids<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a El> + 'a {
+        self.children.iter().filter(move |child| child.name == name)
+    }
+
+    /// First descendant with name, breadth-limited to keep the walk cheap.
+    fn find(&self, name: &str, depth: usize) -> Option<&El> {
+        if self.name == name {
+            return Some(self);
+        }
+        if depth == 0 {
+            return None;
+        }
+        for child in &self.children {
+            if let Some(found) = child.find(name, depth - 1) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    fn all_text(&self) -> String {
+        let mut out = self.text.clone();
+        for child in &self.children {
+            out.push_str(&child.all_text());
+        }
+        out
+    }
+}
+
+fn local_name(name: &str) -> String {
+    name.to_string()
+}
+
+fn element_attrs(event: &quick_xml::events::BytesStart<'_>) -> Vec<(String, String)> {
+    event
+        .attributes()
+        .flatten()
+        .filter_map(|attribute| {
+            let key = local_name(attribute.key.local_name().into_inner());
+            let value = attribute
+                .normalized_value(XmlVersion::Explicit1_0)
+                .ok()?
+                .into_owned();
+            Some((key, value))
+        })
+        .collect()
+}
+
+fn parse_xml(xml: &str) -> Result<El, XfaError> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut stack: Vec<El> = Vec::new();
+    let mut root: Option<El> = None;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(event)) => stack.push(El {
+                name: local_name(event.local_name().into_inner()),
+                attrs: element_attrs(&event),
+                text: String::new(),
+                children: Vec::new(),
+            }),
+            Ok(Event::Empty(event)) => {
+                let el = El {
+                    name: local_name(event.local_name().into_inner()),
+                    attrs: element_attrs(&event),
+                    text: String::new(),
+                    children: Vec::new(),
+                };
+                if let Some(parent) = stack.last_mut() {
+                    parent.children.push(el);
+                } else if root.is_none() {
+                    root = Some(el);
+                }
+            }
+            Ok(Event::Text(text)) => {
+                if let Some(current) = stack.last_mut() {
+                    current.text.push_str(text.into_inner().as_ref());
+                }
+            }
+            Ok(Event::CData(text)) => {
+                if let Some(current) = stack.last_mut() {
+                    current.text.push_str(text.into_inner().as_ref());
+                }
+            }
+            Ok(Event::End(_)) => {
+                if let Some(el) = stack.pop() {
+                    if let Some(parent) = stack.last_mut() {
+                        parent.children.push(el);
+                    } else if root.is_none() {
+                        root = Some(el);
+                    }
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(error) => {
+                return Err(XfaError::Malformed(format!("template XML: {error}")));
+            }
+            _ => {}
+        }
+    }
+    root.ok_or_else(|| XfaError::Malformed("empty template packet".to_string()))
+}
+
+// ---------------------------------------------------------------------------
+// Units and colours
+
+fn parse_measure(value: &str) -> Option<f64> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let split = value
+        .find(|ch: char| ch.is_ascii_alphabetic())
+        .unwrap_or(value.len());
+    let (number, unit) = value.split_at(split);
+    let number: f64 = number.trim().parse().ok()?;
+    match unit.trim() {
+        "" | "pt" => Some(number),
+        "in" => Some(number * 72.0),
+        "mm" => Some(number * 72.0 / 25.4),
+        "cm" => Some(number * 72.0 / 2.54),
+        "px" => Some(number * 0.75),
+        "pc" => Some(number * 12.0),
+        _ => None,
+    }
+}
+
+fn measure_attr(el: &El, name: &str) -> Option<f64> {
+    el.attr(name).and_then(parse_measure)
+}
+
+fn parse_color(value: &str) -> Option<[u8; 4]> {
+    let value = value.trim();
+    if let Some(hex) = value.strip_prefix('#') {
+        return parse_hex_color(hex);
+    }
+    if value.contains(',') {
+        let parts: Vec<&str> = value.split(',').map(str::trim).collect();
+        if parts.len() == 3 {
+            let r = parts[0].parse().ok()?;
+            let g = parts[1].parse().ok()?;
+            let b = parts[2].parse().ok()?;
+            return Some([r, g, b, 0xFF]);
+        }
+    }
+    parse_hex_color(value)
+}
+
+fn parse_hex_color(value: &str) -> Option<[u8; 4]> {
+    if value.len() == 6 {
+        let r = u8::from_str_radix(&value[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&value[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&value[4..6], 16).ok()?;
+        return Some([r, g, b, 0xFF]);
+    }
+    if value.len() == 8 {
+        let a = u8::from_str_radix(&value[0..2], 16).ok()?;
+        let r = u8::from_str_radix(&value[2..4], 16).ok()?;
+        let g = u8::from_str_radix(&value[4..6], 16).ok()?;
+        let b = u8::from_str_radix(&value[6..8], 16).ok()?;
+        return Some([r, g, b, a]);
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Layout
+
+/// Top-left rectangle used while walking the template.
+#[derive(Clone, Copy, Debug)]
+struct Tr {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+impl Tr {
+    fn deflate(self, left: f64, top: f64, right: f64, bottom: f64) -> Self {
+        Self {
+            x: self.x + left,
+            y: self.y + top,
+            w: (self.w - left - right).max(0.0),
+            h: (self.h - top - bottom).max(0.0),
+        }
+    }
+}
+
+struct TextMeta<'a> {
+    role: &'static str,
+    align: &'a str,
+    valign: &'a str,
+}
+
+struct Builder<'a> {
+    page_width: f64,
+    page_height: f64,
+    items: Vec<XfaItem>,
+    warnings: Vec<String>,
+    page_area: String,
+    measure: &'a dyn TextMeasure,
+}
+
+impl<'a> Builder<'a> {
+    fn run(&mut self, template: &El, page_number: u32, page_count: u32) -> Result<(), XfaError> {
+        let page_set = template
+            .find("pageSet", 4)
+            .ok_or_else(|| XfaError::Malformed("template has no pageSet".to_string()))?;
+        let areas: Vec<&El> = page_set.kids("pageArea").collect();
+        if areas.is_empty() {
+            return Err(XfaError::Malformed("pageSet has no pageArea".to_string()));
+        }
+        let area = select_page_area(&areas, page_number, page_count)
+            .ok_or_else(|| XfaError::Malformed("no pageArea for page 1".to_string()))?;
+
+        let medium = area.child("medium");
+        let short = medium
+            .and_then(|m| measure_attr(m, "short"))
+            .unwrap_or(612.0);
+        let long = medium
+            .and_then(|m| measure_attr(m, "long"))
+            .unwrap_or(792.0);
+        let content = area.child("contentArea");
+        let cx = content.and_then(|c| measure_attr(c, "x")).unwrap_or(0.0);
+        let cy = content.and_then(|c| measure_attr(c, "y")).unwrap_or(0.0);
+        let cw = content.and_then(|c| measure_attr(c, "w")).unwrap_or(short);
+        let ch = content.and_then(|c| measure_attr(c, "h")).unwrap_or(long);
+
+        self.page_width = short;
+        self.page_height = long;
+        self.page_area = area.attr("name").unwrap_or("").to_string();
+
+        // The body subform is the one that does not own the pageSet.
+        let body = template
+            .find("subform", 3)
+            .and_then(|form1| {
+                form1
+                    .kids("subform")
+                    .find(|candidate| candidate.child("pageSet").is_none())
+            })
+            .or_else(|| template.find("subform", 3));
+        let Some(body) = body else {
+            return Err(XfaError::Malformed(
+                "template has no body subform".to_string(),
+            ));
+        };
+
+        let body_area = Tr {
+            x: cx,
+            y: cy,
+            w: cw,
+            h: ch,
+        };
+        if body.find("script", 12).is_some() || template.find("script", 12).is_some() {
+            self.warn("template contains scripts; FormCalc/JavaScript is not executed".to_string());
+        }
+        if count_layout(template, "table") > 0 {
+            self.warn("table layout is not implemented; positions are approximate".to_string());
+        }
+        if areas.len() > 1 {
+            self.warn(format!(
+                "{} page areas; page {} selected by pagePosition only",
+                areas.len(),
+                page_number
+            ));
+        }
+        self.walk_container(body, body_area);
+        Ok(())
+    }
+
+    fn warn(&mut self, message: String) {
+        if !self.warnings.contains(&message) {
+            self.warnings.push(message);
+        }
+    }
+
+    fn walk_container(&mut self, container: &El, area: Tr) {
+        let mut cursor_y = area.y;
+        for child in &container.children {
+            match child.name.as_str() {
+                "field" | "draw" | "subform" | "exclGroup" => {}
+                _ => continue,
+            }
+            let explicit_x = measure_attr(child, "x");
+            let explicit_y = measure_attr(child, "y");
+            let x = explicit_x.map(|v| area.x + v).unwrap_or(area.x);
+            let y = explicit_y.map(|v| area.y + v).unwrap_or(cursor_y);
+            let w = measure_attr(child, "w").unwrap_or(area.w);
+            let h = measure_attr(child, "h").unwrap_or(0.0);
+            let pos = Tr { x, y, w, h };
+            if child.name == "subform" || child.name == "exclGroup" {
+                let inner = if h > 0.0 {
+                    pos
+                } else {
+                    Tr {
+                        h: (area.h - (y - area.y)).max(0.0),
+                        ..pos
+                    }
+                };
+                self.walk_container(child, inner);
+                if explicit_y.is_none() {
+                    cursor_y = y + h.max(0.0);
+                }
+            } else {
+                self.layout_leaf(child, pos);
+                if explicit_y.is_none() {
+                    cursor_y = y + h;
+                }
+            }
+        }
+    }
+
+    fn layout_leaf(&mut self, node: &El, pos: Tr) {
+        let name = node.attr("name").unwrap_or("").to_string();
+        let ui = ui_kind(node);
+        let margin = node.child("margin");
+        let inset = |side: &str| margin.and_then(|m| measure_attr(m, side)).unwrap_or(0.0);
+        let margin_box = pos.deflate(
+            inset("leftInset"),
+            inset("topInset"),
+            inset("rightInset"),
+            inset("bottomInset"),
+        );
+
+        let border = node
+            .child("border")
+            .or_else(|| node.child("ui").and_then(|ui| ui.find("border", 2)));
+        let (edge, thickness) = border_style(border);
+        let explicit_fill = border
+            .and_then(|b| b.child("fill"))
+            .and_then(|f| f.child("color"))
+            .and_then(|c| c.attr("value"))
+            .and_then(parse_color);
+        let is_widget = ui.as_deref().is_some_and(|kind| {
+            matches!(
+                kind,
+                "textEdit"
+                    | "dateTimeEdit"
+                    | "numericEdit"
+                    | "passwordEdit"
+                    | "choiceList"
+                    | "checkButton"
+                    | "barcode"
+                    | "button"
+                    | "imageEdit"
+            )
+        });
+
+        if let Some(value) = node.child("value") {
+            if value.child("date").is_some()
+                || value.child("time").is_some()
+                || value.child("dateTime").is_some()
+            {
+                self.warn(
+                    "date/time locale formatting is not implemented; raw value shown".to_string(),
+                );
+            }
+            if value.child("exData").is_some() {
+                self.warn("rich text exData is flattened to plain text".to_string());
+            }
+        }
+
+        let caption = node.child("caption");
+        let placement = caption
+            .and_then(|c| c.attr("placement"))
+            .unwrap_or("left")
+            .to_string();
+
+        // A button's caption is painted inside the widget; it is not an
+        // adjacent reserve.
+        let caption_inside = ui.as_deref() == Some("button");
+        let (caption_box, mut content_box, _reserve) = if caption_inside {
+            (None, margin_box, 0.0)
+        } else {
+            caption_geometry(caption, node, pos, &placement, self.measure)
+        };
+
+        // A check button's widget is a square of the ui size, aligned inside
+        // the content area (cxfa_ffcheckbutton.cpp:104-160).
+        if ui.as_deref() == Some("checkButton") {
+            let size = node
+                .child("ui")
+                .and_then(|ui| ui.child("checkButton"))
+                .and_then(|cb| measure_attr(cb, "size"))
+                .unwrap_or(10.0);
+            let para = node.child("para");
+            let align = para.and_then(|p| p.attr("hAlign")).unwrap_or("left");
+            let valign = para.and_then(|p| p.attr("vAlign")).unwrap_or("top");
+            let left = match align {
+                "center" => content_box.x + (content_box.w - size) / 2.0,
+                "right" => content_box.x + content_box.w - size,
+                _ => content_box.x,
+            };
+            let top = match valign {
+                "middle" => content_box.y + (content_box.h - size) / 2.0,
+                "bottom" => content_box.y + content_box.h - size,
+                _ => content_box.y,
+            };
+            content_box = Tr {
+                x: left,
+                y: top,
+                w: size,
+                h: size,
+            };
+        }
+
+        if let Some(style) = edge {
+            let rect = to_pdf(content_box, self.page_height);
+            let mut item = XfaItem::border(&name, rect);
+            item.edge = Some(style);
+            item.edge_thickness = thickness;
+            item.fill = explicit_fill.or(if is_widget && !caption_inside {
+                Some(DEFAULT_WIDGET_FILL)
+            } else {
+                None
+            });
+            item.ui = ui.clone();
+            self.items.push(item);
+        }
+
+        if caption_inside {
+            // Button: caption text is centred in the widget.
+            if let Some(text) = caption.and_then(caption_text) {
+                let font = caption_font(caption, node);
+                let para = caption
+                    .and_then(|c| c.child("para"))
+                    .or_else(|| node.child("para"));
+                let align = para.and_then(|p| p.attr("hAlign")).unwrap_or("center");
+                let valign = para.and_then(|p| p.attr("vAlign")).unwrap_or("middle");
+                let run = self.text_run(
+                    TextMeta {
+                        role: "caption",
+                        align,
+                        valign,
+                    },
+                    &text,
+                    content_box,
+                    &font,
+                    para,
+                );
+                self.items.push(XfaItem {
+                    kind: XfaItemKind::Text,
+                    name: name.clone(),
+                    rect: run.rect,
+                    fill: None,
+                    edge: None,
+                    edge_thickness: 0.0,
+                    ui: ui.clone(),
+                    bind: None,
+                    text: Some(run),
+                });
+            }
+            return;
+        }
+
+        if let Some(caption_box) = caption_box {
+            if let Some(text) = caption.and_then(caption_text) {
+                let font = caption_font(caption, node);
+                let para = caption.and_then(|c| c.child("para"));
+                let align = para.and_then(|p| p.attr("hAlign")).unwrap_or("left");
+                let valign = para.and_then(|p| p.attr("vAlign")).unwrap_or("top");
+                let caption_margin = caption.and_then(|c| c.child("margin"));
+                let boxed = deflate_by(caption_box, caption_margin);
+                let run = self.text_run(
+                    TextMeta {
+                        role: "caption",
+                        align,
+                        valign,
+                    },
+                    &text,
+                    boxed,
+                    &font,
+                    para,
+                );
+                self.items.push(XfaItem {
+                    kind: XfaItemKind::Text,
+                    name: name.clone(),
+                    rect: run.rect,
+                    fill: None,
+                    edge: None,
+                    edge_thickness: 0.0,
+                    ui: ui.clone(),
+                    bind: None,
+                    text: Some(run),
+                });
+            }
+        }
+
+        if node.name == "draw" {
+            if let Some(value) = resolve_value(node) {
+                if !value.is_empty() {
+                    let font = node_font(node);
+                    let para = node.child("para");
+                    let align = para.and_then(|p| p.attr("hAlign")).unwrap_or("left");
+                    let valign = para.and_then(|p| p.attr("vAlign")).unwrap_or("top");
+                    let run = self.text_run(
+                        TextMeta {
+                            role: "draw",
+                            align,
+                            valign,
+                        },
+                        &value,
+                        margin_box,
+                        &font,
+                        para,
+                    );
+                    self.items.push(XfaItem {
+                        kind: XfaItemKind::Text,
+                        name: name.clone(),
+                        rect: run.rect,
+                        fill: None,
+                        edge: None,
+                        edge_thickness: 0.0,
+                        ui: ui.clone(),
+                        bind: None,
+                        text: Some(run),
+                    });
+                }
+            }
+            return;
+        }
+
+        if ui.as_deref() == Some("barcode") {
+            self.warn("barcode generation is not implemented; marker emitted".to_string());
+            let item = XfaItem {
+                kind: XfaItemKind::Barcode,
+                name: name.clone(),
+                rect: to_pdf(content_box, self.page_height),
+                fill: explicit_fill,
+                edge,
+                edge_thickness: thickness,
+                ui: ui.clone(),
+                bind: node
+                    .child("bind")
+                    .and_then(|b| b.attr("match"))
+                    .map(str::to_string),
+                text: None,
+            };
+            self.items.push(item);
+            return;
+        }
+
+        // Editable widget value text.
+        if is_widget {
+            if let Some(value) = resolve_value(node) {
+                if !value.is_empty() {
+                    let font = node_font(node);
+                    let para = node.child("para");
+                    let align = para.and_then(|p| p.attr("hAlign")).unwrap_or("left");
+                    let valign = para.and_then(|p| p.attr("vAlign")).unwrap_or("top");
+                    // The FWL edit control deflates its engine rect by the
+                    // UI margin (the edge thickness when the ui margin is
+                    // absent), cxfa_node.cpp:3171.
+                    let text_box = content_box.deflate(thickness, thickness, thickness, thickness);
+                    if ui.as_deref() != Some("checkButton") {
+                        let run = self.text_run(
+                            TextMeta {
+                                role: "value",
+                                align,
+                                valign,
+                            },
+                            &value,
+                            text_box,
+                            &font,
+                            para,
+                        );
+                        self.items.push(XfaItem {
+                            kind: XfaItemKind::Text,
+                            name: name.clone(),
+                            rect: run.rect,
+                            fill: None,
+                            edge: None,
+                            edge_thickness: 0.0,
+                            ui: ui.clone(),
+                            bind: node
+                                .child("bind")
+                                .and_then(|b| b.attr("match"))
+                                .map(str::to_string),
+                            text: Some(run),
+                        });
+                    }
+                }
+            }
+            if ui.as_deref() == Some("checkButton") {
+                // XFA paints a check/cross mark for the on state.
+                let checked = node
+                    .child("value")
+                    .and_then(|v| v.child("integer"))
+                    .and_then(|i| i.text.trim().parse::<i64>().ok())
+                    .is_some_and(|value| value == 1);
+                if checked {
+                    self.warn("check-mark raster is not implemented; marker emitted".to_string());
+                    let mut item = XfaItem::border(&name, to_pdf(content_box, self.page_height));
+                    item.edge = Some(XfaEdgeStyle::Solid);
+                    item.edge_thickness = 1.5;
+                    item.fill = None;
+                    item.ui = Some("checkMark".to_string());
+                    self.items.push(item);
+                }
+            }
+            return;
+        }
+
+        // draw: static text and (later) line/rectangle graphics.
+        if let Some(value) = resolve_value(node) {
+            if !value.is_empty() {
+                let font = node_font(node);
+                let para = node.child("para");
+                let align = para.and_then(|p| p.attr("hAlign")).unwrap_or("left");
+                let valign = para.and_then(|p| p.attr("vAlign")).unwrap_or("top");
+                let run = self.text_run(
+                    TextMeta {
+                        role: "draw",
+                        align,
+                        valign,
+                    },
+                    &value,
+                    margin_box,
+                    &font,
+                    para,
+                );
+                self.items.push(XfaItem {
+                    kind: XfaItemKind::Text,
+                    name: name.clone(),
+                    rect: run.rect,
+                    fill: None,
+                    edge: None,
+                    edge_thickness: 0.0,
+                    ui: ui.clone(),
+                    bind: None,
+                    text: Some(run),
+                });
+            }
+        }
+    }
+
+    fn text_run(
+        &mut self,
+        meta: TextMeta<'_>,
+        text: &str,
+        rect: Tr,
+        font: &XfaFont,
+        para: Option<&El>,
+    ) -> XfaTextRun {
+        let TextMeta {
+            role,
+            align,
+            valign,
+        } = meta;
+        let line_height = (font.size * LINE_HEIGHT_FACTOR).max(font.size);
+        let block_height = font.size;
+        let top = match valign {
+            "middle" => rect.y + (rect.h - block_height) / 2.0,
+            "bottom" => rect.y + rect.h - block_height,
+            _ => rect.y,
+        };
+        let margin_left = para
+            .and_then(|p| measure_attr(p, "marginLeft"))
+            .unwrap_or(0.0);
+        let margin_right = para
+            .and_then(|p| measure_attr(p, "marginRight"))
+            .unwrap_or(0.0);
+        let indent = para
+            .and_then(|p| measure_attr(p, "textIndent"))
+            .unwrap_or(0.0);
+        let available = (rect.w - margin_left - margin_right).max(0.0);
+        let width = self.measure.width(text, font).min(available);
+        let align = match align {
+            "center" => XfaTextAlign::Center,
+            "right" => XfaTextAlign::Right,
+            "justify" => XfaTextAlign::Left,
+            _ => XfaTextAlign::Left,
+        };
+        let origin_x = rect.x
+            + margin_left
+            + indent
+            + match align {
+                XfaTextAlign::Left => 0.0,
+                XfaTextAlign::Center => (available - width) / 2.0,
+                XfaTextAlign::Right => available - width,
+            };
+        let baseline_top = top + font.size * ASCENT_FACTOR;
+        let text_rect = Tr {
+            x: rect.x,
+            y: top,
+            w: available,
+            h: block_height,
+        };
+        XfaTextRun {
+            role,
+            text: text.to_string(),
+            rect: to_pdf(text_rect, self.page_height),
+            origin_x,
+            baseline: self.page_height - baseline_top,
+            font: font.clone(),
+            align,
+            valign: match valign {
+                "middle" => XfaVerticalAlign::Middle,
+                "bottom" => XfaVerticalAlign::Bottom,
+                _ => XfaVerticalAlign::Top,
+            },
+            line_height,
+        }
+    }
+}
+
+fn ui_kind(node: &El) -> Option<String> {
+    let ui = node.child("ui")?;
+    ui.children.first().map(|child| child.name.clone())
+}
+
+fn border_style(border: Option<&El>) -> (Option<XfaEdgeStyle>, f64) {
+    let Some(border) = border else {
+        return (None, DEFAULT_EDGE_THICKNESS);
+    };
+    let Some(edge) = border.child("edge") else {
+        return (None, DEFAULT_EDGE_THICKNESS);
+    };
+    if edge.attr("presence") == Some("hidden") {
+        return (None, DEFAULT_EDGE_THICKNESS);
+    }
+    let thickness = measure_attr(edge, "thickness").unwrap_or(DEFAULT_EDGE_THICKNESS);
+    let style = match edge.attr("stroke").unwrap_or("solid") {
+        "lowered" => XfaEdgeStyle::Lowered,
+        "raised" => XfaEdgeStyle::Raised,
+        "etched" => XfaEdgeStyle::Etched,
+        "engraved" => XfaEdgeStyle::Engraved,
+        _ => XfaEdgeStyle::Solid,
+    };
+    (Some(style), thickness)
+}
+
+fn caption_text(caption: &El) -> Option<String> {
+    caption
+        .child("value")
+        .and_then(|value| {
+            value
+                .child("text")
+                .map(|text| text.all_text())
+                .or_else(|| value.child("exData").map(|data| data.all_text()))
+        })
+        .map(|text| unescape(&text))
+        .filter(|text| !text.is_empty())
+}
+
+fn node_font(node: &El) -> XfaFont {
+    font_from(node.child("font"))
+}
+
+fn caption_font(caption: Option<&El>, node: &El) -> XfaFont {
+    let from_caption = caption
+        .and_then(|c| c.child("font"))
+        .map(|f| font_from(Some(f)));
+    from_caption.unwrap_or_else(|| node_font(node))
+}
+
+fn font_from(font: Option<&El>) -> XfaFont {
+    let Some(font) = font else {
+        return XfaFont::default();
+    };
+    let family = font
+        .attr("typeface")
+        .map(str::to_string)
+        .unwrap_or_default();
+    let size = measure_attr(font, "size").unwrap_or(DEFAULT_FONT_SIZE);
+    let bold = matches!(
+        font.attr("weight"),
+        Some("bold") | Some("700") | Some("800") | Some("900")
+    );
+    let italic = matches!(font.attr("posture"), Some("italic") | Some("oblique"));
+    let color = font
+        .child("fill")
+        .and_then(|fill| fill.child("color"))
+        .and_then(|color| color.attr("value"))
+        .and_then(parse_color)
+        .unwrap_or([0, 0, 0, 0xFF]);
+    XfaFont {
+        family,
+        size,
+        bold,
+        italic,
+        color,
+    }
+}
+
+fn resolve_value(node: &El) -> Option<String> {
+    let value = node.child("value")?;
+    for name in [
+        "text", "date", "time", "dateTime", "integer", "float", "decimal", "boolean",
+    ] {
+        if let Some(child) = value.child(name) {
+            let text = unescape(&child.all_text());
+            if !text.is_empty() {
+                return Some(text);
+            }
+        }
+    }
+    if let Some(data) = value.child("exData") {
+        let text = strip_tags(&data.all_text());
+        if !text.is_empty() {
+            return Some(text);
+        }
+    }
+    None
+}
+
+fn count_layout(el: &El, layout: &str) -> usize {
+    let here = usize::from(el.attr("layout") == Some(layout));
+    here + el
+        .children
+        .iter()
+        .map(|child| count_layout(child, layout))
+        .sum::<usize>()
+}
+
+fn caption_geometry(
+    caption: Option<&El>,
+    node: &El,
+    pos: Tr,
+    placement: &str,
+    measure: &dyn TextMeasure,
+) -> (Option<Tr>, Tr, f64) {
+    // pdfium deflates the whole field by the margin before splitting the
+    // caption off (cxfa_fffield.cpp:186-284), so the caption inherits the
+    // margin too.
+    let inner = deflate_by(pos, node.child("margin"));
+    let Some(caption) = caption else {
+        return (None, inner, 0.0);
+    };
+    if caption.attr("presence") == Some("hidden") {
+        return (None, inner, 0.0);
+    }
+    let mut reserve = measure_attr(caption, "reserve").unwrap_or(0.0);
+    if reserve <= 0.0 {
+        let font = caption_font(Some(caption), node);
+        reserve = match placement {
+            "top" | "bottom" => font.size * LINE_HEIGHT_FACTOR,
+            _ => caption_text(caption)
+                .map(|text| measure.width(&text, &font))
+                .unwrap_or(0.0),
+        };
+    }
+    let (caption_box, content_box) = match placement {
+        "right" => (
+            Tr {
+                x: inner.x + inner.w - reserve,
+                y: inner.y,
+                w: reserve,
+                h: inner.h,
+            },
+            Tr {
+                x: inner.x,
+                y: inner.y,
+                w: inner.w - reserve,
+                h: inner.h,
+            },
+        ),
+        "top" => (
+            Tr {
+                x: inner.x,
+                y: inner.y,
+                w: inner.w,
+                h: reserve,
+            },
+            Tr {
+                x: inner.x,
+                y: inner.y + reserve,
+                w: inner.w,
+                h: inner.h - reserve,
+            },
+        ),
+        "bottom" => (
+            Tr {
+                x: inner.x,
+                y: inner.y + inner.h - reserve,
+                w: inner.w,
+                h: reserve,
+            },
+            Tr {
+                x: inner.x,
+                y: inner.y,
+                w: inner.w,
+                h: inner.h - reserve,
+            },
+        ),
+        _ => (
+            Tr {
+                x: inner.x,
+                y: inner.y,
+                w: reserve,
+                h: inner.h,
+            },
+            Tr {
+                x: inner.x + reserve,
+                y: inner.y,
+                w: inner.w - reserve,
+                h: inner.h,
+            },
+        ),
+    };
+    (Some(caption_box), content_box, reserve)
+}
+
+fn deflate_by(rect: Tr, margin: Option<&El>) -> Tr {
+    let Some(margin) = margin else {
+        return rect;
+    };
+    rect.deflate(
+        measure_attr(margin, "leftInset").unwrap_or(0.0),
+        measure_attr(margin, "topInset").unwrap_or(0.0),
+        measure_attr(margin, "rightInset").unwrap_or(0.0),
+        measure_attr(margin, "bottomInset").unwrap_or(0.0),
+    )
+}
+
+fn to_pdf(rect: Tr, page_height: f64) -> XfaBox {
+    XfaBox {
+        left: rect.x,
+        bottom: page_height - (rect.y + rect.h),
+        right: rect.x + rect.w,
+        top: page_height - rect.y,
+    }
+}
+
+fn select_page_area<'a>(areas: &'a [&El], page: u32, count: u32) -> Option<&'a El> {
+    let matches = |area: &El| -> Option<u8> {
+        match area.attr("pagePosition") {
+            Some("first") if page == 1 => Some(0),
+            Some("only") if count == 1 => Some(1),
+            Some("rest") if page > 1 => Some(2),
+            Some("last") if page == count => Some(3),
+            None => Some(4),
+            Some("any") => Some(4),
+            _ => None,
+        }
+    };
+    areas
+        .iter()
+        .filter_map(|area| matches(area).map(|rank| (rank, *area)))
+        .min_by_key(|(rank, _)| *rank)
+        .map(|(_, area)| area)
+}
+
+fn unescape(text: &str) -> String {
+    text.trim()
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+fn strip_tags(html: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    for ch in html.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    unescape(&out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use torcular_syntax::lopdf::{dictionary, Document, Object, Stream};
+
+    fn form(template: &str) -> XfaForm {
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+        });
+        let acroform_id = document.add_object(dictionary! {
+            "Fields" => Vec::<Object>::new(),
+            "XFA" => Object::Array(vec![
+                Object::string_literal(b"template".to_vec()),
+                Object::Stream(Stream::new(dictionary! {}, template.as_bytes().to_vec())),
+            ]),
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+            "AcroForm" => Object::Reference(acroform_id),
+        });
+        document.trailer.set("Root", catalog_id);
+        XfaForm::from_document(&document).unwrap().unwrap()
+    }
+
+    const TEXT_FIELD: &str = r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+      <subform name="form1" layout="tb">
+        <pageSet>
+          <pageArea name="Page1" id="Page1">
+            <contentArea x="0.25in" y="0.25in" w="576pt" h="756pt"/>
+            <medium stock="default" short="612pt" long="792pt"/>
+          </pageArea>
+        </pageSet>
+        <subform w="576pt" h="756pt">
+          <field name="TextField1" y="60.325mm" x="60.325mm" w="62mm" h="9mm">
+            <ui><textEdit><border><edge stroke="lowered"/></border><margin/></textEdit></ui>
+            <font typeface="Myriad Pro"/>
+            <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+            <para vAlign="middle"/>
+            <caption reserve="25mm">
+              <para vAlign="middle"/>
+              <value><text>Text Field</text></value>
+            </caption>
+            <value><text>abcdefg</text></value>
+          </field>
+        </subform>
+      </subform>
+    </template>"#;
+
+    #[test]
+    fn text_field_matches_golden_geometry() {
+        let form = form(TEXT_FIELD);
+        let page = layout(&form).unwrap();
+        assert_eq!((page.width, page.height), (612.0, 792.0));
+        assert_eq!(page.items.len(), 3);
+        let border = &page.items[0];
+        assert_eq!(border.kind, XfaItemKind::Border);
+        assert!((border.rect.left - 262.70).abs() < 0.01);
+        assert!((border.rect.right - 361.91).abs() < 0.01);
+        assert!((border.rect.top - 600.17).abs() < 0.01);
+        assert!((border.rect.bottom - 580.32).abs() < 0.01);
+        assert_eq!(border.fill, Some(DEFAULT_WIDGET_FILL));
+
+        let caption = page.items[1].text.as_ref().unwrap();
+        assert_eq!(caption.role, "caption");
+        assert_eq!(caption.text, "Text Field");
+        // Field left 189pt is margin-deflated (1mm) before the caption split.
+        assert!((caption.origin_x - 191.835).abs() < 0.01);
+        assert!((caption.baseline - 587.244).abs() < 0.01);
+
+        let value = page.items[2].text.as_ref().unwrap();
+        assert_eq!(value.role, "value");
+        assert!((value.origin_x - 263.201).abs() < 0.01);
+    }
+
+    #[test]
+    fn check_box_shrinks_to_the_ui_size() {
+        let template = r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+          <subform name="form1" layout="tb">
+            <pageSet>
+              <pageArea name="Page1"><contentArea x="0.25in" y="0.25in" w="576pt" h="756pt"/><medium short="612pt" long="792pt"/></pageArea>
+            </pageSet>
+            <subform w="576pt" h="756pt">
+              <field name="CheckBox1" y="57.15mm" x="53.975mm" w="47.625mm" h="6.35mm">
+                <ui><checkButton><border><edge stroke="lowered"/><fill/></border></checkButton></ui>
+                <font typeface="Myriad Pro"/>
+                <margin leftInset="1mm" rightInset="1mm"/>
+                <para vAlign="middle"/>
+                <value><integer>1</integer></value>
+                <caption placement="right" reserve="40.625mm">
+                  <para vAlign="middle"/>
+                  <value><text>football</text></value>
+                </caption>
+                <items><integer>1</integer><integer>0</integer></items>
+              </field>
+            </subform>
+          </subform>
+        </template>"#;
+        let form = form(template);
+        let page = layout(&form).unwrap();
+        let border = &page.items[0];
+        assert!((border.rect.width() - 10.0).abs() < 0.01);
+        assert!((border.rect.height() - 10.0).abs() < 0.01);
+        // Field x is 171pt, margin 1mm -> 173.835; y is 180 + 4 (centred).
+        assert!((border.rect.left - 173.835).abs() < 0.01);
+        assert!((border.rect.top - 608.0).abs() < 0.01);
+        let caption = page.items[1].text.as_ref().unwrap();
+        assert!((caption.origin_x - 188.008).abs() < 0.01);
+    }
+}
