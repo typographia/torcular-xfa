@@ -612,7 +612,9 @@ impl<'a> Builder<'a> {
 
         if let Some(value) = node.child("value") {
             if value.child("exData").is_some() {
-                self.warn("rich text exData is flattened to plain text".to_string());
+                self.warn(
+                    "rich text exData is flattened to one run with its paragraph style".to_string(),
+                );
             }
         }
 
@@ -755,7 +757,12 @@ impl<'a> Builder<'a> {
         if node.name == "draw" {
             if let Some(value) = resolve_value(node) {
                 if !value.is_empty() {
-                    let font = node_font(node);
+                    let mut font = node_font(node);
+                    if apply_rich_text(&mut font, node) {
+                        self.warn(format!(
+                            "{name}: rich text spans differ; painted as one run"
+                        ));
+                    }
                     let para = node.child("para");
                     let align = para.and_then(|p| p.attr("hAlign")).unwrap_or("left");
                     let valign = para.and_then(|p| p.attr("vAlign")).unwrap_or("top");
@@ -821,7 +828,12 @@ impl<'a> Builder<'a> {
             }
             if let Some(value) = self.display_value(node) {
                 if !value.is_empty() {
-                    let font = node_font(node);
+                    let mut font = node_font(node);
+                    if apply_rich_text(&mut font, node) {
+                        self.warn(format!(
+                            "{name}: rich text spans differ; painted as one run"
+                        ));
+                    }
                     let para = node.child("para");
                     let align = para.and_then(|p| p.attr("hAlign")).unwrap_or("left");
                     let valign = para.and_then(|p| p.attr("vAlign")).unwrap_or("top");
@@ -890,7 +902,12 @@ impl<'a> Builder<'a> {
         // draw: static text and (later) line/rectangle graphics.
         if let Some(value) = resolve_value(node) {
             if !value.is_empty() {
-                let font = node_font(node);
+                let mut font = node_font(node);
+                if apply_rich_text(&mut font, node) {
+                    self.warn(format!(
+                        "{name}: rich text spans differ; painted as one run"
+                    ));
+                }
                 let para = node.child("para");
                 let align = para.and_then(|p| p.attr("hAlign")).unwrap_or("left");
                 let valign = para.and_then(|p| p.attr("vAlign")).unwrap_or("top");
@@ -1048,26 +1065,45 @@ impl<'a> Builder<'a> {
             ));
             return raw.to_string();
         };
-        // The M3a slice formats numeric pictures only.  A picture with
-        // non-ASCII literals (zh_HK uses the CJK date units) is left raw:
-        // the substitute Latin face has no glyphs for the literals, so a
-        // formatted run would vanish at paint time.
-        if !pattern.is_ascii() {
-            self.warn(format!(
-                "{kind} picture {pattern:?} has non-ASCII literals; raw value shown"
-            ));
-            return raw.to_string();
-        }
-        let formatted =
-            match kind {
-                "date" => parse_date_value(raw)
-                    .and_then(|(y, m, d)| format_date_pattern(&pattern, y, m, d)),
-                "time" => parse_time_value(raw)
-                    .and_then(|(h, mi, s)| format_time_pattern(&pattern, h, mi, s)),
-                _ => parse_date_value(raw).zip(parse_time_value(raw)).and_then(
-                    |((y, m, d), (h, mi, s))| format_date_time_pattern(&pattern, y, m, d, h, mi, s),
-                ),
-            };
+        // Month names come from the document's localeSet (CXFA_Node::
+        // GetCalendarSymbols); the built-in table is only the fallback for a
+        // locale the packet does not carry.  Quoted CJK literals
+        // (zh_HK's YYYY'年'M'月'D'日') are part of the picture and pass through.
+        let full_months = self
+            .month_names(&locale, false)
+            .or_else(|| builtin_month_names(&locale, false));
+        let abbr_months = self
+            .month_names(&locale, true)
+            .or_else(|| builtin_month_names(&locale, true));
+        let formatted = match kind {
+            "date" => parse_date_value(raw).and_then(|(y, m, d)| {
+                format_date_pattern(
+                    &pattern,
+                    y,
+                    m,
+                    d,
+                    full_months.as_deref(),
+                    abbr_months.as_deref(),
+                )
+            }),
+            "time" => parse_time_value(raw)
+                .and_then(|(h, mi, s)| format_time_pattern(&pattern, h, mi, s)),
+            _ => parse_date_value(raw).zip(parse_time_value(raw)).and_then(
+                |((y, m, d), (h, mi, s))| {
+                    format_date_time_pattern(
+                        &pattern,
+                        y,
+                        m,
+                        d,
+                        h,
+                        mi,
+                        s,
+                        full_months.as_deref(),
+                        abbr_months.as_deref(),
+                    )
+                },
+            ),
+        };
         match formatted {
             Some(text) => text,
             None => {
@@ -1105,6 +1141,37 @@ impl<'a> Builder<'a> {
                 .filter(|text| !text.trim().is_empty())
         };
         find(locale).or_else(|| root.kids("locale").next().and_then(|_| find("en_US")))
+    }
+
+    /// Month names for one locale from the localeSet packet.  The packet
+    /// carries both the full (`<monthNames>`) and abbreviated
+    /// (`<monthNames abbr="1">`) lists (CXFA_Node::GetCalendarSymbols).
+    fn month_names(&self, locale: &str, abbreviated: bool) -> Option<Vec<String>> {
+        let root = self.locale_set.as_ref()?;
+        let find = |name: &str| {
+            root.kids("locale")
+                .find(|candidate| candidate.attr("name") == Some(name))
+                .and_then(|locale| locale.child("calendarSymbols"))
+                .and_then(|symbols| {
+                    symbols.kids("monthNames").find(|names| {
+                        let is_abbr = match names.attr("abbr") {
+                            Some(flag) => {
+                                flag != "0" && !flag.eq_ignore_ascii_case("false")
+                            }
+                            None => false,
+                        };
+                        is_abbr == abbreviated
+                    })
+                })
+                .map(|names| {
+                    names
+                        .kids("month")
+                        .map(|month| unescape(&month.all_text()))
+                        .collect::<Vec<_>>()
+                })
+                .filter(|names| names.len() >= 12)
+        };
+        find(locale).or_else(|| find("en_US"))
     }
 
     /// Always-open choice lists paint one line per item and highlight the
@@ -1326,10 +1393,17 @@ fn parse_time_value(raw: &str) -> Option<(u32, u32, u32)> {
     (hour < 24 && minute < 60 && second < 60).then_some((hour, minute, second))
 }
 
-/// Formats a date picture pattern.  MMM/MMMM (month names) and E/G
-/// (day/era names) are deliberately unsupported: they would need locale
-/// symbols, and the M3a slice covers numeric pictures only.
-fn format_date_pattern(pattern: &str, year: i32, month: u32, day: u32) -> Option<String> {
+/// Formats a date picture pattern.  MMM/MMMM use the locale's calendar
+/// symbols when the caller supplies them; E/G (day/era names) remain
+/// unsupported and keep the raw value.
+fn format_date_pattern(
+    pattern: &str,
+    year: i32,
+    month: u32,
+    day: u32,
+    full_months: Option<&[String]>,
+    abbr_months: Option<&[String]>,
+) -> Option<String> {
     let chars: Vec<char> = pattern.chars().collect();
     let mut out = String::new();
     let mut index = 0;
@@ -1367,6 +1441,8 @@ fn format_date_pattern(pattern: &str, year: i32, month: u32, day: u32) -> Option
                 'M' => match count {
                     1 => out.push_str(&month.to_string()),
                     2 => out.push_str(&format!("{month:02}")),
+                    3 => out.push_str(abbr_months?.get(month as usize - 1)?),
+                    4 => out.push_str(full_months?.get(month as usize - 1)?),
                     _ => return None,
                 },
                 'D' => match count {
@@ -1459,6 +1535,7 @@ fn format_time_pattern(pattern: &str, hour: u32, minute: u32, second: u32) -> Op
 
 /// dateTime pictures are date picture + literal T + time picture
 /// (cxfa_node.cpp:5078-5084).
+#[allow(clippy::too_many_arguments)]
 fn format_date_time_pattern(
     pattern: &str,
     year: i32,
@@ -1467,11 +1544,51 @@ fn format_date_time_pattern(
     hour: u32,
     minute: u32,
     second: u32,
+    full_months: Option<&[String]>,
+    abbr_months: Option<&[String]>,
 ) -> Option<String> {
     let (date, time) = pattern.split_once('T')?;
-    let date = format_date_pattern(date, year, month, day)?;
+    let date = format_date_pattern(date, year, month, day, full_months, abbr_months)?;
     let time = format_time_pattern(time, hour, minute, second)?;
     Some(format!("{date}T{time}"))
+}
+
+/// Fallback month names for the corpus locales, used only when the
+/// localeSet packet carries no entry for the locale (the packet wins).
+fn builtin_month_names(locale: &str, abbreviated: bool) -> Option<Vec<String>> {
+    const EN_FULL: [&str; 12] = [
+        "January", "February", "March", "April", "May", "June", "July", "August", "September",
+        "October", "November", "December",
+    ];
+    const EN_ABBR: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    const FR_FULL: [&str; 12] = [
+        "janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre",
+        "octobre", "novembre", "décembre",
+    ];
+    const FR_ABBR: [&str; 12] = [
+        "janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.",
+        "nov.", "déc.",
+    ];
+    const NL_FULL: [&str; 12] = [
+        "januari", "februari", "maart", "april", "mei", "juni", "juli", "augustus", "september",
+        "oktober", "november", "december",
+    ];
+    const NL_ABBR: [&str; 12] = [
+        "jan", "feb", "mrt", "apr", "mei", "jun", "jul", "aug", "sep", "okt", "nov", "dec",
+    ];
+    let language = locale.split(['_', '-']).next()?.to_ascii_lowercase();
+    let names: &[&str; 12] = match (language.as_str(), abbreviated) {
+        ("en", false) => &EN_FULL,
+        ("en", true) => &EN_ABBR,
+        ("fr", false) => &FR_FULL,
+        ("fr", true) => &FR_ABBR,
+        ("nl", false) => &NL_FULL,
+        ("nl", true) => &NL_ABBR,
+        _ => return None,
+    };
+    Some(names.iter().map(|name| (*name).to_string()).collect())
 }
 
 fn border_style(border: Option<&El>) -> (Option<XfaEdgeStyle>, f64) {
@@ -1516,7 +1633,26 @@ fn caption_font(caption: Option<&El>, node: &El) -> XfaFont {
     let from_caption = caption
         .and_then(|c| c.child("font"))
         .map(|f| font_from(Some(f)));
-    from_caption.unwrap_or_else(|| node_font(node))
+    let mut font = from_caption.unwrap_or_else(|| node_font(node));
+    if let Some(caption) = caption {
+        apply_rich_text(&mut font, caption);
+    }
+    font
+}
+
+/// Applies the run-level style of a node's rich-text (`exData`) value to its
+/// font.  XFA keeps rich text as an XHTML fragment inside `<value><exData>`;
+/// the layout IR carries one font per run, so a property that differs between
+/// spans is dropped instead of guessed (the plain text is still painted).
+/// Returns true when per-span formatting had to be flattened.
+fn apply_rich_text(font: &mut XfaFont, node: &El) -> bool {
+    let Some(data) = node.child("value").and_then(|value| value.child("exData")) else {
+        return false;
+    };
+    let base = complete_style(font);
+    let rich = collect_rich_text(data, &base);
+    apply_style(font, &rich.style);
+    rich.mixed
 }
 
 fn font_from(font: Option<&El>) -> XfaFont {
@@ -1713,6 +1849,268 @@ fn unescape(text: &str) -> String {
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
         .replace("&amp;", "&")
+}
+
+// ---------------------------------------------------------------------------
+// Rich text (the XHTML fragment an `exData` value carries)
+
+/// Effective font attributes of one rich-text text node.  Every field is
+/// filled by the walk (the node font seeds it), so two nodes are comparable.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct RichStyle {
+    size: Option<f64>,
+    color: Option<[u8; 4]>,
+    bold: Option<bool>,
+    italic: Option<bool>,
+    family: Option<String>,
+}
+
+/// One element's own declarations; `None` inherits from the parent.
+#[derive(Clone, Debug, Default)]
+struct StyleOverride {
+    size: Option<f64>,
+    color: Option<[u8; 4]>,
+    bold: Option<bool>,
+    italic: Option<bool>,
+    family: Option<String>,
+}
+
+fn complete_style(font: &XfaFont) -> RichStyle {
+    RichStyle {
+        size: Some(font.size),
+        color: Some(font.color),
+        bold: Some(font.bold),
+        italic: Some(font.italic),
+        family: Some(font.family.clone()),
+    }
+}
+
+fn over_style(base: &RichStyle, own: &StyleOverride) -> RichStyle {
+    RichStyle {
+        size: own.size.or(base.size),
+        color: own.color.or(base.color),
+        bold: own.bold.or(base.bold),
+        italic: own.italic.or(base.italic),
+        family: own.family.clone().or_else(|| base.family.clone()),
+    }
+}
+
+fn merge_value<T: Clone + PartialEq>(a: &Option<T>, b: &Option<T>, mixed: &mut bool) -> Option<T> {
+    match (a, b) {
+        (Some(x), Some(y)) if x == y => Some(x.clone()),
+        (Some(_), Some(_)) => {
+            *mixed = true;
+            None
+        }
+        (Some(x), None) => Some(x.clone()),
+        (None, Some(y)) => Some(y.clone()),
+        (None, None) => None,
+    }
+}
+
+/// Merges the effective styles of two text nodes.  A property the nodes
+/// disagree on is dropped: a single run cannot carry per-span formatting.
+fn merge_styles(a: &RichStyle, b: &RichStyle, mixed: &mut bool) -> RichStyle {
+    RichStyle {
+        size: merge_value(&a.size, &b.size, mixed),
+        color: merge_value(&a.color, &b.color, mixed),
+        bold: merge_value(&a.bold, &b.bold, mixed),
+        italic: merge_value(&a.italic, &b.italic, mixed),
+        family: merge_value(&a.family, &b.family, mixed),
+    }
+}
+
+fn apply_style(font: &mut XfaFont, style: &RichStyle) {
+    if let Some(size) = style.size {
+        if size > 0.0 {
+            font.size = size;
+        }
+    }
+    if let Some(color) = style.color {
+        font.color = color;
+    }
+    if let Some(bold) = style.bold {
+        font.bold = bold;
+    }
+    if let Some(italic) = style.italic {
+        font.italic = italic;
+    }
+    if let Some(family) = &style.family {
+        font.family = family.clone();
+    }
+}
+
+/// `font-size` in CSS units; XFA rich text uses points, and the fragment is
+/// browser HTML, so px/in/mm are accepted too.
+fn parse_font_size(value: &str) -> Option<f64> {
+    let value = value.trim();
+    let (number, scale) = if let Some(rest) = value.strip_suffix("pt") {
+        (rest, 1.0)
+    } else if let Some(rest) = value.strip_suffix("px") {
+        (rest, 0.75)
+    } else if let Some(rest) = value.strip_suffix("in") {
+        (rest, 72.0)
+    } else if let Some(rest) = value.strip_suffix("mm") {
+        (rest, 72.0 / 25.4)
+    } else {
+        (value, 1.0)
+    };
+    let size = number.trim().parse::<f64>().ok()?;
+    (size.is_finite() && size > 0.0).then_some(size * scale)
+}
+
+fn parse_css_color(value: &str) -> Option<[u8; 4]> {
+    let value = value.trim();
+    if let Some(hex) = value.strip_prefix('#') {
+        if hex.len() == 3 {
+            let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+            let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+            let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+            return Some([r, g, b, 0xFF]);
+        }
+        return parse_hex_color(hex);
+    }
+    if let Some(inner) = value.strip_prefix("rgb(").and_then(|v| v.strip_suffix(')')) {
+        let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+        if parts.len() == 3 {
+            let r = parts[0].parse::<u8>().ok()?;
+            let g = parts[1].parse::<u8>().ok()?;
+            let b = parts[2].parse::<u8>().ok()?;
+            return Some([r, g, b, 0xFF]);
+        }
+    }
+    match value.to_ascii_lowercase().as_str() {
+        "black" => Some([0, 0, 0, 0xFF]),
+        "white" => Some([0xFF, 0xFF, 0xFF, 0xFF]),
+        "red" => Some([0xFF, 0, 0, 0xFF]),
+        "green" => Some([0, 0x80, 0, 0xFF]),
+        "blue" => Some([0, 0, 0xFF, 0xFF]),
+        _ => None,
+    }
+}
+
+fn apply_declaration(declaration: &str, style: &mut StyleOverride) {
+    let Some((key, value)) = declaration.split_once(':') else {
+        return;
+    };
+    let key = key.trim().to_ascii_lowercase();
+    let value = value.trim();
+    match key.as_str() {
+        "font-size" => {
+            if let Some(size) = parse_font_size(value) {
+                style.size = Some(size);
+            }
+        }
+        "color" => {
+            if let Some(color) = parse_css_color(value) {
+                style.color = Some(color);
+            }
+        }
+        "font-weight" => {
+            let lower = value.to_ascii_lowercase();
+            style.bold = Some(match lower.as_str() {
+                "bold" | "bolder" => true,
+                "normal" | "lighter" => false,
+                other => other
+                    .parse::<u32>()
+                    .map(|weight| weight >= 600)
+                    .unwrap_or(false),
+            });
+        }
+        "font-style" => {
+            let lower = value.to_ascii_lowercase();
+            style.italic = Some(matches!(lower.as_str(), "italic" | "oblique"));
+        }
+        "font-family" => {
+            let family = value
+                .split(',')
+                .next()
+                .unwrap_or(value)
+                .trim()
+                .trim_matches(|c| c == '"' || c == '\'');
+            if !family.is_empty() {
+                style.family = Some(family.to_string());
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The style an element contributes: HTML tags (`b`/`i`/`font`) and the
+/// inline CSS Designer writes on `p` / `span`.
+fn element_style(el: &El) -> StyleOverride {
+    let mut style = StyleOverride::default();
+    match el.name.as_str() {
+        "b" | "strong" => style.bold = Some(true),
+        "i" | "em" => style.italic = Some(true),
+        "font" => {
+            if let Some(size) = el.attr("size").and_then(parse_font_size) {
+                style.size = Some(size);
+            }
+            if let Some(color) = el.attr("color").and_then(parse_css_color) {
+                style.color = Some(color);
+            }
+            if let Some(face) = el.attr("face") {
+                let family = face.split(',').next().unwrap_or(face).trim();
+                if !family.is_empty() {
+                    style.family = Some(family.to_string());
+                }
+            }
+        }
+        _ => {}
+    }
+    if let Some(css) = el.attr("style") {
+        for declaration in css.split(';') {
+            apply_declaration(declaration, &mut style);
+        }
+    }
+    style
+}
+
+/// The flattened text of a rich-text fragment plus the run-level style every
+/// text node agrees on.
+#[derive(Clone, Debug, Default)]
+struct RichText {
+    style: RichStyle,
+    mixed: bool,
+}
+
+struct RichCollector {
+    style: RichStyle,
+    has_text: bool,
+    mixed: bool,
+}
+
+impl RichCollector {
+    fn walk(&mut self, el: &El, inherited: &RichStyle) {
+        let style = over_style(inherited, &element_style(el));
+        let text = &el.text;
+        let formatting_only = text.trim().is_empty() && (text.contains('\n') || text.contains('\t'));
+        if !text.is_empty() && !formatting_only {
+            if self.has_text {
+                self.style = merge_styles(&self.style, &style, &mut self.mixed);
+            } else {
+                self.style = style.clone();
+                self.has_text = true;
+            }
+        }
+        for child in &el.children {
+            self.walk(child, &style);
+        }
+    }
+}
+
+fn collect_rich_text(data: &El, base: &RichStyle) -> RichText {
+    let mut collector = RichCollector {
+        style: RichStyle::default(),
+        has_text: false,
+        mixed: false,
+    };
+    collector.walk(data, base);
+    RichText {
+        style: collector.style,
+        mixed: collector.mixed,
+    }
 }
 
 fn strip_tags(html: &str) -> String {
@@ -1974,7 +2372,14 @@ mod tests {
 
     const ZH_CN_LOCALE: &str = r#"<localeSet xmlns="http://www.xfa.org/schema/xfa-locale-set/2.7/">
       <locale name="zh_CN"><datePatterns><datePattern name="med">YYYY-M-D</datePattern></datePatterns></locale>
-      <locale name="en_US"><datePatterns><datePattern name="med">MMM D, YYYY</datePattern></datePatterns></locale>
+      <locale name="en_US">
+        <calendarSymbols name="gregorian">
+          <monthNames><month>January</month><month>February</month><month>March</month><month>April</month><month>May</month><month>June</month><month>July</month><month>August</month><month>September</month><month>October</month><month>November</month><month>December</month></monthNames>
+          <monthNames abbr="1"><month>Jan</month><month>Feb</month><month>Mar</month><month>Apr</month><month>May</month><month>Jun</month><month>Jul</month><month>Aug</month><month>Sep</month><month>Oct</month><month>Nov</month><month>Dec</month></monthNames>
+        </calendarSymbols>
+        <datePatterns><datePattern name="med">MMM D, YYYY</datePattern></datePatterns>
+      </locale>
+      <locale name="zh_HK"><datePatterns><datePattern name="med">YYYY'年'M'月'D'日'</datePattern></datePatterns></locale>
     </localeSet>"#;
 
     fn date_template(locale: &str) -> String {
@@ -2000,7 +2405,7 @@ mod tests {
     }
 
     #[test]
-    fn date_picture_with_month_names_keeps_the_raw_value() {
+    fn date_picture_with_month_names_uses_the_locale_symbols() {
         let form = form_with_packets(&date_template("en_US"), &[("localeSet", ZH_CN_LOCALE)]);
         let page = layout(&form).unwrap();
         let value = page
@@ -2009,11 +2414,91 @@ mod tests {
             .filter_map(|item| item.text.as_ref())
             .find(|run| run.role == "value")
             .unwrap();
-        assert_eq!(value.text, "20160406");
-        assert!(page
-            .warnings
+        assert_eq!(value.text, "Apr 6, 2016");
+    }
+
+    #[test]
+    fn date_picture_with_cjk_literals_keeps_them() {
+        let form = form_with_packets(&date_template("zh_HK"), &[("localeSet", ZH_CN_LOCALE)]);
+        let page = layout(&form).unwrap();
+        let value = page
+            .items
             .iter()
-            .any(|warning| warning.contains("raw value shown")));
+            .filter_map(|item| item.text.as_ref())
+            .find(|run| run.role == "value")
+            .unwrap();
+        assert_eq!(value.text, "2016年4月6日");
+    }
+
+    #[test]
+    fn builtin_month_names_cover_the_corpus_locales() {
+        assert_eq!(builtin_month_names("fr_FR", false).unwrap()[3], "avril");
+        assert_eq!(builtin_month_names("fr_CA", true).unwrap()[3], "avr.");
+        assert_eq!(builtin_month_names("nl_NL", true).unwrap()[2], "mrt");
+        assert_eq!(builtin_month_names("en_GB", false).unwrap()[0], "January");
+        assert!(builtin_month_names("de_DE", false).is_none());
+    }
+
+    #[test]
+    fn rich_text_paragraph_size_reaches_the_run() {
+        let template = page_template(
+            r#"<draw name="Text1" x="20mm" y="20mm" w="80mm" h="9mm">
+              <ui><textEdit/></ui>
+              <value><exData contentType="text/html"><body xmlns="http://www.w3.org/1999/xhtml"><p style="font-size:16pt;letter-spacing:0in">Please enter your password:</p></body></exData></value>
+              <font typeface="Times New Roman"/>
+            </draw>"#,
+        );
+        let page = layout(&form(&template)).unwrap();
+        let run = page
+            .items
+            .iter()
+            .filter_map(|item| item.text.as_ref())
+            .find(|run| run.role == "draw")
+            .unwrap();
+        assert_eq!(run.text, "Please enter your password:");
+        assert!((run.font.size - 16.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rich_text_font_tag_sets_style() {
+        let template = page_template(
+            r##"<draw name="Text1" x="20mm" y="20mm" w="80mm" h="9mm">
+              <ui><textEdit/></ui>
+              <value><exData contentType="text/html"><body xmlns="http://www.w3.org/1999/xhtml"><p><font size="18" color="#ff0000"><b>bold</b></font></p></body></exData></value>
+              <font typeface="Times New Roman"/>
+            </draw>"##,
+        );
+        let page = layout(&form(&template)).unwrap();
+        let run = page
+            .items
+            .iter()
+            .filter_map(|item| item.text.as_ref())
+            .find(|run| run.role == "draw")
+            .unwrap();
+        assert_eq!(run.text, "bold");
+        assert!((run.font.size - 18.0).abs() < 1e-9);
+        assert_eq!(run.font.color, [0xFF, 0, 0, 0xFF]);
+        assert!(run.font.bold);
+    }
+
+    #[test]
+    fn rich_text_span_overrides_drop_the_property() {
+        let template = page_template(
+            r##"<draw name="Text1" x="20mm" y="20mm" w="80mm" h="9mm">
+              <ui><textEdit/></ui>
+              <value><exData contentType="text/html"><body xmlns="http://www.w3.org/1999/xhtml"><p style="color:#0000ff">a<span style="color:#000000">b</span></p></body></exData></value>
+              <font typeface="Times New Roman"/>
+            </draw>"##,
+        );
+        let page = layout(&form(&template)).unwrap();
+        let run = page
+            .items
+            .iter()
+            .filter_map(|item| item.text.as_ref())
+            .find(|run| run.role == "draw")
+            .unwrap();
+        assert_eq!(run.text, "ab");
+        assert_eq!(run.font.color, [0, 0, 0, 0xFF]);
     }
 
     #[test]
