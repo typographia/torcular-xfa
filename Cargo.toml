@@ -10,6 +10,8 @@ description = "Read-only static XFA packet parsing for Torcular"
 [dependencies]
 torcular-syntax = { path = "../torcular-syntax" }
 quick-xml = "0.42"
+# Re-encoding the datasets packet keeps the original FlateDecode filter.
+flate2 = "1.1"
 
 [lints]
 workspace = true

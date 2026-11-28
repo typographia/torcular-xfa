@@ -195,6 +195,20 @@ pub fn layout_page(
     page_count: u32,
     measure: &dyn TextMeasure,
 ) -> Result<XfaLayoutPage, XfaError> {
+    layout_page_with_datasets(form, page_number, page_count, measure, false)
+}
+
+/// Like [layout_page], but optionally binds field values to the static
+/// `datasets` packet.  Binding is opt-in so a default render keeps the
+/// template value; `translate --xfa-datasets` turns it on after the packet
+/// has been rewritten.
+pub fn layout_page_with_datasets(
+    form: &XfaForm,
+    page_number: u32,
+    page_count: u32,
+    measure: &dyn TextMeasure,
+    bind_datasets: bool,
+) -> Result<XfaLayoutPage, XfaError> {
     let template = form
         .packet("template")
         .ok_or_else(|| XfaError::Malformed("no template packet".to_string()))?;
@@ -209,6 +223,11 @@ pub fn layout_page(
         measure,
         locale_set,
         default_locale: String::new(),
+        datasets: if bind_datasets {
+            form.dataset_values()
+        } else {
+            Vec::new()
+        },
     };
     builder.run(&root, page_number.max(1), page_count.max(1))?;
     Ok(XfaLayoutPage {
@@ -451,6 +470,9 @@ struct Builder<'a> {
     locale_set: Option<El>,
     /// Inherited locale for nodes without a locale attribute.
     default_locale: String,
+    /// Static `datasets` leaf values.  A field bound to one of these shows
+    /// the data value instead of the template `<value>` (XFA data binding).
+    datasets: Vec<crate::XfaFieldValue>,
 }
 
 impl<'a> Builder<'a> {
@@ -1011,17 +1033,72 @@ impl<'a> Builder<'a> {
     /// 5013-5095), password edits show one bullet per character, and every
     /// other value is the raw content.
     fn display_value(&mut self, node: &El) -> Option<String> {
-        let value = node.child("value")?;
-        for (kind, element) in [("date", "date"), ("time", "time"), ("dateTime", "dateTime")] {
-            if let Some(content) = value.child(element) {
-                let raw = unescape(&content.all_text());
-                if raw.trim().is_empty() {
-                    return None;
-                }
-                return Some(self.format_temporal(node, kind, raw.trim()));
+        let value = node.child("value");
+        // The template declares the value type; the data supplies the text.
+        let temporal = value.and_then(|value| {
+            ["date", "time", "dateTime"]
+                .into_iter()
+                .find(|name| value.child(name).is_some())
+        });
+        if let Some(raw) = self.dataset_value(node) {
+            return self.dataset_display(node, temporal, raw);
+        }
+        let value = value?;
+        if let Some(kind) = temporal {
+            let content = value.child(kind)?;
+            let raw = unescape(&content.all_text());
+            if raw.trim().is_empty() {
+                return None;
             }
+            return Some(self.format_temporal(node, kind, raw.trim()));
         }
         let mut text = resolve_value(node)?;
+        if node
+            .child("ui")
+            .and_then(|ui| ui.child("passwordEdit"))
+            .is_some()
+        {
+            text = text.chars().map(|_| '\u{2022}').collect();
+        }
+        Some(text)
+    }
+
+    /// Static datasets value bound to a field.  XFA SOM names mirror the
+    /// datasets tree, so an exact path wins and the shortest same-suffix
+    /// path is the fallback (the rule `torcular-content::forms` uses).
+    fn dataset_value(&self, node: &El) -> Option<String> {
+        if node.name != "field" {
+            return None;
+        }
+        let name = node.attr("name")?.trim();
+        if name.is_empty() {
+            return None;
+        }
+        if let Some(value) = self.datasets.iter().find(|value| value.path == name) {
+            return Some(value.value.clone());
+        }
+        let suffix = format!(".{name}");
+        self.datasets
+            .iter()
+            .filter(|value| value.path.ends_with(&suffix))
+            .min_by_key(|value| value.path.len())
+            .map(|value| value.value.clone())
+    }
+
+    fn dataset_display(
+        &mut self,
+        node: &El,
+        temporal: Option<&str>,
+        raw: String,
+    ) -> Option<String> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        if let Some(kind) = temporal {
+            return Some(self.format_temporal(node, kind, raw));
+        }
+        let mut text = raw.to_string();
         if node
             .child("ui")
             .and_then(|ui| ui.child("passwordEdit"))
@@ -2558,5 +2635,53 @@ mod tests {
             .unwrap();
         assert!(highlight.rect.top >= selected.rect.top);
         assert!(highlight.rect.bottom >= selected.rect.bottom);
+    }
+
+    fn form_with_datasets(template: &str, datasets: &str) -> XfaForm {
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+        });
+        let acroform_id = document.add_object(dictionary! {
+            "Fields" => Vec::<Object>::new(),
+            "XFA" => Object::Array(vec![
+                Object::string_literal(b"template".to_vec()),
+                Object::Stream(Stream::new(dictionary! {}, template.as_bytes().to_vec())),
+                Object::string_literal(b"datasets".to_vec()),
+                Object::Stream(Stream::new(dictionary! {}, datasets.as_bytes().to_vec())),
+            ]),
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+            "AcroForm" => Object::Reference(acroform_id),
+        });
+        document.trailer.set("Root", catalog_id);
+        XfaForm::from_document(&document).unwrap().unwrap()
+    }
+
+    #[test]
+    fn datasets_binding_is_opt_in_and_overrides_the_template_value() {
+        let datasets = r#"<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"><xfa:data><form1><TextField1>Berlin</TextField1></form1></xfa:data></xfa:datasets>"#;
+        let form = form_with_datasets(TEXT_FIELD, datasets);
+
+        let page = layout(&form).unwrap();
+        let value = page.items[2].text.as_ref().unwrap();
+        assert_eq!(value.role, "value");
+        assert_eq!(value.text, "abcdefg", "the default layout keeps the template value");
+
+        let page = layout_page_with_datasets(&form, 1, 1, &ApproxMeasure, true).unwrap();
+        let value = page.items[2].text.as_ref().unwrap();
+        assert_eq!(value.text, "Berlin");
     }
 }

@@ -97,6 +97,42 @@ pub struct XfaFieldValue {
     pub value: String,
 }
 
+/// One requested datasets edit, keyed by the same dotted path that
+/// [`XfaFieldValue::path`] uses (`form1.address.city`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DatasetEdit {
+    pub path: String,
+    pub value: String,
+}
+
+/// A path that matched a text node but could not be rewritten, and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DatasetSkip {
+    pub path: String,
+    pub reason: String,
+}
+
+/// Result of rewriting a datasets packet in memory.  `xml` is the complete
+/// packet XML with only the requested text nodes replaced.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DatasetRewrite {
+    pub xml: String,
+    /// Edits that were written; `value` is the old text.
+    pub applied: Vec<XfaFieldValue>,
+    /// Requested paths with no matching leaf element.
+    pub unmatched: Vec<String>,
+    /// Matched paths that were left alone.
+    pub skipped: Vec<DatasetSkip>,
+}
+
+/// Result of applying datasets edits to a document's `/XFA` entry.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DatasetWrite {
+    pub applied: Vec<XfaFieldValue>,
+    pub unmatched: Vec<String>,
+    pub skipped: Vec<DatasetSkip>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum XfaKind {
     /// `dynamicRender` is `forbidden` or absent.
@@ -190,6 +226,32 @@ impl XfaForm {
         } else {
             dataset_values(xml)
         }
+    }
+
+    /// Static values from the `datasets` packet only (the `data` alias is
+    /// accepted, but an XFDF `data` packet is not).  Unlike
+    /// [`Self::field_values`] this never falls back to XFDF, because a
+    /// datasets write must not rewrite annotation data.
+    pub fn dataset_values(&self) -> Vec<XfaFieldValue> {
+        let Some(xml) = self
+            .packet("datasets")
+            .or_else(|| self.packet("data"))
+        else {
+            return Vec::new();
+        };
+        if xml.contains("<xfdf") {
+            return Vec::new();
+        }
+        dataset_values(xml)
+    }
+
+    /// The datasets packet XML (`datasets`, or the `data` alias when it is
+    /// not XFDF).
+    pub fn dataset_packet(&self) -> Option<&str> {
+        self.packet("datasets").or_else(|| {
+            self.packet("data")
+                .filter(|xml| !xml.contains("<xfdf"))
+        })
     }
 
     /// `dynamicRender` classification from the config packet.
@@ -560,6 +622,605 @@ fn dataset_values(xml: &str) -> Vec<XfaFieldValue> {
         }
     }
     values
+}
+
+/// A leaf text node in a datasets packet.
+struct DatasetLeaf {
+    path: String,
+    /// Byte span of the text between the start and end tags.
+    content: Option<(usize, usize)>,
+    /// Byte span of an empty-element tag plus its qualified name.
+    empty_tag: Option<(usize, usize, String)>,
+}
+
+/// Collects leaf elements below the first `<data>` element with byte spans
+/// into `xml`.  The path rule is the same one [`dataset_values`] uses, so an
+/// edit path always names a value that extraction would report.
+fn dataset_leaf_spans(xml: &str) -> Vec<DatasetLeaf> {
+    struct Frame {
+        name: String,
+        content_start: usize,
+        has_child: bool,
+    }
+
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut data_depth: Option<usize> = None;
+    let mut leaves = Vec::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(event)) => {
+                let name = event.local_name().into_inner().to_string();
+                if data_depth.is_none() && name == "data" {
+                    data_depth = Some(stack.len());
+                }
+                if let Some(parent) = stack.last_mut() {
+                    parent.has_child = true;
+                }
+                stack.push(Frame {
+                    name,
+                    content_start: reader.buffer_position() as usize,
+                    has_child: false,
+                });
+            }
+            Ok(Event::End(_)) => {
+                let Some(frame) = stack.pop() else {
+                    break;
+                };
+                let Some(depth) = data_depth else {
+                    continue;
+                };
+                if stack.len() == depth {
+                    // Closed the `<data>` wrapper itself.
+                    data_depth = None;
+                } else if !frame.has_child {
+                    let end = reader.buffer_position() as usize;
+                    let close = xml[..end].rfind('<').unwrap_or(end);
+                    let mut path: Vec<&str> = stack[depth + 1..]
+                        .iter()
+                        .map(|frame| frame.name.as_str())
+                        .collect();
+                    path.push(&frame.name);
+                    leaves.push(DatasetLeaf {
+                        path: path.join("."),
+                        content: Some((frame.content_start, close)),
+                        empty_tag: None,
+                    });
+                }
+            }
+            Ok(Event::Empty(event)) => {
+                let Some(depth) = data_depth else {
+                    continue;
+                };
+                if let Some(parent) = stack.last_mut() {
+                    parent.has_child = true;
+                }
+                let name = event.local_name().into_inner().to_string();
+                let end = reader.buffer_position() as usize;
+                let tag_start = xml[..end].rfind('<').unwrap_or(end);
+                let raw_name = event.name().as_ref().to_string();
+                let mut path: Vec<&str> = stack[depth + 1..]
+                    .iter()
+                    .map(|frame| frame.name.as_str())
+                    .collect();
+                path.push(&name);
+                leaves.push(DatasetLeaf {
+                    path: path.join("."),
+                    content: None,
+                    empty_tag: Some((tag_start, end, raw_name)),
+                });
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    leaves
+}
+
+fn escape_xml_text(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// Rewrites leaf text nodes in a datasets packet.
+///
+/// Everything outside the replaced text is copied verbatim: namespace
+/// declarations, attributes, comments, CDATA wrappers, indentation and the
+/// element order are preserved.  Only a leaf's character data changes; an
+/// empty element (`<city/>`) is expanded to `<city>value</city>` because it
+/// has no text node to replace.  Content that mixes text with child markup
+/// (comments, processing instructions) is reported as skipped rather than
+/// flattened.
+pub fn rewrite_dataset_values(xml: &str, edits: &[DatasetEdit]) -> DatasetRewrite {
+    let leaves = dataset_leaf_spans(xml);
+    let mut applied = Vec::new();
+    let mut unmatched = Vec::new();
+    let mut skipped = Vec::new();
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    let mut seen: Vec<&str> = Vec::new();
+
+    for edit in edits {
+        if seen.iter().any(|path| *path == edit.path) {
+            skipped.push(DatasetSkip {
+                path: edit.path.clone(),
+                reason: "duplicate path".to_string(),
+            });
+            continue;
+        }
+        seen.push(&edit.path);
+
+        let matching: Vec<&DatasetLeaf> = leaves
+            .iter()
+            .filter(|leaf| leaf.path == edit.path)
+            .collect();
+        if matching.is_empty() {
+            unmatched.push(edit.path.clone());
+            continue;
+        }
+
+        let mut local: Vec<(usize, usize, String)> = Vec::with_capacity(matching.len());
+        let mut old_value = String::new();
+        let mut reason: Option<String> = None;
+        for leaf in matching {
+            if let Some((start, end)) = leaf.content {
+                let original = &xml[start..end];
+                let lead = original.len() - original.trim_start().len();
+                let trail = original.len() - original.trim_end().len();
+                let inner = &original[lead..original.len() - trail];
+                let (cdata, text) = if inner.starts_with("<![CDATA[")
+                    && inner.ends_with("]]>")
+                {
+                    (true, &inner["<![CDATA[".len()..inner.len() - "]]>".len()])
+                } else {
+                    (false, inner)
+                };
+                if !cdata && text.contains('<') {
+                    reason = Some("mixed content".to_string());
+                    break;
+                }
+                if old_value.is_empty() {
+                    old_value = text.trim().to_string();
+                }
+                let encoded = if cdata {
+                    format!(
+                        "<![CDATA[{}]]>",
+                        edit.value.replace("]]>", "]]]]><![CDATA[>")
+                    )
+                } else {
+                    escape_xml_text(&edit.value)
+                };
+                local.push((
+                    start,
+                    end,
+                    format!("{}{}{}", &original[..lead], encoded, &original[original.len() - trail..]),
+                ));
+            } else if let Some((tag_start, tag_end, raw_name)) = &leaf.empty_tag {
+                let tag = &xml[*tag_start..*tag_end];
+                let Some(body) = tag.strip_suffix("/>") else {
+                    reason = Some("unexpected empty-element syntax".to_string());
+                    break;
+                };
+                local.push((
+                    *tag_start,
+                    *tag_end,
+                    format!("{body}>{}</{raw_name}>", escape_xml_text(&edit.value)),
+                ));
+            }
+        }
+
+        if let Some(reason) = reason {
+            skipped.push(DatasetSkip {
+                path: edit.path.clone(),
+                reason,
+            });
+            continue;
+        }
+        replacements.extend(local);
+        applied.push(XfaFieldValue {
+            path: edit.path.clone(),
+            value: old_value,
+        });
+    }
+
+    let mut out = xml.to_string();
+    replacements.sort_by(|a, b| b.0.cmp(&a.0));
+    for (start, end, text) in replacements {
+        out.replace_range(start..end, &text);
+    }
+
+    DatasetRewrite {
+        xml: out,
+        applied,
+        unmatched,
+        skipped,
+    }
+}
+
+/// Splits an XDP stream into `(name, start, end)` byte ranges.
+fn split_xdp_ranges(xml: &str) -> Vec<(String, usize, usize)> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut depth = 0usize;
+    let mut current: Option<(String, usize, usize)> = None;
+    let mut packets = Vec::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(event)) => {
+                let name = event.local_name().into_inner();
+                if current.is_none()
+                    && depth == 1
+                    && PACKET_NAMES
+                        .iter()
+                        .any(|known| known.eq_ignore_ascii_case(name))
+                {
+                    let end = reader.buffer_position() as usize;
+                    if let Some(start) = xml[..end].rfind('<') {
+                        current = Some((name.to_string(), start, depth + 1));
+                    }
+                }
+                depth += 1;
+            }
+            Ok(Event::End(_)) => {
+                depth = depth.saturating_sub(1);
+                if let Some((name, start, packet_depth)) = &current {
+                    if depth == packet_depth.saturating_sub(1) {
+                        let end = reader.buffer_position() as usize;
+                        packets.push((name.clone(), *start, end));
+                        current = None;
+                        if packets.len() >= MAX_PACKETS {
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    packets
+}
+
+fn rewrite_xdp_datasets(xml: &str, edits: &[DatasetEdit]) -> DatasetRewrite {
+    let range = split_xdp_ranges(xml)
+        .into_iter()
+        .find(|(name, _, _)| name.eq_ignore_ascii_case("datasets"));
+    let Some((_, start, end)) = range else {
+        return DatasetRewrite {
+            xml: xml.to_string(),
+            applied: Vec::new(),
+            unmatched: edits.iter().map(|edit| edit.path.clone()).collect(),
+            skipped: Vec::new(),
+        };
+    };
+    let packet = rewrite_dataset_values(&xml[start..end], edits);
+    let mut out = String::with_capacity(xml.len() + packet.xml.len());
+    out.push_str(&xml[..start]);
+    out.push_str(&packet.xml);
+    out.push_str(&xml[end..]);
+    DatasetRewrite {
+        xml: out,
+        ..packet
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamEncoding {
+    Plain,
+    Flate,
+}
+
+fn stream_encoding(stream: &Stream) -> Result<StreamEncoding, String> {
+    if stream.dict.has(b"F") {
+        return Err("external XFA stream".to_string());
+    }
+    if !stream.dict.has(b"Filter") {
+        return Ok(StreamEncoding::Plain);
+    }
+    if stream.dict.has(b"DecodeParms") || stream.dict.has(b"DP") {
+        return Err("stream DecodeParms are not re-encoded".to_string());
+    }
+    let filters = stream
+        .filters()
+        .map_err(|error| format!("stream filter cannot be read: {error}"))?;
+    match filters.as_slice() {
+        [] => Ok(StreamEncoding::Plain),
+        [name] if *name == b"FlateDecode" || *name == b"Fl" => Ok(StreamEncoding::Flate),
+        other => Err(format!(
+            "stream filter chain is not re-encodable: {:?}",
+            other
+                .iter()
+                .map(|name| String::from_utf8_lossy(name).into_owned())
+                .collect::<Vec<_>>()
+        )),
+    }
+}
+
+fn encode_packet_stream(stream: &Stream, xml: &str) -> Result<Stream, String> {
+    let encoding = stream_encoding(stream)?;
+    let mut dict = stream.dict.clone();
+    dict.remove(b"Length");
+    dict.remove(b"DecodeParms");
+    dict.remove(b"DP");
+    let content = match encoding {
+        StreamEncoding::Plain => {
+            dict.remove(b"Filter");
+            xml.as_bytes().to_vec()
+        }
+        StreamEncoding::Flate => {
+            use flate2::Compression;
+            use flate2::write::ZlibEncoder;
+            use std::io::Write;
+            let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
+            encoder
+                .write_all(xml.as_bytes())
+                .map_err(|error| format!("zlib encode failed: {error}"))?;
+            let bytes = encoder
+                .finish()
+                .map_err(|error| format!("zlib encode failed: {error}"))?;
+            dict.set("Filter", "FlateDecode");
+            bytes
+        }
+    };
+    Ok(Stream::new(dict, content).with_compression(false))
+}
+
+#[derive(Clone, Debug)]
+enum PacketSlot {
+    /// `/XFA` is an indirect stream (single XDP).
+    XdpObject(torcular_syntax::ObjectId),
+    /// `/XFA` is a direct stream in the AcroForm dictionary.
+    XdpDirect,
+    /// The datasets stream is an indirect object referenced by the array.
+    ArrayStream { stream: torcular_syntax::ObjectId },
+    /// The datasets stream is direct inside the array; `array` is None when
+    /// the array itself sits directly in the AcroForm dictionary.
+    ArrayDirect {
+        array: Option<torcular_syntax::ObjectId>,
+        index: usize,
+    },
+}
+
+fn catalog_acroform_id(document: &Document) -> Option<torcular_syntax::ObjectId> {
+    let catalog = document.catalog().ok()?;
+    match catalog.get(b"AcroForm").ok()? {
+        Object::Reference(id) => Some(*id),
+        _ => None,
+    }
+}
+
+/// Finds the `datasets` packet inside an array of name/stream pairs.
+fn dataset_array_entry(
+    document: &Document,
+    items: &[Object],
+) -> Result<Option<(usize, Option<torcular_syntax::ObjectId>)>, XfaError> {
+    if !items.len().is_multiple_of(2) {
+        return Err(XfaError::Malformed(
+            "/XFA array has an odd number of entries".to_string(),
+        ));
+    }
+    for (index, pair) in items.as_chunks::<2>().0.iter().enumerate() {
+        let Some(Object::String(bytes, _)) = resolve(document, &pair[0]) else {
+            continue;
+        };
+        let name = decode_text(bytes);
+        if !name.eq_ignore_ascii_case("datasets") && !name.eq_ignore_ascii_case("data") {
+            continue;
+        }
+        let value = resolve(document, &pair[1]).ok_or_else(|| {
+            XfaError::Malformed(format!("packet {name:?} is missing"))
+        })?;
+        match value {
+            Object::Stream(_) => {
+                let stream = match &pair[1] {
+                    Object::Reference(id) => Some(*id),
+                    _ => None,
+                };
+                return Ok(Some((index * 2 + 1, stream)));
+            }
+            other => {
+                return Err(XfaError::Malformed(format!(
+                    "packet {name:?} is not a stream but {}",
+                    object_type(other)
+                )));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn locate_packet(document: &Document, acroform_id: torcular_syntax::ObjectId) -> Result<Option<PacketSlot>, XfaError> {
+    let dict = document
+        .get_dictionary(acroform_id)
+        .map_err(|error| XfaError::Malformed(error.to_string()))?;
+    let Ok(xfa) = dict.get(b"XFA") else {
+        return Ok(None);
+    };
+    match xfa {
+        Object::Reference(id) => {
+            let object = document
+                .get_object(*id)
+                .map_err(|error| XfaError::Malformed(error.to_string()))?;
+            match object {
+                Object::Stream(_) => Ok(Some(PacketSlot::XdpObject(*id))),
+                Object::Array(items) => {
+                    let Some((index, stream)) = dataset_array_entry(document, items)? else {
+                        return Ok(None);
+                    };
+                    Ok(Some(match stream {
+                        Some(stream) => PacketSlot::ArrayStream { stream },
+                        None => PacketSlot::ArrayDirect {
+                            array: Some(*id),
+                            index,
+                        },
+                    }))
+                }
+                other => Err(XfaError::Malformed(format!(
+                    "/XFA has unexpected type {}",
+                    object_type(other)
+                ))),
+            }
+        }
+        Object::Stream(_) => Ok(Some(PacketSlot::XdpDirect)),
+        Object::Array(items) => {
+            let Some((index, stream)) = dataset_array_entry(document, items)? else {
+                return Ok(None);
+            };
+            Ok(Some(match stream {
+                Some(stream) => PacketSlot::ArrayStream { stream },
+                None => PacketSlot::ArrayDirect { array: None, index },
+            }))
+        }
+        other => Err(XfaError::Malformed(format!(
+            "/XFA has unexpected type {}",
+            object_type(other)
+        ))),
+    }
+}
+
+fn packet_stream<'a>(document: &'a Document, slot: &PacketSlot, acroform_id: torcular_syntax::ObjectId) -> Result<&'a Stream, XfaError> {
+    let object = match slot {
+        PacketSlot::XdpObject(id) | PacketSlot::ArrayStream { stream: id } => document
+            .get_object(*id)
+            .map_err(|error| XfaError::Malformed(error.to_string()))?,
+        PacketSlot::XdpDirect => document
+            .get_dictionary(acroform_id)
+            .ok()
+            .and_then(|dict| dict.get(b"XFA").ok())
+            .ok_or_else(|| XfaError::Malformed("XFA entry disappeared".to_string()))?,
+        PacketSlot::ArrayDirect { array, index } => {
+            let items = match array {
+                Some(id) => document
+                    .get_object(*id)
+                    .ok()
+                    .and_then(|object| object.as_array().ok()),
+                None => document
+                    .get_dictionary(acroform_id)
+                    .ok()
+                    .and_then(|dict| dict.get(b"XFA").ok())
+                    .and_then(|object| object.as_array().ok()),
+            }
+            .ok_or_else(|| XfaError::Malformed("XFA array disappeared".to_string()))?;
+            items
+                .get(*index)
+                .ok_or_else(|| XfaError::Malformed("XFA array entry disappeared".to_string()))?
+        }
+    };
+    object
+        .as_stream()
+        .map_err(|error| XfaError::Malformed(error.to_string()))
+}
+
+fn store_packet_stream(
+    document: &mut Document,
+    slot: &PacketSlot,
+    acroform_id: torcular_syntax::ObjectId,
+    stream: Stream,
+) -> Result<(), XfaError> {
+    let object = Object::Stream(stream);
+    match slot {
+        PacketSlot::XdpObject(id) | PacketSlot::ArrayStream { stream: id } => {
+            *document
+                .get_object_mut(*id)
+                .map_err(|error| XfaError::Malformed(error.to_string()))? = object;
+        }
+        PacketSlot::XdpDirect => {
+            document
+                .get_dictionary_mut(acroform_id)
+                .map_err(|error| XfaError::Malformed(error.to_string()))?
+                .set("XFA", object);
+        }
+        PacketSlot::ArrayDirect { array, index } => {
+            let items = match array {
+                Some(id) => document
+                    .get_object_mut(*id)
+                    .ok()
+                    .and_then(|object| object.as_array_mut().ok()),
+                None => document
+                    .get_dictionary_mut(acroform_id)
+                    .ok()
+                    .and_then(|dict| dict.get_mut(b"XFA").ok())
+                    .and_then(|object| object.as_array_mut().ok()),
+            }
+            .ok_or_else(|| XfaError::Malformed("XFA array disappeared".to_string()))?;
+            let slot = items
+                .get_mut(*index)
+                .ok_or_else(|| XfaError::Malformed("XFA array entry disappeared".to_string()))?;
+            *slot = object;
+        }
+    }
+    Ok(())
+}
+
+/// Rewrites the document's static `datasets` packet in place.
+///
+/// `Ok(None)` means the document has no AcroForm `/XFA` or no datasets
+/// packet, so there is nothing to write.  A packet whose stream cannot be
+/// re-encoded (external file, predictor parameters, an unusual filter chain)
+/// leaves the document untouched and reports every requested path as skipped.
+/// The rest of the document — template, xfdf, page streams — is not modified.
+pub fn write_dataset_edits(
+    document: &mut Document,
+    edits: &[DatasetEdit],
+) -> Result<Option<DatasetWrite>, XfaError> {
+    if edits.is_empty() {
+        return Ok(None);
+    }
+    let Some(acroform_id) = catalog_acroform_id(document) else {
+        return Ok(None);
+    };
+    let Some(slot) = locate_packet(document, acroform_id)? else {
+        return Ok(None);
+    };
+
+    let (rewrite, encoded) = {
+        let stream = packet_stream(document, &slot, acroform_id)?;
+        let xml = decode_stream(stream, "datasets")?;
+        // The `data` alias can carry XFDF; that is annotation data, not a
+        // datasets tree, and must not be rewritten.
+        let is_xdp = matches!(slot, PacketSlot::XdpObject(_) | PacketSlot::XdpDirect);
+        if !is_xdp && xml.contains("<xfdf") {
+            return Ok(None);
+        }
+        let rewrite = if is_xdp {
+            rewrite_xdp_datasets(&xml, edits)
+        } else {
+            rewrite_dataset_values(&xml, edits)
+        };
+        let encoded = if rewrite.applied.is_empty() {
+            None
+        } else {
+            match encode_packet_stream(stream, &rewrite.xml) {
+                Ok(stream) => Some(stream),
+                Err(reason) => {
+                    let mut report = DatasetWrite {
+                        applied: Vec::new(),
+                        unmatched: rewrite.unmatched.clone(),
+                        skipped: rewrite.skipped.clone(),
+                    };
+                    for applied in &rewrite.applied {
+                        report.skipped.push(DatasetSkip {
+                            path: applied.path.clone(),
+                            reason: reason.clone(),
+                        });
+                    }
+                    return Ok(Some(report));
+                }
+            }
+        };
+        (rewrite, encoded)
+    };
+
+    if let Some(stream) = encoded {
+        store_packet_stream(document, &slot, acroform_id, stream)?;
+    }
+    Ok(Some(DatasetWrite {
+        applied: rewrite.applied,
+        unmatched: rewrite.unmatched,
+        skipped: rewrite.skipped,
+    }))
 }
 
 /// XFDF value packets carry `name` attributes on `<field>` and text in
@@ -993,5 +1654,263 @@ mod tests {
         });
         plain.trailer.set("Root", catalog_id);
         assert_eq!(form_model(&plain), FormModel::AcroForm);
+    }
+
+    fn flate_stream(data: &str) -> Object {
+        use flate2::write::ZlibEncoder;
+        use std::io::Write;
+        let mut encoder = ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+        encoder.write_all(data.as_bytes()).unwrap();
+        Object::Stream(
+            Stream::new(
+                dictionary! { "Filter" => "FlateDecode" },
+                encoder.finish().unwrap(),
+            )
+            .with_compression(false),
+        )
+    }
+
+    fn packet_array(template: Object, datasets: Object) -> Object {
+        Object::Array(vec![
+            Object::string_literal(b"template".to_vec()),
+            template,
+            Object::string_literal(b"datasets".to_vec()),
+            datasets,
+        ])
+    }
+
+    fn xfa_dataset_xml() -> &'static str {
+        "<xfa:datasets xmlns:xfa=\"http://www.xfa.org/schema/xfa-data/1.0/\">\n  <xfa:data>\n    <form1>\n      <city>Oslo</city>\n      <zip>0150</zip>\n    </form1>\n  </xfa:data>\n</xfa:datasets>"
+    }
+
+    #[test]
+    fn rewrite_changes_only_the_text_node() {
+        let xml = "<xfa:datasets xmlns:xfa=\"urn:xfa\">\n  <xfa:data>\n    <!-- keep me -->\n    <form1 a=\"b\">\n      <city>Oslo</city>\n      <zip>0150</zip>\n    </form1>\n  </xfa:data>\n</xfa:datasets>";
+        let out = rewrite_dataset_values(
+            xml,
+            &[DatasetEdit {
+                path: "form1.city".to_string(),
+                value: "A & B <C>".to_string(),
+            }],
+        );
+        assert_eq!(
+            out.applied,
+            vec![XfaFieldValue {
+                path: "form1.city".to_string(),
+                value: "Oslo".to_string(),
+            }]
+        );
+        assert!(out.unmatched.is_empty());
+        assert!(out.skipped.is_empty());
+        assert_eq!(
+            out.xml,
+            "<xfa:datasets xmlns:xfa=\"urn:xfa\">\n  <xfa:data>\n    <!-- keep me -->\n    <form1 a=\"b\">\n      <city>A &amp; B &lt;C&gt;</city>\n      <zip>0150</zip>\n    </form1>\n  </xfa:data>\n</xfa:datasets>"
+        );
+    }
+
+    #[test]
+    fn rewrite_keeps_cdata_and_whitespace() {
+        let xml = "<xfa:datasets><xfa:data><form1><city>\n  <![CDATA[Oslo & co]]>\n</city></form1></xfa:data></xfa:datasets>";
+        let out = rewrite_dataset_values(
+            xml,
+            &[DatasetEdit {
+                path: "form1.city".to_string(),
+                value: "A & B ]]> C".to_string(),
+            }],
+        );
+        assert_eq!(
+            out.xml,
+            "<xfa:datasets><xfa:data><form1><city>\n  <![CDATA[A & B ]]]]><![CDATA[> C]]>\n</city></form1></xfa:data></xfa:datasets>"
+        );
+    }
+
+    #[test]
+    fn rewrite_expands_an_empty_element() {
+        let xml = "<xfa:datasets><xfa:data><form1><city a=\"1\"/></form1></xfa:data></xfa:datasets>";
+        let out = rewrite_dataset_values(
+            xml,
+            &[DatasetEdit {
+                path: "form1.city".to_string(),
+                value: "Berlin".to_string(),
+            }],
+        );
+        assert_eq!(
+            out.xml,
+            "<xfa:datasets><xfa:data><form1><city a=\"1\">Berlin</city></form1></xfa:data></xfa:datasets>"
+        );
+        assert_eq!(out.applied.len(), 1);
+    }
+
+    #[test]
+    fn rewrite_reports_missing_and_mixed_paths() {
+        let xml = "<xfa:datasets><xfa:data><form1><city>a<!--x-->b</city></form1></xfa:data></xfa:datasets>";
+        let out = rewrite_dataset_values(
+            xml,
+            &[
+                DatasetEdit {
+                    path: "form1.city".to_string(),
+                    value: "B".to_string(),
+                },
+                DatasetEdit {
+                    path: "form1.missing".to_string(),
+                    value: "C".to_string(),
+                },
+            ],
+        );
+        assert_eq!(out.xml, xml);
+        assert_eq!(out.unmatched, vec!["form1.missing".to_string()]);
+        assert_eq!(out.skipped.len(), 1);
+        assert_eq!(out.skipped[0].path, "form1.city");
+        assert_eq!(out.skipped[0].reason, "mixed content");
+    }
+
+    #[test]
+    fn write_rewrites_a_flate_array_and_keeps_the_template() {
+        let template = r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><subform name="form1"/></template>"#;
+        let mut document = xfa_document(packet_array(
+            flate_stream(template),
+            flate_stream(xfa_dataset_xml()),
+        ));
+        let report = write_dataset_edits(
+            &mut document,
+            &[DatasetEdit {
+                path: "form1.city".to_string(),
+                value: "Berlin".to_string(),
+            }],
+        )
+        .unwrap()
+        .expect("datasets packet");
+        assert_eq!(report.applied.len(), 1);
+        assert_eq!(report.applied[0].value, "Oslo");
+
+        let form = XfaForm::from_document(&document).unwrap().unwrap();
+        assert_eq!(form.packet("template"), Some(template));
+        let datasets = form.packet("datasets").expect("datasets");
+        assert!(datasets.contains("<city>Berlin</city>"));
+        assert!(datasets.contains("<zip>0150</zip>"));
+        assert_eq!(
+            form.dataset_values(),
+            vec![
+                XfaFieldValue {
+                    path: "form1.city".to_string(),
+                    value: "Berlin".to_string(),
+                },
+                XfaFieldValue {
+                    path: "form1.zip".to_string(),
+                    value: "0150".to_string(),
+                },
+            ]
+        );
+
+        // The packet keeps its original filter.
+        let catalog = document.catalog().unwrap();
+        let acroform = catalog
+            .get_deref(b"AcroForm", &document)
+            .unwrap()
+            .as_dict()
+            .unwrap();
+        let xfa = acroform.get(b"XFA").unwrap().as_array().unwrap();
+        let stream = xfa[3].as_stream().unwrap();
+        assert_eq!(stream.dict.get(b"Filter").unwrap().as_name().unwrap(), b"FlateDecode");
+    }
+
+    #[test]
+    fn write_rewrites_a_single_xdp_stream() {
+        let xdp = concat!(
+            "<xdp:xdp xmlns:xdp=\"http://ns.adobe.com/xdp/\">",
+            "<template xmlns=\"http://www.xfa.org/schema/xfa-template/3.3/\"><subform name=\"form1\"/></template>",
+            "<datasets xmlns=\"http://www.xfa.org/schema/xfa-data/1.0/\"><xfa:data xmlns:xfa=\"http://www.xfa.org/schema/xfa-data/1.0/\"><form1><city>Oslo</city></form1></xfa:data></datasets>",
+            "<config xmlns=\"http://www.xfa.org/schema/xfa-config/3.3/\"><dynamicRender>forbidden</dynamicRender></config>",
+            "</xdp:xdp>"
+        );
+        let mut document = xfa_document(flate_stream(xdp));
+        let report = write_dataset_edits(
+            &mut document,
+            &[DatasetEdit {
+                path: "form1.city".to_string(),
+                value: "Berlin".to_string(),
+            }],
+        )
+        .unwrap()
+        .expect("datasets packet");
+        assert_eq!(report.applied.len(), 1);
+        let form = XfaForm::from_document(&document).unwrap().unwrap();
+        assert!(form.packet("datasets").unwrap().contains("<city>Berlin</city>"));
+        assert!(form.packet("template").unwrap().contains("subform"));
+        assert_eq!(form.kind(), XfaKind::Static);
+    }
+
+    #[test]
+    fn write_leaves_a_plain_stream_unfiltered() {
+        let template = r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><subform name="form1"/></template>"#;
+        let mut document = xfa_document(packet_array(
+            packet_stream(template),
+            packet_stream(xfa_dataset_xml()),
+        ));
+        write_dataset_edits(
+            &mut document,
+            &[DatasetEdit {
+                path: "form1.city".to_string(),
+                value: "Berlin".to_string(),
+            }],
+        )
+        .unwrap()
+        .expect("datasets packet");
+        let catalog = document.catalog().unwrap();
+        let acroform = catalog
+            .get_deref(b"AcroForm", &document)
+            .unwrap()
+            .as_dict()
+            .unwrap();
+        let xfa = acroform.get(b"XFA").unwrap().as_array().unwrap();
+        assert!(xfa[3].as_stream().unwrap().dict.get(b"Filter").is_err());
+    }
+
+
+    #[test]
+    fn write_ignores_the_xfdf_data_alias() {
+        let template = packet_stream(
+            r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><subform name="form1"/></template>"#,
+        );
+        let xfdf = packet_stream(r#"<xfdf xmlns="http://ns.adobe.com/xfdf/"><fields/></xfdf>"#);
+        let mut document = xfa_document(Object::Array(vec![
+            Object::string_literal(b"template".to_vec()),
+            template,
+            Object::string_literal(b"data".to_vec()),
+            xfdf,
+        ]));
+        assert_eq!(
+            write_dataset_edits(
+                &mut document,
+                &[DatasetEdit {
+                    path: "form1.city".to_string(),
+                    value: "Berlin".to_string(),
+                }],
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn write_reports_no_datasets_packet() {
+        let template = packet_stream(
+            r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><subform name="form1"/></template>"#,
+        );
+        let mut document = xfa_document(Object::Array(vec![
+            Object::string_literal(b"template".to_vec()),
+            template,
+        ]));
+        assert_eq!(
+            write_dataset_edits(
+                &mut document,
+                &[DatasetEdit {
+                    path: "form1.city".to_string(),
+                    value: "Berlin".to_string(),
+                }],
+            )
+            .unwrap(),
+            None
+        );
     }
 }
