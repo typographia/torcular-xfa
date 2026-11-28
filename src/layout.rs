@@ -199,6 +199,7 @@ pub fn layout_page(
         .packet("template")
         .ok_or_else(|| XfaError::Malformed("no template packet".to_string()))?;
     let root = parse_xml(template)?;
+    let locale_set = form.packet("localeSet").map(parse_xml).transpose()?;
     let mut builder = Builder {
         page_height: 792.0,
         page_width: 612.0,
@@ -206,6 +207,8 @@ pub fn layout_page(
         warnings: Vec::new(),
         page_area: String::new(),
         measure,
+        locale_set,
+        default_locale: String::new(),
     };
     builder.run(&root, page_number.max(1), page_count.max(1))?;
     Ok(XfaLayoutPage {
@@ -443,6 +446,11 @@ struct Builder<'a> {
     warnings: Vec<String>,
     page_area: String,
     measure: &'a dyn TextMeasure,
+    /// Parsed localeSet packet, used for the display picture of date/time
+    /// values (CXFA_Node::GetPictureContent, cxfa_node.cpp:5041).
+    locale_set: Option<El>,
+    /// Inherited locale for nodes without a locale attribute.
+    default_locale: String,
 }
 
 impl<'a> Builder<'a> {
@@ -488,6 +496,11 @@ impl<'a> Builder<'a> {
                 "template has no body subform".to_string(),
             ));
         };
+        self.default_locale = body
+            .attr("locale")
+            .or_else(|| template.attr("locale"))
+            .unwrap_or("en_US")
+            .to_string();
 
         let body_area = Tr {
             x: cx,
@@ -590,15 +603,14 @@ impl<'a> Builder<'a> {
             )
         });
 
+        let check_ui = ui.as_deref() == Some("checkButton");
+        let (check_round, check_mark) = if check_ui {
+            check_button_style(node)
+        } else {
+            (false, "cross")
+        };
+
         if let Some(value) = node.child("value") {
-            if value.child("date").is_some()
-                || value.child("time").is_some()
-                || value.child("dateTime").is_some()
-            {
-                self.warn(
-                    "date/time locale formatting is not implemented; raw value shown".to_string(),
-                );
-            }
             if value.child("exData").is_some() {
                 self.warn("rich text exData is flattened to plain text".to_string());
             }
@@ -621,7 +633,7 @@ impl<'a> Builder<'a> {
 
         // A check button's widget is a square of the ui size, aligned inside
         // the content area (cxfa_ffcheckbutton.cpp:104-160).
-        if ui.as_deref() == Some("checkButton") {
+        if check_ui {
             let size = node
                 .child("ui")
                 .and_then(|ui| ui.child("checkButton"))
@@ -653,17 +665,22 @@ impl<'a> Builder<'a> {
             let mut item = XfaItem::border(&name, rect);
             item.edge = Some(style);
             item.edge_thickness = thickness;
-            // The goldens leave a check box white; every editable field is
-            // filled.  pdfium's theme uses white for both, so this only
-            // affects the check box and follows the golden.
-            item.fill = explicit_fill.or(
-                if is_widget && !caption_inside && ui.as_deref() != Some("checkButton") {
-                    Some(DEFAULT_WIDGET_FILL)
-                } else {
-                    None
-                },
-            );
-            item.ui = ui.clone();
+            // The goldens fill every widget, check boxes included; pdfium's
+            // own FWL theme paints white, so this follows the golden (the
+            // content reference for XFA).
+            item.fill = explicit_fill.or(if is_widget && !caption_inside {
+                Some(DEFAULT_WIDGET_FILL)
+            } else {
+                None
+            });
+            item.ui = if check_ui {
+                Some(format!(
+                    "checkButton:{}",
+                    if check_round { "round" } else { "square" }
+                ))
+            } else {
+                ui.clone()
+            };
             self.items.push(item);
         }
 
@@ -791,7 +808,18 @@ impl<'a> Builder<'a> {
 
         // Editable widget value text.
         if is_widget {
-            if let Some(value) = resolve_value(node) {
+            // An always-open choice list paints one row per item; a combo
+            // keeps a single line and adds the drop-down button.
+            let choice = if ui.as_deref() == Some("choiceList") {
+                Some(choice_list_open(node))
+            } else {
+                None
+            };
+            if choice == Some(ChoiceOpen::List) {
+                self.layout_list_box(&name, node, content_box, thickness, ui.clone());
+                return;
+            }
+            if let Some(value) = self.display_value(node) {
                 if !value.is_empty() {
                     let font = node_font(node);
                     let para = node.child("para");
@@ -801,7 +829,7 @@ impl<'a> Builder<'a> {
                     // UI margin (the edge thickness when the ui margin is
                     // absent), cxfa_node.cpp:3171.
                     let text_box = content_box.deflate(thickness, thickness, thickness, thickness);
-                    if ui.as_deref() != Some("checkButton") {
+                    if !check_ui {
                         let run = self.text_run(
                             TextMeta {
                                 role: "value",
@@ -830,22 +858,31 @@ impl<'a> Builder<'a> {
                     }
                 }
             }
-            if ui.as_deref() == Some("checkButton") {
-                // XFA paints a check/cross mark for the on state.
-                let checked = node
-                    .child("value")
-                    .and_then(|v| v.child("integer"))
-                    .and_then(|i| i.text.trim().parse::<i64>().ok())
-                    .is_some_and(|value| value == 1);
-                if checked {
-                    self.warn("check-mark raster is not implemented; marker emitted".to_string());
-                    let mut item = XfaItem::border(&name, to_pdf(content_box, self.page_height));
-                    item.edge = Some(XfaEdgeStyle::Solid);
-                    item.edge_thickness = 1.5;
-                    item.fill = None;
-                    item.ui = Some("checkMark".to_string());
-                    self.items.push(item);
-                }
+            if choice == Some(ChoiceOpen::Combo) {
+                // CFWL_ComboBox::Layout reserves the theme scroll-bar width
+                // (9 pt) on the right for the button; the border is 1 pt.
+                // cfwl_combobox.cpp:293-305, cxfa_fwltheme.cpp:220.
+                let field = to_pdf(content_box, self.page_height);
+                let button = XfaBox {
+                    left: field.right - 9.0,
+                    bottom: field.bottom + 1.0,
+                    right: field.right - 1.0,
+                    top: field.top - 1.0,
+                };
+                let mut item = XfaItem::border(&name, button);
+                item.edge = Some(XfaEdgeStyle::Solid);
+                item.edge_thickness = 1.0;
+                item.fill = Some(COMBO_BUTTON_FILL);
+                item.ui = Some("comboButton".to_string());
+                self.items.push(item);
+            }
+            if check_ui && check_state(node) {
+                let mut item = XfaItem::border(&name, to_pdf(content_box, self.page_height));
+                item.edge = Some(XfaEdgeStyle::Solid);
+                item.edge_thickness = 1.0;
+                item.fill = None;
+                item.ui = Some(format!("checkMark:{check_mark}"));
+                self.items.push(item);
             }
             return;
         }
@@ -951,11 +988,490 @@ impl<'a> Builder<'a> {
             line_height,
         }
     }
+
+    /// Value text as the widget displays it: date/time values use the
+    /// locale display picture (CXFA_Node::GetPictureContent, cxfa_node.cpp:
+    /// 5013-5095), password edits show one bullet per character, and every
+    /// other value is the raw content.
+    fn display_value(&mut self, node: &El) -> Option<String> {
+        let value = node.child("value")?;
+        for (kind, element) in [("date", "date"), ("time", "time"), ("dateTime", "dateTime")] {
+            if let Some(content) = value.child(element) {
+                let raw = unescape(&content.all_text());
+                if raw.trim().is_empty() {
+                    return None;
+                }
+                return Some(self.format_temporal(node, kind, raw.trim()));
+            }
+        }
+        let mut text = resolve_value(node)?;
+        if node
+            .child("ui")
+            .and_then(|ui| ui.child("passwordEdit"))
+            .is_some()
+        {
+            text = text.chars().map(|_| '\u{2022}').collect();
+        }
+        Some(text)
+    }
+
+    /// Formats a date/time value with the display picture.  Month and day
+    /// names are out of scope, so a pattern that needs them keeps the raw
+    /// value and reports a warning instead of guessing a locale.
+    fn format_temporal(&mut self, node: &El, kind: &str, raw: &str) -> String {
+        let explicit = node
+            .child("format")
+            .and_then(|format| format.child("picture"))
+            .map(|picture| unescape(&picture.all_text()))
+            .filter(|picture| !picture.trim().is_empty());
+        let locale = node
+            .attr("locale")
+            .unwrap_or(self.default_locale.as_str())
+            .to_string();
+        let pattern = match explicit {
+            Some(pattern) => Some(pattern),
+            None => match kind {
+                "date" => self.locale_pattern(&locale, "date", "med"),
+                "time" => self.locale_pattern(&locale, "time", "med"),
+                _ => match (
+                    self.locale_pattern(&locale, "date", "med"),
+                    self.locale_pattern(&locale, "time", "med"),
+                ) {
+                    (Some(date), Some(time)) => Some(format!("{date}T{time}")),
+                    _ => None,
+                },
+            },
+        };
+        let Some(pattern) = pattern else {
+            self.warn(format!(
+                "no display picture for {kind} value; raw value shown"
+            ));
+            return raw.to_string();
+        };
+        // The M3a slice formats numeric pictures only.  A picture with
+        // non-ASCII literals (zh_HK uses the CJK date units) is left raw:
+        // the substitute Latin face has no glyphs for the literals, so a
+        // formatted run would vanish at paint time.
+        if !pattern.is_ascii() {
+            self.warn(format!(
+                "{kind} picture {pattern:?} has non-ASCII literals; raw value shown"
+            ));
+            return raw.to_string();
+        }
+        let formatted =
+            match kind {
+                "date" => parse_date_value(raw)
+                    .and_then(|(y, m, d)| format_date_pattern(&pattern, y, m, d)),
+                "time" => parse_time_value(raw)
+                    .and_then(|(h, mi, s)| format_time_pattern(&pattern, h, mi, s)),
+                _ => parse_date_value(raw).zip(parse_time_value(raw)).and_then(
+                    |((y, m, d), (h, mi, s))| format_date_time_pattern(&pattern, y, m, d, h, mi, s),
+                ),
+            };
+        match formatted {
+            Some(text) => text,
+            None => {
+                self.warn(format!(
+                    "{kind} picture {pattern:?} needs names or is unsupported; raw value shown"
+                ));
+                raw.to_string()
+            }
+        }
+    }
+
+    /// Medium date/time picture for one locale from the localeSet packet.
+    fn locale_pattern(&self, locale: &str, group: &str, category: &str) -> Option<String> {
+        let root = self.locale_set.as_ref()?;
+        let container = match group {
+            "date" => "datePatterns",
+            "time" => "timePatterns",
+            _ => return None,
+        };
+        let child = match group {
+            "date" => "datePattern",
+            "time" => "timePattern",
+            _ => return None,
+        };
+        let find = |name: &str| {
+            root.kids("locale")
+                .find(|candidate| candidate.attr("name") == Some(name))
+                .and_then(|locale| locale.child(container))
+                .and_then(|patterns| {
+                    patterns
+                        .kids(child)
+                        .find(|pattern| pattern.attr("name") == Some(category))
+                })
+                .map(|pattern| unescape(&pattern.all_text()))
+                .filter(|text| !text.trim().is_empty())
+        };
+        find(locale).or_else(|| root.kids("locale").next().and_then(|_| find("en_US")))
+    }
+
+    /// Always-open choice lists paint one line per item and highlight the
+    /// selected one (CFWL_ListBox, cfwl_listboxtp.cpp:31-70).
+    fn layout_list_box(
+        &mut self,
+        name: &str,
+        node: &El,
+        content_box: Tr,
+        thickness: f64,
+        ui: Option<String>,
+    ) {
+        let font = node_font(node);
+        // CFWL_ListBox::CalcItemHeight: font size + 2 * kItemTextMargin
+        // (cfwl_listbox.cpp:33,600-603).
+        let line_height = font.size + 4.0;
+        let items: Vec<String> = node
+            .child("items")
+            .map(|items| {
+                items
+                    .children
+                    .iter()
+                    .map(|item| unescape(&item.all_text()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let selected = raw_value(node)
+            .and_then(|value| items.iter().position(|item| item.trim() == value.trim()));
+        let inner = content_box.deflate(thickness, thickness, thickness, thickness);
+        let bottom = inner.y + inner.h;
+        let mut top = inner.y;
+        for (index, item) in items.iter().enumerate() {
+            // The widget clips rows to its box; do not paint a row that
+            // would extend past the bottom edge (the golden clips its last
+            // row, which a stream without a clip path cannot reproduce).
+            if top + line_height > bottom {
+                break;
+            }
+            let row = Tr {
+                x: inner.x,
+                y: top,
+                w: inner.w,
+                h: line_height.min(bottom - top),
+            };
+            if selected == Some(index) {
+                let mut highlight = XfaItem::border(name, to_pdf(row, self.page_height));
+                highlight.edge = None;
+                highlight.fill = Some(LIST_SELECTION_FILL);
+                highlight.ui = Some("choiceRow".to_string());
+                self.items.push(highlight);
+            }
+            let mut row_font = font.clone();
+            if selected == Some(index) {
+                row_font.color = [0xFF, 0xFF, 0xFF, 0xFF];
+            }
+            // The item's line step is its height (cfde_textout.cpp:333-335,
+            // 418) and the golden's single line sits on the step's bottom.
+            // The painter derives the baseline from rect.top + ascent, so
+            // place the rect top to put the baseline on the step bottom.
+            let text_top = line_height - font.size * ASCENT_FACTOR;
+            let run = self.text_run(
+                TextMeta {
+                    role: "value",
+                    align: "left",
+                    valign: "top",
+                },
+                item,
+                row.deflate(2.0, text_top, 2.0, 2.0),
+                &row_font,
+                node.child("para"),
+            );
+            self.items.push(XfaItem {
+                kind: XfaItemKind::Text,
+                name: name.to_string(),
+                rect: run.rect,
+                fill: None,
+                edge: None,
+                edge_thickness: 0.0,
+                ui: ui.clone(),
+                bind: node
+                    .child("bind")
+                    .and_then(|b| b.attr("match"))
+                    .map(str::to_string),
+                text: Some(run),
+            });
+            top += line_height;
+        }
+    }
 }
 
 fn ui_kind(node: &El) -> Option<String> {
     let ui = node.child("ui")?;
     ui.children.first().map(|child| child.name.clone())
+}
+
+/// Combo-box drop-down button fill (cfwl_widgettp.cpp:65, normal state).
+const COMBO_BUTTON_FILL: [u8; 4] = [0xAF, 0xCC, 0xFB, 0xFF];
+/// List-box selected row fill (cfwl_utils.h:24 kFwlThemeColorBackgroundSelected).
+const LIST_SELECTION_FILL: [u8; 4] = [153, 193, 218, 0xFF];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChoiceOpen {
+    /// open="userControl" (the default): one line plus a drop-down button.
+    Combo,
+    /// open="always" / "multiSelect": every item is a row.
+    List,
+}
+
+fn choice_list_open(node: &El) -> ChoiceOpen {
+    let open = node
+        .child("ui")
+        .and_then(|ui| ui.child("choiceList"))
+        .and_then(|choice| choice.attr("open"));
+    match open {
+        Some("always") | Some("multiSelect") => ChoiceOpen::List,
+        _ => ChoiceOpen::Combo,
+    }
+}
+
+/// Check-button shape and mark.  The XFA mark attribute names the sign
+/// (cxfa_ffcheckbutton.cpp:64-100); the AcroForm /MK /CA codes 4 8 H l n u
+/// are accepted as aliases.  shape="round" falls back to the circle mark.
+fn check_button_style(node: &El) -> (bool, &'static str) {
+    let check = node.child("ui").and_then(|ui| ui.child("checkButton"));
+    let round = check.and_then(|button| button.attr("shape")) == Some("round");
+    let mark = check
+        .and_then(|button| button.attr("mark"))
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mark = match mark.as_str() {
+        "check" | "4" => "check",
+        "cross" | "8" => "cross",
+        "circle" | "l" => "circle",
+        "diamond" | "u" => "diamond",
+        "square" | "n" => "square",
+        "star" | "h" => "star",
+        _ => {
+            if round {
+                "circle"
+            } else {
+                "cross"
+            }
+        }
+    };
+    (round, mark)
+}
+
+/// A check button is on when its raw value equals the first item
+/// (CXFA_Node::GetCheckState, cxfa_node.cpp:4217-4240).  A nil or empty
+/// value is off, and the second item is the neutral state, which the golden
+/// paints as nothing when allowNeutral is absent.
+fn check_state(node: &El) -> bool {
+    let Some(raw) = raw_value(node) else {
+        return false;
+    };
+    let Some(items) = node.child("items") else {
+        return false;
+    };
+    items
+        .children
+        .first()
+        .map(|first| unescape(&first.all_text()).trim() == raw.trim())
+        .unwrap_or(false)
+}
+
+/// First non-empty child content of value (<value><integer>1</integer>).
+fn raw_value(node: &El) -> Option<String> {
+    let value = node.child("value")?;
+    value
+        .children
+        .iter()
+        .map(|child| unescape(&child.all_text()))
+        .find(|text| !text.trim().is_empty())
+}
+
+/// Parses a date value: 20160406, 2016-04-06 or, when the year is last,
+/// 06/04/2016.  Returns (year, month, day).
+fn parse_date_value(raw: &str) -> Option<(i32, u32, u32)> {
+    let parts: Vec<&str> = raw
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|part| !part.is_empty())
+        .collect();
+    let (year, month, day) = match parts.as_slice() {
+        [single] if single.len() == 8 => (
+            single[0..4].parse().ok()?,
+            single[4..6].parse().ok()?,
+            single[6..8].parse().ok()?,
+        ),
+        [year, month, day] if year.len() == 4 => {
+            (year.parse().ok()?, month.parse().ok()?, day.parse().ok()?)
+        }
+        [day, month, year] if year.len() == 4 => {
+            (year.parse().ok()?, month.parse().ok()?, day.parse().ok()?)
+        }
+        _ => return None,
+    };
+    (1..=12).contains(&month).then_some((year, month, day))
+}
+
+/// Parses a time value (134505, 13:45:05).
+fn parse_time_value(raw: &str) -> Option<(u32, u32, u32)> {
+    let parts: Vec<&str> = raw
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|part| !part.is_empty())
+        .collect();
+    let (hour, minute, second) = match parts.as_slice() {
+        [single] if single.len() == 6 => (
+            single[0..2].parse().ok()?,
+            single[2..4].parse().ok()?,
+            single[4..6].parse().ok()?,
+        ),
+        [hour, minute, second] => (
+            hour.parse().ok()?,
+            minute.parse().ok()?,
+            second.parse().ok()?,
+        ),
+        _ => return None,
+    };
+    (hour < 24 && minute < 60 && second < 60).then_some((hour, minute, second))
+}
+
+/// Formats a date picture pattern.  MMM/MMMM (month names) and E/G
+/// (day/era names) are deliberately unsupported: they would need locale
+/// symbols, and the M3a slice covers numeric pictures only.
+fn format_date_pattern(pattern: &str, year: i32, month: u32, day: u32) -> Option<String> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = String::new();
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '\'' {
+            index += 1;
+            while index < chars.len() {
+                if chars[index] == '\'' {
+                    if chars.get(index + 1) == Some(&'\'') {
+                        out.push('\'');
+                        index += 2;
+                        continue;
+                    }
+                    index += 1;
+                    break;
+                }
+                out.push(chars[index]);
+                index += 1;
+            }
+            continue;
+        }
+        if ch.is_ascii_alphabetic() {
+            let start = index;
+            while index < chars.len() && chars[index] == ch {
+                index += 1;
+            }
+            let count = index - start;
+            match ch {
+                'Y' => match count {
+                    4 => out.push_str(&format!("{year:04}")),
+                    2 => out.push_str(&format!("{:02}", year.rem_euclid(100))),
+                    _ => return None,
+                },
+                'M' => match count {
+                    1 => out.push_str(&month.to_string()),
+                    2 => out.push_str(&format!("{month:02}")),
+                    _ => return None,
+                },
+                'D' => match count {
+                    1 => out.push_str(&day.to_string()),
+                    2 => out.push_str(&format!("{day:02}")),
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        } else {
+            out.push(ch);
+            index += 1;
+        }
+    }
+    Some(out)
+}
+
+/// Formats a time picture pattern; meridiem (A) and zone (Z) are locale
+/// symbols, so a pattern that uses them keeps the raw value.
+fn format_time_pattern(pattern: &str, hour: u32, minute: u32, second: u32) -> Option<String> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = String::new();
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '\'' {
+            index += 1;
+            while index < chars.len() {
+                if chars[index] == '\'' {
+                    if chars.get(index + 1) == Some(&'\'') {
+                        out.push('\'');
+                        index += 2;
+                        continue;
+                    }
+                    index += 1;
+                    break;
+                }
+                out.push(chars[index]);
+                index += 1;
+            }
+            continue;
+        }
+        if ch.is_ascii_alphabetic() {
+            let start = index;
+            while index < chars.len() && chars[index] == ch {
+                index += 1;
+            }
+            let count = index - start;
+            match ch {
+                'H' => match count {
+                    1 => out.push_str(&hour.to_string()),
+                    2 => out.push_str(&format!("{hour:02}")),
+                    _ => return None,
+                },
+                'h' => {
+                    let clock = if hour.is_multiple_of(12) {
+                        12
+                    } else {
+                        hour % 12
+                    };
+                    match count {
+                        1 => out.push_str(&clock.to_string()),
+                        2 => out.push_str(&format!("{clock:02}")),
+                        _ => return None,
+                    }
+                }
+                'M' => match count {
+                    1 => out.push_str(&minute.to_string()),
+                    2 => out.push_str(&format!("{minute:02}")),
+                    _ => return None,
+                },
+                'S' => match count {
+                    1 => out.push_str(&second.to_string()),
+                    2 => out.push_str(&format!("{second:02}")),
+                    _ => return None,
+                },
+                // Meridiem, zone, era, day names.
+                'A' | 'a' | 'Z' | 'z' | 'G' | 'E' => return None,
+                // XFA uses T between date and time pictures.
+                'T' => out.push('T'),
+                _ => return None,
+            }
+        } else {
+            out.push(ch);
+            index += 1;
+        }
+    }
+    Some(out)
+}
+
+/// dateTime pictures are date picture + literal T + time picture
+/// (cxfa_node.cpp:5078-5084).
+fn format_date_time_pattern(
+    pattern: &str,
+    year: i32,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+) -> Option<String> {
+    let (date, time) = pattern.split_once('T')?;
+    let date = format_date_pattern(date, year, month, day)?;
+    let time = format_time_pattern(time, hour, minute, second)?;
+    Some(format!("{date}T{time}"))
 }
 
 fn border_style(border: Option<&El>) -> (Option<XfaEdgeStyle>, f64) {
@@ -1327,12 +1843,235 @@ mod tests {
         let border = &page.items[0];
         assert!((border.rect.width() - 10.0).abs() < 0.01);
         assert!((border.rect.height() - 10.0).abs() < 0.01);
-        // A check box stays white; the goldens fill only editable fields.
-        assert_eq!(border.fill, None);
+        // The golden fills the check box with the widget background.
+        assert_eq!(border.fill, Some(DEFAULT_WIDGET_FILL));
+        assert_eq!(border.ui.as_deref(), Some("checkButton:square"));
         // Field x is 171pt, margin 1mm -> 173.835; y is 180 + 4 (centred).
         assert!((border.rect.left - 173.835).abs() < 0.01);
         assert!((border.rect.top - 608.0).abs() < 0.01);
         let caption = page.items[1].text.as_ref().unwrap();
         assert!((caption.origin_x - 188.008).abs() < 0.01);
+
+        // The on state paints a cross over the same box.
+        let mark = page
+            .items
+            .iter()
+            .find(|item| item.ui.as_deref() == Some("checkMark:cross"))
+            .unwrap();
+        assert_eq!(mark.kind, XfaItemKind::Border);
+        assert!((mark.rect.left - border.rect.left).abs() < 0.01);
+    }
+
+    fn form_with_packets(template: &str, extra: &[(&str, &str)]) -> XfaForm {
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+        });
+        let mut packets = vec![
+            Object::string_literal(b"template".to_vec()),
+            Object::Stream(Stream::new(dictionary! {}, template.as_bytes().to_vec())),
+        ];
+        for (name, data) in extra {
+            packets.push(Object::string_literal(name.as_bytes().to_vec()));
+            packets.push(Object::Stream(Stream::new(
+                dictionary! {},
+                data.as_bytes().to_vec(),
+            )));
+        }
+        let acroform_id = document.add_object(dictionary! {
+            "Fields" => Vec::<Object>::new(),
+            "XFA" => Object::Array(packets),
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+            "AcroForm" => Object::Reference(acroform_id),
+        });
+        document.trailer.set("Root", catalog_id);
+        XfaForm::from_document(&document).unwrap().unwrap()
+    }
+
+    fn page_template(body: &str) -> String {
+        format!(
+            r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+              <subform name="form1" layout="tb">
+                <pageSet>
+                  <pageArea name="Page1"><contentArea x="0.25in" y="0.25in" w="576pt" h="756pt"/><medium short="612pt" long="792pt"/></pageArea>
+                </pageSet>
+                <subform w="576pt" h="756pt">{body}</subform>
+              </subform>
+            </template>"#
+        )
+    }
+
+    #[test]
+    fn radio_round_checks_the_first_item_as_a_circle() {
+        let template = page_template(
+            r#"<field name="Radio" x="20mm" y="20mm" w="28mm" h="6mm">
+              <ui><checkButton shape="round"><border><edge stroke="lowered"/></border></checkButton></ui>
+              <value><text>2</text></value>
+              <items><text>2</text></items>
+            </field>"#,
+        );
+        let page = layout(&form(&template)).unwrap();
+        let border = page
+            .items
+            .iter()
+            .find(|item| item.kind == XfaItemKind::Border)
+            .unwrap();
+        assert_eq!(border.ui.as_deref(), Some("checkButton:round"));
+        let mark = page
+            .items
+            .iter()
+            .find(|item| item.ui.as_deref() == Some("checkMark:circle"))
+            .unwrap();
+        assert!((mark.rect.width() - border.rect.width()).abs() < 0.01);
+    }
+
+    #[test]
+    fn check_button_off_state_paints_no_mark() {
+        let template = page_template(
+            r#"<field name="Check" x="20mm" y="20mm" w="28mm" h="6mm">
+              <ui><checkButton><border><edge stroke="lowered"/></border></checkButton></ui>
+              <value><integer>0</integer></value>
+              <items><integer>1</integer><integer>0</integer></items>
+            </field>"#,
+        );
+        let page = layout(&form(&template)).unwrap();
+        assert!(!page.items.iter().any(|item| item
+            .ui
+            .as_deref()
+            .is_some_and(|ui| ui.starts_with("checkMark"))));
+    }
+
+    #[test]
+    fn password_edit_masks_the_value() {
+        let template = page_template(
+            r#"<field name="Password" x="20mm" y="20mm" w="40mm" h="8mm">
+              <ui><passwordEdit><border><edge stroke="lowered"/></border></passwordEdit></ui>
+              <value><text>123</text></value>
+            </field>"#,
+        );
+        let page = layout(&form(&template)).unwrap();
+        let value = page
+            .items
+            .iter()
+            .filter_map(|item| item.text.as_ref())
+            .find(|run| run.role == "value")
+            .unwrap();
+        assert_eq!(value.text, "\u{2022}\u{2022}\u{2022}");
+    }
+
+    const ZH_CN_LOCALE: &str = r#"<localeSet xmlns="http://www.xfa.org/schema/xfa-locale-set/2.7/">
+      <locale name="zh_CN"><datePatterns><datePattern name="med">YYYY-M-D</datePattern></datePatterns></locale>
+      <locale name="en_US"><datePatterns><datePattern name="med">MMM D, YYYY</datePattern></datePatterns></locale>
+    </localeSet>"#;
+
+    fn date_template(locale: &str) -> String {
+        page_template(&format!(
+            r#"<field name="Date" locale="{locale}" x="20mm" y="20mm" w="60mm" h="8mm">
+              <ui><dateTimeEdit><border><edge stroke="lowered"/></border></dateTimeEdit></ui>
+              <value><date>20160406</date></value>
+            </field>"#
+        ))
+    }
+
+    #[test]
+    fn date_value_uses_the_numeric_locale_picture() {
+        let form = form_with_packets(&date_template("zh_CN"), &[("localeSet", ZH_CN_LOCALE)]);
+        let page = layout(&form).unwrap();
+        let value = page
+            .items
+            .iter()
+            .filter_map(|item| item.text.as_ref())
+            .find(|run| run.role == "value")
+            .unwrap();
+        assert_eq!(value.text, "2016-4-6");
+    }
+
+    #[test]
+    fn date_picture_with_month_names_keeps_the_raw_value() {
+        let form = form_with_packets(&date_template("en_US"), &[("localeSet", ZH_CN_LOCALE)]);
+        let page = layout(&form).unwrap();
+        let value = page
+            .items
+            .iter()
+            .filter_map(|item| item.text.as_ref())
+            .find(|run| run.role == "value")
+            .unwrap();
+        assert_eq!(value.text, "20160406");
+        assert!(page
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("raw value shown")));
+    }
+
+    #[test]
+    fn combo_box_reserves_the_drop_down_button() {
+        let template = page_template(
+            r#"<field name="Combo" x="20mm" y="20mm" w="60mm" h="10mm">
+              <ui><choiceList><border><edge stroke="lowered"/></border></choiceList></ui>
+              <value><text>China</text></value>
+              <items><text>China</text><text>Japan</text></items>
+            </field>"#,
+        );
+        let page = layout(&form(&template)).unwrap();
+        let border = page
+            .items
+            .iter()
+            .find(|item| {
+                item.kind == XfaItemKind::Border && item.ui.as_deref() == Some("choiceList")
+            })
+            .unwrap();
+        let button = page
+            .items
+            .iter()
+            .find(|item| item.ui.as_deref() == Some("comboButton"))
+            .unwrap();
+        assert!((button.rect.width() - 8.0).abs() < 0.01);
+        assert!((button.rect.right - (border.rect.right - 1.0)).abs() < 0.01);
+        assert!((button.rect.top - (border.rect.top - 1.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn list_box_paints_every_item_and_the_selected_row() {
+        let template = page_template(
+            r#"<field name="List" x="20mm" y="20mm" w="60mm" h="20mm">
+              <ui><choiceList open="always"><border><edge stroke="lowered"/></border></choiceList></ui>
+              <value><text>b</text></value>
+              <items><text>a</text><text>b</text><text>c</text></items>
+            </field>"#,
+        );
+        let page = layout(&form(&template)).unwrap();
+        let texts: Vec<&str> = page
+            .items
+            .iter()
+            .filter_map(|item| item.text.as_ref())
+            .filter(|run| run.role == "value")
+            .map(|run| run.text.as_str())
+            .collect();
+        assert_eq!(texts, ["a", "b", "c"]);
+        let highlight = page
+            .items
+            .iter()
+            .find(|item| item.ui.as_deref() == Some("choiceRow"))
+            .unwrap();
+        let selected = page
+            .items
+            .iter()
+            .find(|item| item.text.as_ref().is_some_and(|run| run.text == "b"))
+            .unwrap();
+        assert!(highlight.rect.top >= selected.rect.top);
+        assert!(highlight.rect.bottom >= selected.rect.bottom);
     }
 }
