@@ -230,6 +230,13 @@ pub fn layout_page_with_datasets(
         } else {
             Vec::new()
         },
+        dataset_tree: if bind_datasets {
+            form.dataset_tree()
+        } else {
+            None
+        },
+        data_scope: None,
+        instance_depth: 0,
     };
     builder.run(&root, page_number.max(1), page_count.max(1))?;
     Ok(XfaLayoutPage {
@@ -454,6 +461,33 @@ impl Tr {
     }
 }
 
+/// `<occur>` bounds of a repeating subform.  `max = -1` is unbounded;
+/// the XFA defaults are min=1, max=1, initial=1.
+#[derive(Clone, Copy, Debug)]
+struct Occur {
+    min: usize,
+    max: Option<usize>,
+    initial: usize,
+}
+
+/// Occurrence of a subform that may repeat: more than one instance is allowed
+/// (`max != 1`) or more than one is created up front (`initial > 1`).
+fn repeated_occur(subform: &El) -> Option<Occur> {
+    let occur = subform.child("occur")?;
+    let number = |attr: &str| {
+        occur
+            .attr(attr)
+            .and_then(|value| value.trim().parse::<f64>().ok())
+    };
+    let min = number("min").unwrap_or(1.0).max(0.0) as usize;
+    let initial = number("initial").unwrap_or(1.0).max(0.0) as usize;
+    let max = match number("max").unwrap_or(1.0) {
+        value if value < 0.0 => None,
+        value => Some(value as usize),
+    };
+    (max != Some(1) || initial > 1).then_some(Occur { min, max, initial })
+}
+
 struct TextMeta<'a> {
     role: &'static str,
     align: &'a str,
@@ -475,6 +509,15 @@ struct Builder<'a> {
     /// Static `datasets` leaf values.  A field bound to one of these shows
     /// the data value instead of the template `<value>` (XFA data binding).
     datasets: Vec<crate::XfaFieldValue>,
+    /// The same packet as a tree, keeping order and repeated sibling
+    /// elements; repeated subforms bind each instance to its own node.
+    dataset_tree: Option<crate::XfaDatasetNode>,
+    /// Datasets element the container being walked binds into.
+    data_scope: Option<crate::XfaDatasetNode>,
+    /// Depth of repeated-instance scopes.  Inside one, a value missing from
+    /// the instance node means unbound, never "first leaf of that name
+    /// anywhere in the packet".
+    instance_depth: usize,
 }
 
 impl<'a> Builder<'a> {
@@ -525,6 +568,10 @@ impl<'a> Builder<'a> {
             .or_else(|| template.attr("locale"))
             .unwrap_or("en_US")
             .to_string();
+
+        // The datasets root element (below `<xfa:data>`) is the data node
+        // the body binds into; its name mirrors the form root (`form1`).
+        self.data_scope = self.dataset_tree.clone();
 
         let body_area = Tr {
             x: cx,
@@ -593,7 +640,34 @@ impl<'a> Builder<'a> {
                         ..pos
                     }
                 };
+                if child.name == "subform" {
+                    if let Some(occur) = repeated_occur(child) {
+                        let total = self.walk_repeated(child, pos, area, occur);
+                        if explicit_y.is_none() {
+                            cursor_y = y + total;
+                        }
+                        continue;
+                    }
+                }
+                // A subform/exclGroup binds to the same-named data element
+                // below the current scope, so a field inside it resolves
+                // inside that element.  An unnamed wrapper keeps the parent
+                // scope; a name the data does not carry leaves the container
+                // unbound (fields fall back to their template value).
+                let saved = match child.attr("name") {
+                    Some(name) => {
+                        let scope = self
+                            .data_scope
+                            .as_ref()
+                            .and_then(|scope| scope.children_named(name).next())
+                            .cloned();
+                        std::mem::replace(&mut self.data_scope, scope)
+                    }
+                    // An unnamed wrapper keeps the parent's data scope.
+                    None => self.data_scope.take(),
+                };
                 let consumed = self.walk_container(child, inner);
+                self.data_scope = saved;
                 if explicit_y.is_none() {
                     // A table/row knows its real height even when the
                     // subform carries no h; tb subforms keep the old
@@ -611,6 +685,120 @@ impl<'a> Builder<'a> {
             }
         }
         cursor_y - area.y
+    }
+
+    /// Lays a repeated subform: instance *n* binds to the *n*-th same-named
+    /// datasets element and starts at `base + n * pitch`, with no gap between
+    /// instances.  Only fixed-height repetition is implemented (no flow, no
+    /// pagination).  Returns the height the parent cursor advances by.
+    fn walk_repeated(&mut self, subform: &El, pos: Tr, area: Tr, occur: Occur) -> f64 {
+        let name = subform.attr("name").unwrap_or("subform").to_string();
+        let instances: Vec<crate::XfaDatasetNode> = self
+            .data_scope
+            .as_ref()
+            .map(|scope| scope.children_named(&name).cloned().collect())
+            .unwrap_or_default();
+        let count = self.repeat_count(&name, occur, instances.len());
+        if count == 0 {
+            return 0.0;
+        }
+        // The pitch is the subform's own h; without one the first instance's
+        // content height is measured and reused, and 0 stacks everything at
+        // the same y with a warning (no flow/auto-height yet).
+        let pitch = if pos.h > 0.0 {
+            pos.h
+        } else {
+            self.probe_instance_height(subform, pos, area, instances.first())
+        };
+        let remaining = (area.h - (pos.y - area.y)).max(0.0);
+        let total = pitch * count as f64;
+        if total > remaining + 0.001 {
+            self.warn(format!(
+                "{name}: {count} instances ({total:.2}pt) exceed the remaining {remaining:.2}pt; not paginated"
+            ));
+        }
+        if pitch <= 0.0 && count > 1 {
+            self.warn(format!(
+                "{name}: repeated subform has no h and no content height; {count} instances overlap"
+            ));
+        }
+        for index in 0..count {
+            let instance = if pitch > 0.0 {
+                Tr {
+                    y: pos.y + index as f64 * pitch,
+                    h: pitch,
+                    ..pos
+                }
+            } else {
+                Tr {
+                    y: pos.y,
+                    h: remaining,
+                    ..pos
+                }
+            };
+            let saved = std::mem::replace(&mut self.data_scope, instances.get(index).cloned());
+            self.instance_depth += 1;
+            self.walk_container(subform, instance);
+            self.instance_depth -= 1;
+            self.data_scope = saved;
+        }
+        total
+    }
+
+    /// Number of instances to create: the datasets element count wins over
+    /// `initial`, `max` truncates, and `min` pads with empty instances.
+    fn repeat_count(&mut self, name: &str, occur: Occur, data_count: usize) -> usize {
+        let mut count = if data_count > 0 {
+            data_count
+        } else {
+            occur.initial
+        };
+        // max bounds the data instances; instances created from initial are
+        // not truncated by it (the template asked for them up front).
+        if let (true, Some(max)) = (data_count > 0, occur.max) {
+            if count > max {
+                self.warn(format!(
+                    "{name}: {count} data instances exceed occur max=\"{max}\"; {max} laid out"
+                ));
+                count = max;
+            }
+        }
+        if count < occur.min {
+            self.warn(format!(
+                "{name}: {count} instances for occur min=\"{}\"; blank instances added",
+                occur.min
+            ));
+            count = occur.min;
+        }
+        count
+    }
+
+    /// Height the first instance consumes when the subform has no h.  The
+    /// probe runs the real layout pass and drops its items, so the pitch pass
+    /// can lay the same instance out again at the measured height.
+    fn probe_instance_height(
+        &mut self,
+        subform: &El,
+        pos: Tr,
+        area: Tr,
+        data: Option<&crate::XfaDatasetNode>,
+    ) -> f64 {
+        let items = self.items.len();
+        let warnings = self.warnings.len();
+        let saved = std::mem::replace(&mut self.data_scope, data.cloned());
+        self.instance_depth += 1;
+        let consumed = self.walk_container(
+            subform,
+            Tr {
+                h: (area.h - (pos.y - area.y)).max(0.0),
+                ..pos
+            },
+        );
+        self.instance_depth -= 1;
+        self.data_scope = saved;
+        self.items.truncate(items);
+        self.warnings.truncate(warnings);
+        consumed.max(0.0)
     }
 
     /// Static table: each row is a subform with layout="row" and the table's
@@ -1330,6 +1518,17 @@ impl<'a> Builder<'a> {
         let name = node.attr("name")?.trim();
         if name.is_empty() {
             return None;
+        }
+        // Inside a container the same-named data element owns the value; a
+        // repeated instance must never borrow another instance's leaf, so a
+        // missing child is unbound rather than a suffix search.
+        if let Some(scope) = &self.data_scope {
+            if let Some(child) = scope.children_named(name).next() {
+                return Some(child.all_text());
+            }
+            if self.instance_depth > 0 {
+                return None;
+            }
         }
         if let Some(value) = self.datasets.iter().find(|value| value.path == name) {
             return Some(value.value.clone());
@@ -3112,6 +3311,140 @@ mod tests {
         assert!((left.height() - 20.0).abs() < 0.01);
         assert!((right.height() - 20.0).abs() < 0.01);
         assert!((page.height - left.top - 18.0).abs() < 0.01);
+    }
+
+    const REPEAT_TEMPLATE: &str = r#"<subform name="Items" layout="tb" h="20pt">
+        <occur max="-1"/>
+        <field name="A" x="0pt" y="0pt" w="100pt" h="20pt">
+          <ui><textEdit><border><edge/></border></textEdit></ui>
+          <font typeface="Myriad Pro"/><margin/><para vAlign="middle"/>
+        </field>
+        <field name="B" x="100pt" y="0pt" w="100pt" h="20pt">
+          <ui><textEdit><border><edge/></border></textEdit></ui>
+          <font typeface="Myriad Pro"/><margin/><para vAlign="middle"/>
+        </field>
+        <field name="C" x="200pt" y="0pt" w="100pt" h="20pt">
+          <ui><textEdit><border><edge/></border></textEdit></ui>
+          <font typeface="Myriad Pro"/><margin/><para vAlign="middle"/>
+        </field>
+      </subform>"#;
+
+    const REPEAT_DATASETS: &str = r#"<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"><xfa:data><form1>
+        <Items><A>A</A></Items>
+        <Items><B>B</B></Items>
+        <Items><C>C</C></Items>
+      </form1></xfa:data></xfa:datasets>"#;
+
+    #[test]
+    fn repeated_subform_binds_each_instance_and_stacks_at_the_pitch() {
+        let form = form_with_datasets(&page_template(REPEAT_TEMPLATE), REPEAT_DATASETS);
+        let page = layout_page_with_datasets(&form, 1, 1, &ApproxMeasure, true).unwrap();
+        // Three instances of the 20pt subform start at the content area top
+        // and follow each other with no gap.
+        for (index, name) in ["A", "B", "C"].iter().enumerate() {
+            let borders: Vec<&XfaItem> = page
+                .items
+                .iter()
+                .filter(|item| item.name == *name && item.kind == XfaItemKind::Border)
+                .collect();
+            assert_eq!(borders.len(), 3, "{name}: one border per instance");
+            let border = borders[index].rect;
+            let top = 18.0 + index as f64 * 20.0;
+            assert!(
+                (page.height - border.top - top).abs() < 0.01,
+                "{name}[{index}] y: {border:?}"
+            );
+            assert!((border.width() - 100.0).abs() < 0.01, "{name} width");
+            assert!((border.height() - 20.0).abs() < 0.01, "{name} height");
+        }
+        // Each instance shows only its own value: the bound child is the
+        // nth same-named data element, never another instance's leaf.
+        let values: Vec<&str> = page
+            .items
+            .iter()
+            .filter_map(|item| item.text.as_ref())
+            .filter(|run| run.role == "value")
+            .map(|run| run.text.as_str())
+            .collect();
+        assert_eq!(values, ["A", "B", "C"]);
+    }
+
+    #[test]
+    fn repeated_instance_pitch_falls_back_to_the_first_content_height() {
+        let template = r#"<subform name="Items" layout="tb">
+            <occur max="-1"/>
+            <field name="V" w="100pt" h="18pt">
+              <ui><textEdit><border><edge/></border></textEdit></ui>
+              <font typeface="Myriad Pro"/><margin/><para vAlign="middle"/>
+            </field>
+          </subform>"#;
+        let datasets = r#"<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"><xfa:data><form1>
+            <Items><V>one</V></Items><Items><V>two</V></Items>
+          </form1></xfa:data></xfa:datasets>"#;
+        let form = form_with_datasets(&page_template(template), datasets);
+        let page = layout_page_with_datasets(&form, 1, 1, &ApproxMeasure, true).unwrap();
+        let borders: Vec<XfaBox> = page
+            .items
+            .iter()
+            .filter(|item| item.name == "V" && item.kind == XfaItemKind::Border)
+            .map(|item| item.rect)
+            .collect();
+        assert_eq!(borders.len(), 2);
+        // No h on the subform: the pitch is the 18pt field the first instance
+        // consumed, and the second instance starts one pitch lower.
+        assert!((borders[0].height() - 18.0).abs() < 0.01);
+        assert!((page.height - borders[0].top - 18.0).abs() < 0.01);
+        assert!((page.height - borders[1].top - 36.0).abs() < 0.01);
+        let values: Vec<&str> = page
+            .items
+            .iter()
+            .filter_map(|item| item.text.as_ref())
+            .filter(|run| run.role == "value")
+            .map(|run| run.text.as_str())
+            .collect();
+        assert_eq!(values, ["one", "two"]);
+    }
+
+    #[test]
+    fn repeated_subform_honours_initial_without_data() {
+        let template = r#"<subform name="Items" layout="tb" h="10pt">
+            <occur initial="3"/>
+            <draw name="D" w="50pt" h="10pt"><border><edge/></border></draw>
+          </subform>"#;
+        let page = layout(&form(&page_template(template))).unwrap();
+        let tops: Vec<f64> = page
+            .items
+            .iter()
+            .filter(|item| item.name == "D" && item.kind == XfaItemKind::Border)
+            .map(|item| item.rect.top)
+            .collect();
+        assert_eq!(tops.len(), 3);
+        for (index, top) in tops.iter().enumerate() {
+            assert!((page.height - top - (18.0 + index as f64 * 10.0)).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn repeated_subform_clamps_instances_to_occur_max() {
+        let template = r#"<subform name="Items" layout="tb" h="10pt">
+            <occur max="2"/>
+            <draw name="D" w="50pt" h="10pt"><border><edge/></border></draw>
+          </subform>"#;
+        let datasets = r#"<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"><xfa:data><form1>
+            <Items><D>1</D></Items><Items><D>2</D></Items><Items><D>3</D></Items>
+          </form1></xfa:data></xfa:datasets>"#;
+        let form = form_with_datasets(&page_template(template), datasets);
+        let page = layout_page_with_datasets(&form, 1, 1, &ApproxMeasure, true).unwrap();
+        let count = page
+            .items
+            .iter()
+            .filter(|item| item.name == "D" && item.kind == XfaItemKind::Border)
+            .count();
+        assert_eq!(count, 2);
+        assert!(page
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("exceed occur max")));
     }
 
     #[test]

@@ -8,9 +8,10 @@
 //! The `layout` module turns the `template` packet into page-space boxes and
 //! single-line text runs for the absolute-positioned subset the checked-in
 //! corpus uses: page areas, fields, draws, captions, margins, borders and
-//! values.  It does not execute FormCalc/JavaScript, format locale values,
-//! generate barcodes; static table/row layout is implemented, while repeated
-//! subforms and flow wrapping are reported as warnings.
+//! values.  It does not execute FormCalc/JavaScript, format locale values or
+//! generate barcodes; static table/row layout and fixed-height repeated
+//! subforms (`occur` + datasets instances) are implemented, while flow
+//! wrapping and pagination are reported as warnings.
 //! Painting the result into `LayoutPage`/`DisplayList` is still a separate
 //! step, so rendering keeps using the AcroForm widget appearances for now.
 //! A document that carries only XFA and no widget appearances reports no page
@@ -96,6 +97,40 @@ pub struct XfaFieldValue {
     /// the nested `name` attributes for XFDF.
     pub path: String,
     pub value: String,
+}
+
+/// One element of the static `datasets` tree below `<xfa:data>`.
+///
+/// Unlike the flat [`XfaFieldValue`] list this keeps source order and
+/// repeated sibling elements, so a repeated subform can bind instance *n* to
+/// the *n*-th data element instead of the first same-named leaf.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct XfaDatasetNode {
+    /// Local element name (`form1`, `item`, `A`, …).
+    pub name: String,
+    /// Character data directly inside the element.
+    pub text: String,
+    /// Child elements in source order; repeated names are separate entries.
+    pub children: Vec<XfaDatasetNode>,
+}
+
+impl XfaDatasetNode {
+    /// Child elements with this name, in source order.
+    pub fn children_named<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> impl Iterator<Item = &'a XfaDatasetNode> + 'a {
+        self.children.iter().filter(move |child| child.name == name)
+    }
+
+    /// Text of this element and its descendants, in document order.
+    pub fn all_text(&self) -> String {
+        let mut out = self.text.clone();
+        for child in &self.children {
+            out.push_str(&child.all_text());
+        }
+        out
+    }
 }
 
 /// One requested datasets edit, keyed by the same dotted path that
@@ -244,6 +279,13 @@ impl XfaForm {
             return Vec::new();
         }
         dataset_values(xml)
+    }
+
+    /// The static `datasets` element tree (the single element below
+    /// `<xfa:data>`), keeping source order and repeated instances.  `None`
+    /// when the document has no datasets packet or the packet is XFDF.
+    pub fn dataset_tree(&self) -> Option<XfaDatasetNode> {
+        self.dataset_packet().and_then(dataset_tree)
     }
 
     /// The datasets packet XML (`datasets`, or the `data` alias when it is
@@ -536,6 +578,90 @@ fn split_xdp(xml: &str) -> Vec<XfaPacket> {
         }
     }
     packets
+}
+
+/// Parses the element tree below `<xfa:data>`, keeping source order and
+/// repeated sibling elements.  Returns the first top-level element (the XFA
+/// data root, usually the body subform name, e.g. `form1`).
+fn dataset_tree(xml: &str) -> Option<XfaDatasetNode> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut stack: Vec<XfaDatasetNode> = Vec::new();
+    let mut in_data = false;
+    let mut root: Option<XfaDatasetNode> = None;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(event)) => {
+                let name = event.local_name().into_inner();
+                if !in_data {
+                    if name == "data" {
+                        in_data = true;
+                    }
+                    continue;
+                }
+                stack.push(XfaDatasetNode {
+                    name: name.to_string(),
+                    ..XfaDatasetNode::default()
+                });
+            }
+            Ok(Event::Empty(event)) => {
+                if !in_data {
+                    continue;
+                }
+                let name = event.local_name().into_inner();
+                attach_dataset_node(
+                    &mut stack,
+                    &mut root,
+                    XfaDatasetNode {
+                        name: name.to_string(),
+                        ..XfaDatasetNode::default()
+                    },
+                );
+            }
+            Ok(Event::Text(text)) => {
+                if in_data {
+                    if let Some(frame) = stack.last_mut() {
+                        frame.text.push_str(&text.into_inner());
+                    }
+                }
+            }
+            Ok(Event::CData(text)) => {
+                if in_data {
+                    if let Some(frame) = stack.last_mut() {
+                        frame.text.push_str(&text.into_inner());
+                    }
+                }
+            }
+            Ok(Event::End(_)) => {
+                if !in_data {
+                    continue;
+                }
+                match stack.pop() {
+                    Some(node) => attach_dataset_node(&mut stack, &mut root, node),
+                    // The `</data>` end tag: the tree is complete.
+                    None => break,
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    root
+}
+
+fn attach_dataset_node(
+    stack: &mut [XfaDatasetNode],
+    root: &mut Option<XfaDatasetNode>,
+    node: XfaDatasetNode,
+) {
+    match stack.last_mut() {
+        Some(parent) => parent.children.push(node),
+        None => {
+            if root.is_none() {
+                *root = Some(node);
+            }
+        }
+    }
 }
 
 /// Collects leaf values under `<xfa:data>`.  The path is the local element
