@@ -1505,11 +1505,13 @@ impl<'a> Builder<'a> {
             let error_correction = spec
                 .and_then(|b| b.attr("errorCorrectionLevel"))
                 .and_then(|level| level.trim().parse::<i32>().ok());
-            if !kind.eq_ignore_ascii_case("QRCode") {
+            let is_qr = kind.eq_ignore_ascii_case("QRCode");
+            let is_pdf417 = kind.eq_ignore_ascii_case("pdf417");
+            if !is_qr && !is_pdf417 {
                 self.warn(format!(
                     "{name}: barcode type {kind:?} is not implemented; marker emitted"
                 ));
-            } else {
+            } else if is_qr {
                 if value.is_empty() {
                     self.warn(format!("{name}: QRCode barcode has no value"));
                 }
@@ -1517,6 +1519,18 @@ impl<'a> Builder<'a> {
                     if !(0..=3).contains(&level) {
                         self.warn(format!(
                             "{name}: QRCode errorCorrectionLevel {level} is not 0..3; using M"
+                        ));
+                    }
+                }
+            } else {
+                if value.is_empty() {
+                    self.warn(format!("{name}: pdf417 barcode has no value"));
+                }
+                // PDF417 accepts 0..8, unlike QR's 0..3.
+                if let Some(level) = error_correction {
+                    if !(0..=8).contains(&level) {
+                        self.warn(format!(
+                            "{name}: pdf417 errorCorrectionLevel {level} is not 0..8; using M"
                         ));
                     }
                 }
@@ -4277,7 +4291,7 @@ mod tests {
     }
 
     #[test]
-    fn pdf417_still_reports_the_missing_encoder() {
+    fn pdf417_is_a_supported_barcode_with_its_own_level_range() {
         let template = page_template(
             r#"<field name="PDF" x="20mm" y="20mm" w="60mm" h="20mm">
                  <ui><barcode type="pdf417" errorCorrectionLevel="5"/></ui>
@@ -4291,12 +4305,27 @@ mod tests {
             .find_map(|item| item.barcode.as_ref())
             .expect("barcode spec");
         assert_eq!(spec.kind, "pdf417");
-        assert!(page.warnings.iter().any(|warning| {
-            warning.contains("not implemented") && warning.contains("pdf417")
+        assert_eq!(spec.value, "1234567890");
+        // The painter owns the encoder; layout only reports missing values and
+        // out-of-range levels.  PDF417's level 5 is valid for that symbology,
+        // so neither the QR 0..3 check nor the old marker warning may fire.
+        assert!(!page.warnings.iter().any(|warning| {
+            warning.contains("not implemented") || warning.contains("0..3")
         }));
-        // PDF417's level 5 is valid for that symbology, so the QR 0..3 check
-        // must not fire.
-        assert!(!page.warnings.iter().any(|warning| warning.contains("0..3")));
+    }
+
+    #[test]
+    fn pdf417_out_of_range_level_warns() {
+        let template = page_template(
+            r#"<field name="PDF" x="20mm" y="20mm" w="60mm" h="20mm">
+                 <ui><barcode type="pdf417" errorCorrectionLevel="9"/></ui>
+                 <value><text>1234567890</text></value>
+               </field>"#,
+        );
+        let page = layout(&form(&template)).unwrap();
+        assert!(page.warnings.iter().any(|warning| {
+            warning.contains("pdf417") && warning.contains("0..8")
+        }));
     }
 
     fn item_texts(page: &XfaLayoutPage) -> Vec<&str> {
