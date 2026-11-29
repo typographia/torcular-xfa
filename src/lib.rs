@@ -9,7 +9,8 @@
 //! single-line text runs for the absolute-positioned subset the checked-in
 //! corpus uses: page areas, fields, draws, captions, margins, borders and
 //! values.  It does not execute FormCalc/JavaScript, format locale values,
-//! generate barcodes or lay out tables; those cases are reported as warnings.
+//! generate barcodes; static table/row layout is implemented, while repeated
+//! subforms and flow wrapping are reported as warnings.
 //! Painting the result into `LayoutPage`/`DisplayList` is still a separate
 //! step, so rendering keeps using the AcroForm widget appearances for now.
 //! A document that carries only XFA and no widget appearances reports no page

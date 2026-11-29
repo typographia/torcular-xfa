@@ -6,8 +6,10 @@
 //! borders/fills, and the page-area selection needed to pick one page.
 //!
 //! It does **not** run FormCalc/JavaScript, flow subforms that lack
-//! coordinates, format locale values, generate barcodes, or lay out tables.
-//! Those are reported as warnings instead of being silently dropped.
+//! coordinates, format locale values, or generate barcodes; static table and
+//! row layout is covered, repeated subforms and flow wrapping are not.
+//! Unsupported constructs are reported as warnings instead of being silently
+//! dropped.
 //!
 //! Coordinates inside the template are top-left, y down.  XfaLayoutPage
 //! exposes PDF user space (bottom-left, y up, points), so a painter can push
@@ -533,9 +535,6 @@ impl<'a> Builder<'a> {
         if body.find("script", 12).is_some() || template.find("script", 12).is_some() {
             self.warn("template contains scripts; FormCalc/JavaScript is not executed".to_string());
         }
-        if count_layout(template, "table") > 0 {
-            self.warn("table layout is not implemented; positions are approximate".to_string());
-        }
         if areas.len() > 1 {
             self.warn(format!(
                 "{} page areas; page {} selected by pagePosition only",
@@ -553,7 +552,25 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn walk_container(&mut self, container: &El, area: Tr) {
+    /// Lays one container out.  The container's own `layout` decides how
+    /// its children stack: `tb` (the default) keeps the existing cursor
+    /// behaviour, `table` and `row` own their child geometry, and a layout
+    /// this slice does not implement falls back to `tb` with a warning.
+    fn walk_container(&mut self, container: &El, area: Tr) -> f64 {
+        match container.attr("layout") {
+            None | Some("tb") => {}
+            Some("table") => return self.layout_table(container, area),
+            Some("row") => return self.layout_row(container, area, None),
+            Some(other) => {
+                self.warn(format!(
+                    "layout=\"{other}\" is not implemented; laid out as tb without wrapping"
+                ));
+            }
+        }
+        self.walk_tb(container, area)
+    }
+
+    fn walk_tb(&mut self, container: &El, area: Tr) -> f64 {
         let mut cursor_y = area.y;
         for child in &container.children {
             match child.name.as_str() {
@@ -576,9 +593,15 @@ impl<'a> Builder<'a> {
                         ..pos
                     }
                 };
-                self.walk_container(child, inner);
+                let consumed = self.walk_container(child, inner);
                 if explicit_y.is_none() {
-                    cursor_y = y + h.max(0.0);
+                    // A table/row knows its real height even when the
+                    // subform carries no h; tb subforms keep the old
+                    // behaviour (advance by h, usually 0).
+                    cursor_y = y + match child.attr("layout") {
+                        Some("table") | Some("row") => consumed,
+                        _ => h.max(0.0),
+                    };
                 }
             } else {
                 self.layout_leaf(child, pos);
@@ -586,6 +609,235 @@ impl<'a> Builder<'a> {
                     cursor_y = y + h;
                 }
             }
+        }
+        cursor_y - area.y
+    }
+
+    /// Static table: each row is a subform with layout="row" and the table's
+    /// columnWidths gives the column widths (XFA template table layout).
+    /// Every cell in a row gets the column width and the row height, which
+    /// is the tallest cell's explicit h, minH or content line height.
+    /// Only static geometry is handled: colSpan, rowSpan and nested tables
+    /// are reported and laid out as one ordinary cell.
+    fn layout_table(&mut self, table: &El, area: Tr) -> f64 {
+        let table_name = table.attr("name").unwrap_or("table").to_string();
+        let rows: Vec<&El> = table
+            .children
+            .iter()
+            .filter(|child| child.name == "subform" && child.attr("layout") == Some("row"))
+            .collect();
+        for child in &table.children {
+            match child.name.as_str() {
+                "border" | "assist" | "occur" | "margin" | "para" | "break" | "bookend"
+                | "traversal" | "keep" => {}
+                "subform" if child.attr("layout") == Some("row") => {}
+                "subform" => self.warn(format!(
+                    "{table_name}: subform \"{}\" is not a row; ignored",
+                    child.attr("name").unwrap_or("")
+                )),
+                "field" | "draw" | "exclGroup" => self.warn(format!(
+                    "{table_name}: cell \"{}\" is outside a row; ignored",
+                    child.attr("name").unwrap_or("")
+                )),
+                _ => {}
+            }
+        }
+        if rows.is_empty() {
+            self.warn(format!("{table_name}: table has no row subforms; skipped"));
+            return 0.0;
+        }
+
+        let declared = parse_column_widths(table.attr("columnWidths"), area.w);
+        if declared.is_none() {
+            self.warn(format!(
+                "{table_name}: columnWidths is missing or invalid; columns are equal width"
+            ));
+        }
+
+        // Measure every row before emitting anything: a table that does not
+        // fit the remaining page area is skipped whole, never fragmented.
+        let mut planned = Vec::with_capacity(rows.len());
+        let mut total = 0.0;
+        for row in &rows {
+            let cells = row_cells(row);
+            if cells.is_empty() {
+                self.warn(format!(
+                    "{table_name}: row \"{}\" has no cells; ignored",
+                    row.attr("name").unwrap_or("")
+                ));
+                continue;
+            }
+            let widths = self.row_widths(&table_name, row, &cells, declared.as_deref(), area.w);
+            let height = self.row_height(&table_name, &cells);
+            planned.push((cells, widths, height));
+            total += height;
+        }
+        if total > area.h + 0.001 {
+            self.warn(format!(
+                "{table_name}: {total:.2}pt does not fit the remaining {:.2}pt; table skipped",
+                area.h
+            ));
+            return 0.0;
+        }
+
+        let mut row_y = area.y;
+        for (cells, widths, height) in planned {
+            let row_area = Tr {
+                x: area.x,
+                y: row_y,
+                w: area.w,
+                h: height,
+            };
+            self.place_row(&cells, &widths, row_area);
+            row_y += height;
+        }
+        total
+    }
+
+    /// A standalone row subform: the cells take the column widths supplied
+    /// by the surrounding table, else the row's own columnWidths, else equal
+    /// widths.  Returns the row height.
+    fn layout_row(&mut self, row: &El, area: Tr, columns: Option<&[f64]>) -> f64 {
+        let row_name = row.attr("name").unwrap_or("row").to_string();
+        let cells = row_cells(row);
+        if cells.is_empty() {
+            self.warn(format!("{row_name}: row has no cells; skipped"));
+            return 0.0;
+        }
+        let widths = match columns {
+            Some(columns) if columns.len() == cells.len() => columns.to_vec(),
+            Some(columns) => {
+                self.warn(format!(
+                    "{row_name}: {} columnWidths for {} cells; equal columns used",
+                    columns.len(),
+                    cells.len()
+                ));
+                equal_columns(area.w, cells.len())
+            }
+            None => match parse_column_widths(row.attr("columnWidths"), area.w) {
+                Some(columns) if columns.len() == cells.len() => columns,
+                _ => {
+                    self.warn(format!(
+                        "{row_name}: columnWidths is missing or invalid; columns are equal width"
+                    ));
+                    equal_columns(area.w, cells.len())
+                }
+            },
+        };
+        let height = self.row_height(&row_name, &cells);
+        self.place_row(&cells, &widths, Tr { h: height, ..area });
+        height
+    }
+
+    fn row_widths(
+        &mut self,
+        table_name: &str,
+        row: &El,
+        cells: &[&El],
+        declared: Option<&[f64]>,
+        width: f64,
+    ) -> Vec<f64> {
+        match declared {
+            Some(columns) if columns.len() == cells.len() => columns.to_vec(),
+            Some(columns) => {
+                self.warn(format!(
+                    "{table_name}: {} columnWidths for {} cells in row \"{}\"; equal columns used",
+                    columns.len(),
+                    cells.len(),
+                    row.attr("name").unwrap_or("")
+                ));
+                equal_columns(width, cells.len())
+            }
+            None => match parse_column_widths(row.attr("columnWidths"), width) {
+                Some(columns) if columns.len() == cells.len() => columns,
+                _ => equal_columns(width, cells.len()),
+            },
+        }
+    }
+
+    /// Row height is the tallest cell: explicit h, then minH, then the
+    /// cell's content line height (font size * 1.2 plus its vertical insets).
+    fn row_height(&mut self, table_name: &str, cells: &[&El]) -> f64 {
+        cells
+            .iter()
+            .map(|cell| self.cell_height(table_name, cell))
+            .fold(0.0, f64::max)
+    }
+
+    fn cell_height(&mut self, table_name: &str, cell: &El) -> f64 {
+        if let Some(height) = measure_attr(cell, "h") {
+            return height;
+        }
+        if let Some(height) = measure_attr(cell, "minH") {
+            return height;
+        }
+        match cell.name.as_str() {
+            "field" | "draw" => {
+                let font = node_font(cell);
+                let margin = cell.child("margin");
+                let top = margin
+                    .and_then(|margin| measure_attr(margin, "topInset"))
+                    .unwrap_or(0.0);
+                let bottom = margin
+                    .and_then(|margin| measure_attr(margin, "bottomInset"))
+                    .unwrap_or(0.0);
+                font.size * LINE_HEIGHT_FACTOR + top + bottom
+            }
+            _ => {
+                self.warn(format!(
+                    "{table_name}: cell \"{}\" has no h/minH; height is 0",
+                    cell.attr("name").unwrap_or("")
+                ));
+                0.0
+            }
+        }
+    }
+
+    fn place_row(&mut self, cells: &[&El], widths: &[f64], area: Tr) {
+        let mut cell_x = area.x;
+        for (cell, width) in cells.iter().zip(widths) {
+            let pos = Tr {
+                x: cell_x,
+                y: area.y,
+                w: *width,
+                h: area.h,
+            };
+            self.layout_cell(cell, pos);
+            cell_x += width;
+        }
+    }
+
+    fn layout_cell(&mut self, cell: &El, pos: Tr) {
+        let cell_name = cell.attr("name").unwrap_or("");
+        if let Some(span) = cell.attr("colSpan") {
+            if span.trim() != "1" {
+                self.warn(format!(
+                    "cell \"{cell_name}\": colSpan=\"{span}\" is not implemented; one column used"
+                ));
+            }
+        }
+        if let Some(span) = cell.attr("rowSpan") {
+            if span.trim() != "1" {
+                self.warn(format!(
+                    "cell \"{cell_name}\": rowSpan=\"{span}\" is not implemented; one row used"
+                ));
+            }
+        }
+        match cell.name.as_str() {
+            "field" | "draw" => self.layout_leaf(cell, pos),
+            "subform" => {
+                if matches!(cell.attr("layout"), Some("table") | Some("row")) {
+                    self.warn(format!(
+                        "cell \"{cell_name}\": nested {} is laid out as a plain cell",
+                        cell.attr("layout").unwrap_or("")
+                    ));
+                }
+                self.walk_tb(cell, pos);
+            }
+            "exclGroup" => {
+                self.walk_container(cell, pos);
+            }
+            _ => {}
         }
     }
 
@@ -610,20 +862,25 @@ impl<'a> Builder<'a> {
             .and_then(|f| f.child("color"))
             .and_then(|c| c.attr("value"))
             .and_then(parse_color);
-        let is_widget = ui.as_deref().is_some_and(|kind| {
-            matches!(
-                kind,
-                "textEdit"
-                    | "dateTimeEdit"
-                    | "numericEdit"
-                    | "passwordEdit"
-                    | "choiceList"
-                    | "checkButton"
-                    | "barcode"
-                    | "button"
-                    | "imageEdit"
-            )
-        });
+        // Only a field owns an editable widget; a draw may carry a ui
+        // element for the designer (bug_434's table header cells carry
+        // <ui><textEdit>) but it is static text, not a widget, so it must
+        // not take the widget background.
+        let is_widget = node.name == "field"
+            && ui.as_deref().is_some_and(|kind| {
+                matches!(
+                    kind,
+                    "textEdit"
+                        | "dateTimeEdit"
+                        | "numericEdit"
+                        | "passwordEdit"
+                        | "choiceList"
+                        | "checkButton"
+                        | "barcode"
+                        | "button"
+                        | "imageEdit"
+                )
+            });
 
         let check_ui = ui.as_deref() == Some("checkButton");
         let (check_round, check_mark) = if check_ui {
@@ -1782,13 +2039,58 @@ fn resolve_value(node: &El) -> Option<String> {
     None
 }
 
-fn count_layout(el: &El, layout: &str) -> usize {
-    let here = usize::from(el.attr("layout") == Some(layout));
-    here + el
-        .children
+/// Cells are the positioned children of a row; a nested subform in a cell
+/// is one cell, not a set of cells.
+fn row_cells(row: &El) -> Vec<&El> {
+    row.children
         .iter()
-        .map(|child| count_layout(child, layout))
-        .sum::<usize>()
+        .filter(|child| matches!(child.name.as_str(), "field" | "draw" | "subform" | "exclGroup"))
+        .collect()
+}
+
+/// A table's columnWidths is a whitespace-separated list of measurements;
+/// -1 takes a share of the space left by the fixed columns (XFA columnWidths,
+/// pdf.js html_utils.js:333-357).  Returns None when the attribute is absent
+/// or any token is not a measurement.
+fn parse_column_widths(value: Option<&str>, width: f64) -> Option<Vec<f64>> {
+    let value = value?.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let mut columns = Vec::new();
+    let mut fixed = 0.0;
+    let mut fills = 0usize;
+    for token in value.split_whitespace() {
+        let measure = parse_measure(token)?;
+        if measure == -1.0 {
+            columns.push(f64::NAN);
+            fills += 1;
+        } else if measure >= 0.0 {
+            fixed += measure;
+            columns.push(measure);
+        } else {
+            return None;
+        }
+    }
+    if columns.is_empty() {
+        return None;
+    }
+    if fills > 0 {
+        let rest = ((width - fixed) / fills as f64).max(0.0);
+        for column in &mut columns {
+            if column.is_nan() {
+                *column = rest;
+            }
+        }
+    }
+    Some(columns)
+}
+
+fn equal_columns(width: f64, count: usize) -> Vec<f64> {
+    if count == 0 {
+        return Vec::new();
+    }
+    vec![(width / count as f64).max(0.0); count]
 }
 
 fn caption_geometry(
@@ -2683,5 +2985,149 @@ mod tests {
         let page = layout_page_with_datasets(&form, 1, 1, &ApproxMeasure, true).unwrap();
         let value = page.items[2].text.as_ref().unwrap();
         assert_eq!(value.text, "Berlin");
+    }
+
+    fn cell_box(page: &XfaLayoutPage, name: &str) -> XfaBox {
+        page.items
+            .iter()
+            .find(|item| item.name == name && item.kind == XfaItemKind::Border)
+            .unwrap_or_else(|| panic!("no border item named {name}"))
+            .rect
+    }
+
+    fn text_item<'a>(page: &'a XfaLayoutPage, name: &str) -> &'a XfaTextRun {
+        page.items
+            .iter()
+            .find(|item| item.name == name && item.kind == XfaItemKind::Text)
+            .and_then(|item| item.text.as_ref())
+            .unwrap_or_else(|| panic!("no text item named {name}"))
+    }
+
+    #[test]
+    fn static_table_uses_column_widths_and_row_heights() {
+        let template = page_template(
+            r#"<subform name="Table" layout="table" columnWidths="100pt 150pt 200pt">
+              <subform name="Row1" layout="row">
+                <draw name="A1" h="20pt"><border><edge/></border><value><text>A1</text></value></draw>
+                <draw name="B1" h="30pt"><border><edge/></border><para vAlign="middle"/><value><text>B1</text></value></draw>
+                <draw name="C1" h="20pt"><border><edge/></border><value><text>C1</text></value></draw>
+              </subform>
+              <subform name="Row2" layout="row">
+                <draw name="A2" h="24pt"><border><edge/></border><value><text>A2</text></value></draw>
+                <draw name="B2" h="24pt"><border><edge/></border><value><text>B2</text></value></draw>
+                <draw name="C2" h="24pt"><border><edge/></border><value><text>C2</text></value></draw>
+              </subform>
+              <subform name="Row3" layout="row">
+                <draw name="A3" h="18pt"><border><edge/></border><value><text>A3</text></value></draw>
+                <draw name="B3" h="18pt"><border><edge/></border><value><text>B3</text></value></draw>
+                <draw name="C3" h="40pt"><border><edge/></border><value><text>C3</text></value></draw>
+              </subform>
+            </subform>"#,
+        );
+        let form = form(&template);
+        let page = layout(&form).unwrap();
+        // The body content area starts at 0.25in; the table starts there.
+        let (area_x, area_y) = (18.0, 18.0);
+
+        for (name, offset, width) in [
+            ("A1", 0.0, 100.0),
+            ("B1", 100.0, 150.0),
+            ("C1", 250.0, 200.0),
+        ] {
+            let cell = cell_box(&page, name);
+            assert!((cell.left - (area_x + offset)).abs() < 0.01, "{name} x");
+            assert!((cell.width() - width).abs() < 0.01, "{name} width");
+            // Row 1 is as tall as its tallest cell (30pt), not 20pt.
+            assert!((cell.height() - 30.0).abs() < 0.01, "{name} row height");
+        }
+
+        // Rows start at 0/30/54 relative to the content area top; the table
+        // bottom is 30 + 24 + 40 = 94 below it.
+        let row2 = cell_box(&page, "A2");
+        assert!(
+            (page.height - row2.top - (area_y + 30.0)).abs() < 0.01,
+            "row 2 y"
+        );
+        let row3 = cell_box(&page, "C3");
+        assert!(
+            (page.height - row3.top - (area_y + 54.0)).abs() < 0.01,
+            "row 3 y"
+        );
+        assert!((row3.height() - 40.0).abs() < 0.01, "row 3 height");
+        assert!(
+            (page.height - row3.bottom - (area_y + 94.0)).abs() < 0.01,
+            "table bottom"
+        );
+
+        // vAlign middle centres the text block in the 30pt first row; its
+        // baseline sits 3pt below the centre (5pt half-block - 8pt ascent).
+        let middle = text_item(&page, "B1");
+        let row_center = page.height - (area_y + 15.0);
+        assert!(
+            ((middle.rect.top + middle.rect.bottom) / 2.0 - row_center).abs() < 0.01,
+            "text block centre"
+        );
+        assert!(
+            (middle.baseline - (row_center - 3.0)).abs() < 0.01,
+            "baseline"
+        );
+    }
+
+    #[test]
+    fn table_without_column_widths_uses_equal_columns() {
+        let template = page_template(
+            r#"<subform name="Table" layout="table">
+              <subform name="Row1" layout="row">
+                <draw name="Left" h="12pt"><border><edge/></border></draw>
+                <draw name="Right" h="12pt"><border><edge/></border></draw>
+              </subform>
+            </subform>"#,
+        );
+        let page = layout(&form(&template)).unwrap();
+        assert!((cell_box(&page, "Left").width() - 288.0).abs() < 0.01);
+        assert!((cell_box(&page, "Right").left - 306.0).abs() < 0.01);
+        assert!(page
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("columnWidths is missing")));
+    }
+
+    #[test]
+    fn standalone_row_uses_its_own_column_widths() {
+        let template = page_template(
+            r#"<subform name="Row" layout="row" columnWidths="120pt 80pt">
+              <draw name="L" h="14pt"><border><edge/></border></draw>
+              <draw name="R" h="20pt"><border><edge/></border></draw>
+            </subform>"#,
+        );
+        let page = layout(&form(&template)).unwrap();
+        let left = cell_box(&page, "L");
+        let right = cell_box(&page, "R");
+        assert!((left.left - 18.0).abs() < 0.01);
+        assert!((left.width() - 120.0).abs() < 0.01);
+        assert!((right.left - 138.0).abs() < 0.01);
+        assert!((right.width() - 80.0).abs() < 0.01);
+        // The row is 20pt tall; both cells take the row height, not the
+        // remaining page height.
+        assert!((left.height() - 20.0).abs() < 0.01);
+        assert!((right.height() - 20.0).abs() < 0.01);
+        assert!((page.height - left.top - 18.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn table_taller_than_the_area_is_skipped() {
+        let template = page_template(
+            r#"<subform name="Table" layout="table" columnWidths="50pt">
+              <subform name="Row1" layout="row">
+                <draw name="Tall" h="800pt"><border><edge/></border></draw>
+              </subform>
+            </subform>"#,
+        );
+        let page = layout(&form(&template)).unwrap();
+        assert!(page.items.is_empty());
+        assert!(page
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("does not fit")));
     }
 }
