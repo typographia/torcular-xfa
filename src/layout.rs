@@ -32,6 +32,9 @@ pub const DEFAULT_EDGE_THICKNESS: f64 = 0.5;
 pub const DEFAULT_WIDGET_FILL: [u8; 4] = [0xF1, 0xF4, 0xFF, 0xFF];
 /// CXFA_Node::GetLineHeight uses font size * 1.2 (cxfa_node.cpp:2430).
 pub const LINE_HEIGHT_FACTOR: f64 = 1.2;
+/// A line may exceed its box by this fraction of the font size before XFA
+/// breaks it (cxfa_textlayout.cpp:233, cxfa_node.cpp:3498).
+pub const LINE_BREAK_TOLERANCE: f64 = 0.2;
 /// Baseline offset inside the line box.  pdfium uses the resolved font's
 /// ascent (CFDE_TextOut); without font metrics this is a placeholder that
 /// must be replaced by the painter's font.
@@ -702,7 +705,7 @@ impl<'a> Builder<'a> {
                 // A leaf without h is as tall as its single line: the line
                 // box plus its top/bottom margin insets.  A leaf with h keeps
                 // the declared height.
-                let leaf_h = explicit_h.unwrap_or_else(|| self.leaf_content_height(child));
+                let leaf_h = explicit_h.unwrap_or_else(|| self.leaf_content_height(child, w));
                 let pos = Tr {
                     x,
                     y,
@@ -726,11 +729,10 @@ impl<'a> Builder<'a> {
         height
     }
 
-    /// Height a leaf consumes in a flow without an explicit h: one line box
-    /// (font size * line-height factor) plus the top/bottom margin insets.
-    /// minH is a lower bound.  A check button is its ui square.  Multi-line
-    /// text is still clamped to one line.
-    fn leaf_content_height(&mut self, node: &El) -> f64 {
+    /// Height a leaf consumes in a flow without an explicit h: the number of
+    /// wrapped lines times the paragraph line step, plus the top/bottom margin
+    /// insets.  minH is a lower bound.  A check button is its ui square.
+    fn leaf_content_height(&mut self, node: &El, w: f64) -> f64 {
         let margin = node.child("margin");
         let top = margin
             .and_then(|m| measure_attr(m, "topInset"))
@@ -744,10 +746,87 @@ impl<'a> Builder<'a> {
                 .and_then(|cb| measure_attr(cb, "size"))
                 .unwrap_or(10.0)
         } else {
-            let font = node_font(node);
-            (font.size * LINE_HEIGHT_FACTOR).max(font.size) + top + bottom
+            let mut font = node_font(node);
+            apply_rich_text(&mut font, node);
+            let para = node.child("para");
+            let line_height = para_line_height(&font, para);
+            let available = self.leaf_text_width(node, w);
+            let lines = if leaf_text_wraps(node) {
+                self.leaf_value_text(node)
+                    .filter(|text| !text.is_empty())
+                    .map(|text| self.wrap_text(&text, &font, available).len())
+                    .unwrap_or(1)
+            } else {
+                1
+            };
+            lines as f64 * line_height + top + bottom
         };
         content.max(measure_attr(node, "minH").unwrap_or(0.0))
+    }
+
+    /// Text a leaf displays: a draw's value or an editable field's formatted
+    /// value (which also honours datasets, password bullets and date/time
+    /// pictures), mirroring the branches in [Self::layout_leaf].
+    fn leaf_value_text(&mut self, node: &El) -> Option<String> {
+        if node.name == "draw" {
+            resolve_value(node)
+        } else {
+            self.display_value(node)
+        }
+    }
+
+    /// Width available to a leaf's text at leaf width `w`: the box after the
+    /// margin insets and the caption reserve, minus the widget text box
+    /// deflation for editable fields and the paragraph left/right margins.
+    /// This mirrors the rectangle [Self::layout_leaf] hands to the text run so
+    /// the wrapped line count and the painted lines agree.
+    fn leaf_text_width(&self, node: &El, w: f64) -> f64 {
+        let ui = ui_kind(node);
+        let caption = node.child("caption");
+        let caption_inside = ui.as_deref() == Some("button");
+        let probe = Tr {
+            x: 0.0,
+            y: 0.0,
+            w,
+            h: 0.0,
+        };
+        let content_w = if caption_inside {
+            deflate_by(probe, node.child("margin")).w
+        } else {
+            let placement = caption.and_then(|c| c.attr("placement")).unwrap_or("left");
+            caption_geometry(caption, node, probe, placement, self.measure)
+                .1
+                .w
+        };
+        let is_widget = node.name == "field"
+            && ui.as_deref().is_some_and(|kind| {
+                matches!(
+                    kind,
+                    "textEdit"
+                        | "dateTimeEdit"
+                        | "numericEdit"
+                        | "passwordEdit"
+                        | "barcode"
+                        | "imageEdit"
+                )
+            });
+        let content_w = if is_widget {
+            let border = node
+                .child("border")
+                .or_else(|| node.child("ui").and_then(|ui| ui.find("border", 2)));
+            let (_, thickness) = border_style(border);
+            (content_w - 2.0 * thickness).max(0.0)
+        } else {
+            content_w
+        };
+        let para = node.child("para");
+        let margin_left = para
+            .and_then(|p| measure_attr(p, "marginLeft"))
+            .unwrap_or(0.0);
+        let margin_right = para
+            .and_then(|p| measure_attr(p, "marginRight"))
+            .unwrap_or(0.0);
+        (content_w - margin_left - margin_right).max(0.0)
     }
 
     /// Lays a repeated subform: instance *n* binds to the *n*-th same-named
@@ -1225,7 +1304,7 @@ impl<'a> Builder<'a> {
                     .or_else(|| node.child("para"));
                 let align = para.and_then(|p| p.attr("hAlign")).unwrap_or("center");
                 let valign = para.and_then(|p| p.attr("vAlign")).unwrap_or("middle");
-                let run = self.text_run(
+                let runs = self.text_runs(
                     TextMeta {
                         role: "caption",
                         align,
@@ -1235,18 +1314,9 @@ impl<'a> Builder<'a> {
                     content_box,
                     &font,
                     para,
+                    false,
                 );
-                self.items.push(XfaItem {
-                    kind: XfaItemKind::Text,
-                    name: name.clone(),
-                    rect: run.rect,
-                    fill: None,
-                    edge: None,
-                    edge_thickness: 0.0,
-                    ui: ui.clone(),
-                    bind: None,
-                    text: Some(run),
-                });
+                self.push_text_items(&name, &ui, None, runs);
             }
             return;
         }
@@ -1259,7 +1329,7 @@ impl<'a> Builder<'a> {
                 let valign = para.and_then(|p| p.attr("vAlign")).unwrap_or("top");
                 let caption_margin = caption.and_then(|c| c.child("margin"));
                 let boxed = deflate_by(caption_box, caption_margin);
-                let run = self.text_run(
+                let runs = self.text_runs(
                     TextMeta {
                         role: "caption",
                         align,
@@ -1269,18 +1339,9 @@ impl<'a> Builder<'a> {
                     boxed,
                     &font,
                     para,
+                    false,
                 );
-                self.items.push(XfaItem {
-                    kind: XfaItemKind::Text,
-                    name: name.clone(),
-                    rect: run.rect,
-                    fill: None,
-                    edge: None,
-                    edge_thickness: 0.0,
-                    ui: ui.clone(),
-                    bind: None,
-                    text: Some(run),
-                });
+                self.push_text_items(&name, &ui, None, runs);
             }
         }
 
@@ -1296,7 +1357,7 @@ impl<'a> Builder<'a> {
                     let para = node.child("para");
                     let align = para.and_then(|p| p.attr("hAlign")).unwrap_or("left");
                     let valign = para.and_then(|p| p.attr("vAlign")).unwrap_or("top");
-                    let run = self.text_run(
+                    let runs = self.text_runs(
                         TextMeta {
                             role: "draw",
                             align,
@@ -1306,18 +1367,9 @@ impl<'a> Builder<'a> {
                         margin_box,
                         &font,
                         para,
+                        leaf_text_wraps(node),
                     );
-                    self.items.push(XfaItem {
-                        kind: XfaItemKind::Text,
-                        name: name.clone(),
-                        rect: run.rect,
-                        fill: None,
-                        edge: None,
-                        edge_thickness: 0.0,
-                        ui: ui.clone(),
-                        bind: None,
-                        text: Some(run),
-                    });
+                    self.push_text_items(&name, &ui, None, runs);
                 }
             }
             return;
@@ -1372,7 +1424,7 @@ impl<'a> Builder<'a> {
                     // absent), cxfa_node.cpp:3171.
                     let text_box = content_box.deflate(thickness, thickness, thickness, thickness);
                     if !check_ui {
-                        let run = self.text_run(
+                        let runs = self.text_runs(
                             TextMeta {
                                 role: "value",
                                 align,
@@ -1382,21 +1434,13 @@ impl<'a> Builder<'a> {
                             text_box,
                             &font,
                             para,
+                            leaf_text_wraps(node),
                         );
-                        self.items.push(XfaItem {
-                            kind: XfaItemKind::Text,
-                            name: name.clone(),
-                            rect: run.rect,
-                            fill: None,
-                            edge: None,
-                            edge_thickness: 0.0,
-                            ui: ui.clone(),
-                            bind: node
-                                .child("bind")
-                                .and_then(|b| b.attr("match"))
-                                .map(str::to_string),
-                            text: Some(run),
-                        });
+                        let bind = node
+                            .child("bind")
+                            .and_then(|b| b.attr("match"))
+                            .map(str::to_string);
+                        self.push_text_items(&name, &ui, bind, runs);
                     }
                 }
             }
@@ -1441,7 +1485,7 @@ impl<'a> Builder<'a> {
                 let para = node.child("para");
                 let align = para.and_then(|p| p.attr("hAlign")).unwrap_or("left");
                 let valign = para.and_then(|p| p.attr("vAlign")).unwrap_or("top");
-                let run = self.text_run(
+                let runs = self.text_runs(
                     TextMeta {
                         role: "draw",
                         align,
@@ -1451,18 +1495,9 @@ impl<'a> Builder<'a> {
                     margin_box,
                     &font,
                     para,
+                    leaf_text_wraps(node),
                 );
-                self.items.push(XfaItem {
-                    kind: XfaItemKind::Text,
-                    name: name.clone(),
-                    rect: run.rect,
-                    fill: None,
-                    edge: None,
-                    edge_thickness: 0.0,
-                    ui: ui.clone(),
-                    bind: None,
-                    text: Some(run),
-                });
+                self.push_text_items(&name, &ui, None, runs);
             }
         }
     }
@@ -1533,6 +1568,229 @@ impl<'a> Builder<'a> {
                 _ => XfaVerticalAlign::Top,
             },
             line_height,
+        }
+    }
+
+    /// Lays `text` out as one or more runs inside `rect`.
+    ///
+    /// When `wrap` is false, or the whole string fits the available width and
+    /// carries no hard line break, this is exactly the single run
+    /// [Self::text_run] builds, so fitted pages keep their geometry byte for
+    /// byte.  Otherwise the text is broken on explicit newlines, CJK
+    /// characters and Latin word boundaries (an over-long word falls back to
+    /// per-character breaks) and every line gets its own run.  The line step
+    /// is the paragraph `lineHeight` when declared (>= 1pt, cxfa_node.cpp:
+    /// 2422-2432) and font size * 1.2 otherwise; the vertical alignment uses
+    /// pdfium's text height, (lines - 1) * step + font size (cxfa_node.cpp:
+    /// 3900-3902), which reduces to the old font-size block for one line.
+    fn text_runs(
+        &mut self,
+        meta: TextMeta<'_>,
+        text: &str,
+        rect: Tr,
+        font: &XfaFont,
+        para: Option<&El>,
+        wrap: bool,
+    ) -> Vec<XfaTextRun> {
+        let TextMeta {
+            role,
+            align,
+            valign,
+        } = meta;
+        let margin_left = para
+            .and_then(|p| measure_attr(p, "marginLeft"))
+            .unwrap_or(0.0);
+        let margin_right = para
+            .and_then(|p| measure_attr(p, "marginRight"))
+            .unwrap_or(0.0);
+        let available = (rect.w - margin_left - margin_right).max(0.0);
+        // pdfium lets a line exceed the box by 0.2 em before breaking
+        // (CFGAS_Break::IsGreaterThanLineWidth adds SetLineBreakTolerance;
+        // cxfa_textlayout.cpp:233 sets it to font size * 0.2 for static text,
+        // cxfa_node.cpp:3498 for a field's text out).
+        let tolerance = font.size * LINE_BREAK_TOLERANCE;
+        if !wrap
+            || (!text.contains('\n') && self.measure.width(text, font) <= available + tolerance)
+        {
+            return vec![self.text_run(
+                TextMeta {
+                    role,
+                    align,
+                    valign,
+                },
+                text,
+                rect,
+                font,
+                para,
+            )];
+        }
+
+        let indent = para
+            .and_then(|p| measure_attr(p, "textIndent"))
+            .unwrap_or(0.0);
+        let lines = self.wrap_text(text, font, available);
+        let line_height = para_line_height(font, para);
+        let block_height = font.size;
+        let count = lines.len();
+        let text_height = (count - 1) as f64 * line_height + block_height;
+        let top = match valign {
+            "middle" => rect.y + (rect.h - text_height) / 2.0,
+            "bottom" => rect.y + rect.h - text_height,
+            _ => rect.y,
+        };
+        let align = match align {
+            "center" => XfaTextAlign::Center,
+            "right" => XfaTextAlign::Right,
+            _ => XfaTextAlign::Left,
+        };
+        let mut runs = Vec::with_capacity(count);
+        for (index, line) in lines.into_iter().enumerate() {
+            let width = self.measure.width(&line, font).min(available);
+            let line_top = top + index as f64 * line_height;
+            let origin_x = rect.x
+                + margin_left
+                + if index == 0 { indent } else { 0.0 }
+                + match align {
+                    XfaTextAlign::Left => 0.0,
+                    XfaTextAlign::Center => (available - width) / 2.0,
+                    XfaTextAlign::Right => available - width,
+                };
+            let baseline_top = line_top + font.size * ASCENT_FACTOR;
+            let text_rect = Tr {
+                x: rect.x,
+                y: line_top,
+                w: available,
+                h: block_height,
+            };
+            runs.push(XfaTextRun {
+                role,
+                text: line,
+                rect: to_pdf(text_rect, self.page_height),
+                origin_x,
+                baseline: self.page_height - baseline_top,
+                font: font.clone(),
+                align,
+                valign: match valign {
+                    "middle" => XfaVerticalAlign::Middle,
+                    "bottom" => XfaVerticalAlign::Bottom,
+                    _ => XfaVerticalAlign::Top,
+                },
+                line_height,
+            });
+        }
+        runs
+    }
+
+    /// Breaks `text` into display lines no wider than `available`.  Explicit
+    /// newlines are hard breaks; Chinese/Japanese/Korean characters may break
+    /// anywhere (each is measured on its own); other scripts break on spaces,
+    /// with a single over-long word split per character.
+    fn wrap_text(&self, text: &str, font: &XfaFont, available: f64) -> Vec<String> {
+        let mut lines = Vec::new();
+        for paragraph in text.split('\n') {
+            self.wrap_paragraph(paragraph, font, available, &mut lines);
+        }
+        if lines.is_empty() {
+            lines.push(String::new());
+        }
+        lines
+    }
+
+    fn wrap_paragraph(
+        &self,
+        paragraph: &str,
+        font: &XfaFont,
+        available: f64,
+        lines: &mut Vec<String>,
+    ) {
+        // pdfium only breaks once the line is wider than the box plus its
+        // line-break tolerance (CFGAS_Break::IsGreaterThanLineWidth,
+        // cfgas_break.cpp:87-91; tolerance = font size * 0.2 from
+        // cxfa_textlayout.cpp:233).
+        let limit = available + font.size * LINE_BREAK_TOLERANCE;
+        // Without a usable width every break would produce a one-character
+        // column, so keep the paragraph on one line instead.
+        if available <= 0.0 || self.measure.width(paragraph, font) <= limit {
+            lines.push(paragraph.to_string());
+            return;
+        }
+        let chars: Vec<char> = paragraph.chars().collect();
+        let mut line = String::new();
+        let mut line_width = 0.0;
+        let mut index = 0;
+        while index < chars.len() {
+            let ch = chars[index];
+            let end = if ch.is_whitespace() || is_break_char(ch) {
+                index + 1
+            } else {
+                let mut end = index + 1;
+                while end < chars.len() && !chars[end].is_whitespace() && !is_break_char(chars[end])
+                {
+                    end += 1;
+                }
+                end
+            };
+            let token: String = chars[index..end].iter().collect();
+            index = end;
+            let token_width = self.measure.width(&token, font);
+            if token.chars().all(char::is_whitespace) {
+                if !line.is_empty() {
+                    line.push_str(&token);
+                    line_width += token_width;
+                }
+                continue;
+            }
+            if line_width + token_width <= limit + 1e-6 {
+                line.push_str(&token);
+                line_width += token_width;
+                continue;
+            }
+            if !line.trim_end().is_empty() {
+                lines.push(line.trim_end().to_string());
+            }
+            line.clear();
+            line_width = 0.0;
+            if token_width <= limit + 1e-6 {
+                line.push_str(&token);
+                line_width = token_width;
+                continue;
+            }
+            for piece in token.chars() {
+                let piece_width = self.measure.width(&piece.to_string(), font);
+                if line_width + piece_width > limit + 1e-6 && !line.is_empty() {
+                    lines.push(line.trim_end().to_string());
+                    line.clear();
+                    line_width = 0.0;
+                }
+                line.push(piece);
+                line_width += piece_width;
+            }
+        }
+        if !line.trim_end().is_empty() || lines.is_empty() {
+            lines.push(line.trim_end().to_string());
+        }
+    }
+
+    /// Emits one text item per wrapped line, in top-to-bottom order.
+    fn push_text_items(
+        &mut self,
+        name: &str,
+        ui: &Option<String>,
+        bind: Option<String>,
+        runs: Vec<XfaTextRun>,
+    ) {
+        for run in runs {
+            self.items.push(XfaItem {
+                kind: XfaItemKind::Text,
+                name: name.to_string(),
+                rect: run.rect,
+                fill: None,
+                edge: None,
+                edge_thickness: 0.0,
+                ui: ui.clone(),
+                bind: bind.clone(),
+                text: Some(run),
+            });
         }
     }
 
@@ -2219,6 +2477,49 @@ fn caption_text(caption: &El) -> Option<String> {
         })
         .map(|text| unescape(&text))
         .filter(|text| !text.is_empty())
+}
+
+/// Line step of a node's paragraph: an explicit `lineHeight` of at least
+/// 1pt wins, otherwise pdfium falls back to font size * 1.2 (cxfa_node.cpp:
+/// 2422-2432).  The old one-line layout used the same default, so a paragraph
+/// without `lineHeight` keeps its geometry.
+fn para_line_height(font: &XfaFont, para: Option<&El>) -> f64 {
+    para.and_then(|p| measure_attr(p, "lineHeight"))
+        .filter(|line_height| *line_height >= 1.0)
+        .unwrap_or((font.size * LINE_HEIGHT_FACTOR).max(font.size))
+}
+
+/// Whether a leaf's text wraps at the box width.
+///
+/// A multi-line textEdit always wraps: pdfium sets `line_wrap_` only for that
+/// widget (cxfa_node.cpp:3503-3505).  Static text (a draw, or a field without
+/// a widget) wraps too, but this slice only does so when the leaf has no
+/// explicit h: a declared h keeps its height, and the old one-line clamp there
+/// is also what keeps the absolute-positioned corpus stable when our
+/// substitute face is a few percent wider than the golden's.  Fixed-h static
+/// text is therefore still one line (clipping/overflow unchanged).
+fn leaf_text_wraps(node: &El) -> bool {
+    if node.name == "draw" || ui_kind(node).is_none() {
+        return measure_attr(node, "h").is_none();
+    }
+    node.child("ui")
+        .and_then(|ui| ui.child("textEdit"))
+        .and_then(|edit| edit.attr("multiLine"))
+        .is_some_and(|value| matches!(value.trim(), "1" | "true"))
+}
+
+/// True for scripts XFA may break between any two characters (Han, Kana,
+/// Hangul, full-width forms and their supplementary planes).
+fn is_break_char(ch: char) -> bool {
+    matches!(ch as u32,
+        0x1100..=0x11FF
+            | 0x2E80..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE30..=0xFE4F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x20000..=0x3FFFF)
 }
 
 fn node_font(node: &El) -> XfaFont {
@@ -3573,6 +3874,106 @@ mod tests {
         assert!((c - (top - 40.0)).abs() < 0.01, "C at {c}");
         // The wrapper's height is the 60pt its children consumed.
         assert!((after - (top - 60.0)).abs() < 0.01, "After at {after}");
+    }
+
+    /// Six 8-letter words at 10pt in a 100pt-wide draw: two words fit per
+    /// line under both the approximate and the Helvetica style measures.
+    const WRAP_TEXT: &str = "absolute bootstrap creation dwelling elephant familiar";
+
+    fn wrapped_draw(name: &str, text: &str, para: &str) -> String {
+        format!(
+            r#"<draw name="{name}" w="100pt">
+                 <font size="10pt"/>
+                 <margin topInset="4pt" bottomInset="4pt"/>
+                 {para}
+                 <value><text>{text}</text></value>
+               </draw>"#
+        )
+    }
+
+    fn name_runs<'a>(page: &'a XfaLayoutPage, name: &'a str) -> Vec<&'a XfaTextRun> {
+        page.items
+            .iter()
+            .filter(|item| item.kind == XfaItemKind::Text && item.name == name)
+            .filter_map(|item| item.text.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn wrapped_text_flows_three_lines_and_grows_the_leaf() {
+        // 10pt text, default line step 12pt: the 100pt draw fills three
+        // lines, the no-h leaf is 3 * 12 + 4 + 4 = 44pt tall, and the next
+        // sibling starts after that height.
+        let body = format!(
+            "{}{}",
+            wrapped_draw("Wrap", WRAP_TEXT, ""),
+            wrapped_draw("After", "After", ""),
+        );
+        let page = layout(&form(&page_template(&body))).unwrap();
+        let runs = name_runs(&page, "Wrap");
+        let texts: Vec<&str> = runs.iter().map(|run| run.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "absolute bootstrap",
+                "creation dwelling",
+                "elephant familiar"
+            ]
+        );
+        let tops: Vec<f64> = runs.iter().map(|run| run.rect.top).collect();
+        for pair in tops.windows(2) {
+            assert!(
+                (pair[0] - pair[1] - 12.0).abs() < 0.01,
+                "line tops not 12pt apart: {tops:?}"
+            );
+        }
+        let first = text_top(&page, "Wrap");
+        let after = text_top(&page, "After");
+        assert!(
+            (first - after - 44.0).abs() < 0.01,
+            "next sibling at {after}, first line at {first}"
+        );
+    }
+
+    #[test]
+    fn paragraph_line_height_sets_the_wrapped_line_step() {
+        let body = format!(
+            "{}{}",
+            wrapped_draw("Wrap", WRAP_TEXT, r#"<para lineHeight="14pt"/>"#),
+            wrapped_draw("After", "After", ""),
+        );
+        let page = layout(&form(&page_template(&body))).unwrap();
+        let runs = name_runs(&page, "Wrap");
+        assert_eq!(runs.len(), 3);
+        assert!((runs[0].line_height - 14.0).abs() < 0.01);
+        let tops: Vec<f64> = runs.iter().map(|run| run.rect.top).collect();
+        for pair in tops.windows(2) {
+            assert!(
+                (pair[0] - pair[1] - 14.0).abs() < 0.01,
+                "line tops not 14pt apart: {tops:?}"
+            );
+        }
+        // 3 * 14pt + 8pt of insets.
+        let first = text_top(&page, "Wrap");
+        let after = text_top(&page, "After");
+        assert!((first - after - 50.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn cjk_and_overlong_words_break_by_character() {
+        let cjk: String = "汉".repeat(25);
+        let body = wrapped_draw("Cjk", &cjk, "");
+        let page = layout(&form(&page_template(&body))).unwrap();
+        let runs = name_runs(&page, "Cjk");
+        let texts: Vec<&str> = runs.iter().map(|run| run.text.as_str()).collect();
+        assert_eq!(texts, ["汉".repeat(20), "汉".repeat(5)]);
+
+        let word = "abcdefghijklmnopqrstuvwxyz";
+        let body = wrapped_draw("Word", word, "");
+        let page = layout(&form(&page_template(&body))).unwrap();
+        let runs = name_runs(&page, "Word");
+        let texts: Vec<&str> = runs.iter().map(|run| run.text.as_str()).collect();
+        assert_eq!(texts, ["abcdefghijklmnopqrst", "uvwxyz"]);
     }
 
     #[test]
