@@ -208,9 +208,63 @@ impl TextMeasure for ApproxMeasure {
     }
 }
 
-/// Lays out page 1 of a single-page form.
+/// Lays out page 1 of a form, using the page count the template's page set
+/// resolves to (so a multi-page template still selects its first-page area).
 pub fn layout(form: &XfaForm) -> Result<XfaLayoutPage, XfaError> {
-    layout_page(form, 1, 1, &ApproxMeasure)
+    let count = page_count(form).unwrap_or(1);
+    layout_page(form, 1, count, &ApproxMeasure)
+}
+
+/// Number of pages the template's page set resolves to before content flow:
+/// one page, plus one for every flow sibling that carries
+/// `<breakBefore targetType="pageArea">`.  Content that overflows a page area
+/// is not counted because pagination is not implemented yet.
+///
+/// This is the page count the layout and the CLI use to select a pageArea by
+/// `pagePosition`; the PDF page tree of a dynamic XFA document still has a
+/// single placeholder page.
+pub fn page_count(form: &XfaForm) -> Result<u32, XfaError> {
+    let template = form
+        .packet("template")
+        .ok_or_else(|| XfaError::Malformed("no template packet".to_string()))?;
+    let root = parse_xml(template)?;
+    Ok(page_count_at(&root))
+}
+
+fn page_count_at(root: &El) -> u32 {
+    let Some(form1) = root.find("subform", 3) else {
+        return 1;
+    };
+    let body = form1
+        .kids("subform")
+        .find(|candidate| candidate.child("pageSet").is_none());
+    let mut count = 1;
+    for child in form1.kids("subform") {
+        // The body starts the first page; a break on it resets to page 1
+        // instead of adding a page (pdfium PrepareFirstPage).
+        if body.is_some_and(|body| std::ptr::eq(body, child)) {
+            continue;
+        }
+        if starts_new_page_area(child) {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// True when `node` carries a `breakBefore` that starts a new page area.
+fn starts_new_page_area(node: &El) -> bool {
+    let Some(brk) = node.child("breakBefore") else {
+        return false;
+    };
+    if brk.attr("targetType") != Some("pageArea") {
+        return false;
+    }
+    // startNew defaults to 1 (start a new page).
+    brk.attr("startNew")
+        .and_then(|value| value.trim().parse::<i64>().ok())
+        .unwrap_or(1)
+        != 0
 }
 
 /// Lays out one page.  page_number is 1-based; page_count is the number
@@ -234,6 +288,24 @@ pub fn layout_page_with_datasets(
     page_count: u32,
     measure: &dyn TextMeasure,
     bind_datasets: bool,
+) -> Result<XfaLayoutPage, XfaError> {
+    layout_page_with_options(form, page_number, page_count, measure, bind_datasets, true)
+}
+
+/// Like [layout_page_with_datasets], but with control over the pageArea's
+/// own draw/field children ("page furniture").
+///
+/// The `layout` CLI commands and text extraction include them; the renderer
+/// keeps last round's page-1 output until the multi-page slice validates the
+/// furniture paint, so it passes `false`.
+#[allow(clippy::too_many_arguments)]
+pub fn layout_page_with_options(
+    form: &XfaForm,
+    page_number: u32,
+    page_count: u32,
+    measure: &dyn TextMeasure,
+    bind_datasets: bool,
+    include_page_area_furniture: bool,
 ) -> Result<XfaLayoutPage, XfaError> {
     let template = form
         .packet("template")
@@ -261,6 +333,7 @@ pub fn layout_page_with_datasets(
         },
         data_scope: None,
         instance_depth: 0,
+        include_page_area_furniture,
     };
     builder.run(&root, page_number.max(1), page_count.max(1))?;
     Ok(XfaLayoutPage {
@@ -542,6 +615,8 @@ struct Builder<'a> {
     /// the instance node means unbound, never "first leaf of that name
     /// anywhere in the packet".
     instance_depth: usize,
+    /// Whether to lay out the pageArea's own draw/field children.
+    include_page_area_furniture: bool,
 }
 
 impl<'a> Builder<'a> {
@@ -553,8 +628,14 @@ impl<'a> Builder<'a> {
         if areas.is_empty() {
             return Err(XfaError::Malformed("pageSet has no pageArea".to_string()));
         }
-        let area = select_page_area(&areas, page_number, page_count)
+        let (area, matched) = select_page_area(&areas, page_number, page_count)
             .ok_or_else(|| XfaError::Malformed("no pageArea for page 1".to_string()))?;
+        if !matched {
+            self.warn(format!(
+                "page {page_number} of {page_count}: no pageArea matches pagePosition; using \"{}\"",
+                area.attr("name").unwrap_or("")
+            ));
+        }
 
         let medium = area.child("medium");
         let short = medium
@@ -606,14 +687,29 @@ impl<'a> Builder<'a> {
         if body.find("script", 12).is_some() || template.find("script", 12).is_some() {
             self.warn("template contains scripts; FormCalc/JavaScript is not executed".to_string());
         }
-        if areas.len() > 1 {
+        // Page furniture: a pageArea's own draw/field children repeat on
+        // every page that selects that area.  Their x/y are page
+        // coordinates (the golden PagePosition draws sit at x=0 origin),
+        // so the walk starts at (0, 0) with the contentArea as the flow box.
+        if self.include_page_area_furniture {
+            let furniture_area = Tr {
+                x: 0.0,
+                y: 0.0,
+                w: cw,
+                h: ch,
+            };
+            self.walk_container(area, furniture_area);
+        }
+
+        // Body flow is only laid out on page 1: splitting it at breakBefore
+        // and continuing on later pages is the next pagination slice.
+        if page_number <= 1 {
+            self.walk_container(body, body_area);
+        } else {
             self.warn(format!(
-                "{} page areas; page {} selected by pagePosition only",
-                areas.len(),
-                page_number
+                "page {page_number} of {page_count}: body content is not paginated; only the pageArea's own children are laid out"
             ));
         }
-        self.walk_container(body, body_area);
         Ok(())
     }
 
@@ -2822,23 +2918,82 @@ fn to_pdf(rect: Tr, page_height: f64) -> XfaBox {
     }
 }
 
-fn select_page_area<'a>(areas: &'a [&El], page: u32, count: u32) -> Option<&'a El> {
-    let matches = |area: &El| -> Option<u8> {
-        match area.attr("pagePosition") {
-            Some("first") if page == 1 => Some(0),
-            Some("only") if count == 1 => Some(1),
-            Some("rest") if page > 1 => Some(2),
-            Some("last") if page == count => Some(3),
-            None => Some(4),
-            Some("any") => Some(4),
-            _ => None,
-        }
+/// `pagePosition` of a page area.  The spec default is `any`
+/// (cxfa_pagearea.cpp kPageAreaAttributeData).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PagePosition {
+    First,
+    Only,
+    Rest,
+    Last,
+    Any,
+}
+
+fn page_position(area: &El) -> PagePosition {
+    match area.attr("pagePosition") {
+        Some("first") => PagePosition::First,
+        Some("only") => PagePosition::Only,
+        Some("rest") => PagePosition::Rest,
+        Some("last") => PagePosition::Last,
+        _ => PagePosition::Any,
+    }
+}
+
+/// Selects the page area for one page of the resolved page set.
+///
+/// Follows pdfium `CXFA_ViewLayoutProcessor::FindPageAreaFromPageSet_SimplexDuplex`:
+/// the first page looks for `first`, later pages look for `rest` and accept
+/// `any` as a rest area, and the last page looks for `last` (or `only` when
+/// the page set has a single page).  The scan is in template order, so an
+/// earlier `any` beats a later `rest` — this is why the PagePosition golden
+/// shows "Any" on the middle pages even though a "rest" area exists.
+///
+/// Returns the area and whether it matched the page's preferred position.
+/// When nothing matches, the first area is used and the caller warns.
+fn select_page_area<'a>(areas: &'a [&El], page: u32, count: u32) -> Option<(&'a El, bool)> {
+    let first = *areas.first()?;
+    let find = |wanted: &[PagePosition]| {
+        areas
+            .iter()
+            .copied()
+            .find(|area| wanted.contains(&page_position(area)))
     };
-    areas
-        .iter()
-        .filter_map(|area| matches(area).map(|rank| (rank, *area)))
-        .min_by_key(|(rank, _)| *rank)
-        .map(|(_, area)| area)
+    if count <= 1 {
+        // A one-page set uses `first`/`only`; the default `any` is normal.
+        if let Some(area) = find(&[PagePosition::First, PagePosition::Only]) {
+            return Some((area, true));
+        }
+        if let Some(area) = find(&[PagePosition::Any]) {
+            return Some((area, true));
+        }
+        if let Some(area) = find(&[PagePosition::Last]) {
+            return Some((area, true));
+        }
+        return Some((first, false));
+    }
+    if page <= 1 {
+        if let Some(area) = find(&[PagePosition::First]) {
+            return Some((area, true));
+        }
+        if let Some(area) = find(&[PagePosition::Any]) {
+            return Some((area, false));
+        }
+        return Some((first, false));
+    }
+    if page >= count {
+        if let Some(area) = find(&[PagePosition::Last]) {
+            return Some((area, true));
+        }
+        if let Some(area) = find(&[PagePosition::Any]) {
+            return Some((area, false));
+        }
+        return Some((first, false));
+    }
+    // Middle pages: `rest` and `any` both qualify, in template order.
+    if let Some(area) = find(&[PagePosition::Rest, PagePosition::Any]) {
+        return Some((area, true));
+    }
+    Some((first, false))
 }
 
 fn unescape(text: &str) -> String {
@@ -4142,5 +4297,142 @@ mod tests {
         // PDF417's level 5 is valid for that symbology, so the QR 0..3 check
         // must not fire.
         assert!(!page.warnings.iter().any(|warning| warning.contains("0..3")));
+    }
+
+    fn item_texts(page: &XfaLayoutPage) -> Vec<&str> {
+        page.items
+            .iter()
+            .filter_map(|item| item.text.as_ref().map(|run| run.text.as_str()))
+            .collect()
+    }
+
+    fn page_area(name: &str, position: Option<&str>, text: &str) -> String {
+        let position = position
+            .map(|value| format!(" pagePosition=\"{value}\""))
+            .unwrap_or_default();
+        format!(
+            r#"<pageArea name="{name}"{position}>
+                 <medium short="612pt" long="792pt"/>
+                 <contentArea x="0.25in" y="0.25in" w="576pt" h="756pt"/>
+                 <draw name="{name}Draw" x="10pt" y="20pt">
+                   <value><text>{text}</text></value>
+                   <font size="12pt"/>
+                 </draw>
+               </pageArea>"#
+        )
+    }
+
+    /// Five page areas in the order of the PagePosition corpus sample
+    /// (only, any, rest, last, first) and four breakBefore flow siblings.
+    fn page_position_template() -> String {
+        let areas = [
+            page_area("Only", Some("only"), "Only"),
+            page_area("AnyArea", None, "Any"),
+            page_area("RestArea", Some("rest"), "Rest"),
+            page_area("LastArea", Some("last"), "Last"),
+            page_area("FirstArea", Some("first"), "First"),
+        ]
+        .join("");
+        let breaks = r#"<subform w="576pt" h="756pt"><breakBefore targetType="pageArea" startNew="1"/></subform>"#.repeat(4);
+        format!(
+            r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+              <subform name="form1" layout="tb">
+                <pageSet>{areas}</pageSet>
+                <subform w="576pt" h="756pt">
+                  <draw name="BodyDraw" x="10pt" y="40pt">
+                    <value><text>Body</text></value>
+                    <font size="12pt"/>
+                  </draw>
+                </subform>
+                {breaks}
+              </subform>
+            </template>"#
+        )
+    }
+
+    #[test]
+    fn break_before_page_area_adds_pages() {
+        let form = form(&page_position_template());
+        assert_eq!(page_count(&form).unwrap(), 5);
+    }
+
+    #[test]
+    fn page_position_selects_first_any_last() {
+        let form = form(&page_position_template());
+        // The golden PagePosition pages: First, Any, Any, Any, Last.  The
+        // "any" area comes before "rest" in template order and wins.
+        let expected = ["First", "Any", "Any", "Any", "Last"];
+        for (index, want) in expected.iter().enumerate() {
+            let page = layout_page(&form, index as u32 + 1, 5, &ApproxMeasure).unwrap();
+            assert_eq!(
+                &page.page_area,
+                &format!("{want}Area"),
+                "page {}",
+                index + 1
+            );
+            let texts = item_texts(&page);
+            assert!(texts.contains(want), "page {} texts {:?}", index + 1, texts);
+            if index == 0 {
+                // Page 1 also carries the body; later pages do not.
+                assert!(texts.contains(&"Body"));
+            } else {
+                assert!(
+                    !texts.contains(&"Body"),
+                    "page {} texts {:?}",
+                    index + 1,
+                    texts
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn single_page_uses_only_area() {
+        let template = format!(
+            r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+              <subform name="form1" layout="tb">
+                <pageSet>{}</pageSet>
+                <subform w="576pt" h="756pt"/>
+              </subform>
+            </template>"#,
+            page_area("Only", Some("only"), "Only")
+        );
+        let form = form(&template);
+        assert_eq!(page_count(&form).unwrap(), 1);
+        let page = layout(&form).unwrap();
+        assert_eq!(page.page_area, "Only");
+        assert!(item_texts(&page).contains(&"Only"));
+    }
+
+    #[test]
+    fn rest_area_is_used_when_no_any_area_precedes_it() {
+        let areas = [
+            page_area("FirstArea", Some("first"), "First"),
+            page_area("RestArea", Some("rest"), "Rest"),
+            page_area("LastArea", Some("last"), "Last"),
+        ]
+        .join("");
+        let breaks =
+            r#"<subform w="576pt" h="756pt"><breakBefore targetType="pageArea"/></subform>"#
+                .repeat(2);
+        let template = format!(
+            r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+              <subform name="form1" layout="tb">
+                <pageSet>{areas}</pageSet>
+                <subform w="576pt" h="756pt"/>
+                {breaks}
+              </subform>
+            </template>"#
+        );
+        let form = form(&template);
+        assert_eq!(page_count(&form).unwrap(), 3);
+        let names: Vec<String> = (1..=3)
+            .map(|page| {
+                layout_page(&form, page, 3, &ApproxMeasure)
+                    .unwrap()
+                    .page_area
+            })
+            .collect();
+        assert_eq!(names, vec!["FirstArea", "RestArea", "LastArea"]);
     }
 }
