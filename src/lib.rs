@@ -9,7 +9,8 @@
 //! single-line text runs for the absolute-positioned subset the checked-in
 //! corpus uses: page areas, fields, draws, captions, margins, borders and
 //! values.  It does not execute FormCalc/JavaScript, format locale values or
-//! generate barcodes; static table/row layout and fixed-height repeated
+//! encode barcodes (it carries the barcode spec/value for the painter);
+//! static table/row layout and fixed-height repeated
 //! subforms (`occur` + datasets instances) are implemented, while flow
 //! wrapping and pagination are reported as warnings.
 //! Painting the result into `LayoutPage`/`DisplayList` is still a separate

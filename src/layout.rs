@@ -6,8 +6,10 @@
 //! borders/fills, and the page-area selection needed to pick one page.
 //!
 //! It does **not** run FormCalc/JavaScript, flow subforms that lack
-//! coordinates, format locale values, or generate barcodes; static table and
-//! row layout is covered, repeated subforms and flow wrapping are not.
+//! coordinates, format locale values, or encode barcodes; a barcode field
+//! carries its spec and value so the painter can encode it (QR only, XFA-2d).
+//! Static table and row layout is covered, repeated subforms and flow
+//! wrapping are not.
 //! Unsupported constructs are reported as warnings instead of being silently
 //! dropped.
 //!
@@ -65,6 +67,22 @@ pub enum XfaItemKind {
     Text,
     Barcode,
     Image,
+}
+
+/// A barcode widget's encoding parameters.  The layout carries the spec and
+/// the bound value; turning it into a symbol is the painter's job (XFA-2d).
+#[derive(Clone, Debug, PartialEq)]
+pub struct XfaBarcode {
+    /// Raw `<ui><barcode type="...">` attribute, e.g. "QRCode" or "pdf417".
+    pub kind: String,
+    /// Bound field value (template `<value>`, or datasets when enabled).
+    /// Empty when the field carries no data.
+    pub value: String,
+    /// Raw `errorCorrectionLevel` attribute.
+    pub error_correction: Option<i32>,
+    /// `moduleWidth` / `moduleHeight` converted to points.
+    pub module_width: Option<f64>,
+    pub module_height: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,6 +158,8 @@ pub struct XfaItem {
     pub ui: Option<String>,
     pub bind: Option<String>,
     pub text: Option<XfaTextRun>,
+    /// Barcode spec for `XfaItemKind::Barcode`; `None` for every other item.
+    pub barcode: Option<XfaBarcode>,
 }
 
 impl XfaItem {
@@ -154,6 +174,7 @@ impl XfaItem {
             ui: None,
             bind: None,
             text: None,
+            barcode: None,
         }
     }
 }
@@ -1376,7 +1397,34 @@ impl<'a> Builder<'a> {
         }
 
         if ui.as_deref() == Some("barcode") {
-            self.warn("barcode generation is not implemented; marker emitted".to_string());
+            let spec = node.child("ui").and_then(|ui| ui.child("barcode"));
+            let kind = spec
+                .and_then(|b| b.attr("type"))
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_string();
+            // The widget paints its bound value (template <value> or the
+            // datasets leaf when --xfa-datasets is on), not a literal.
+            let value = self.display_value(node).unwrap_or_default();
+            let error_correction = spec
+                .and_then(|b| b.attr("errorCorrectionLevel"))
+                .and_then(|level| level.trim().parse::<i32>().ok());
+            if !kind.eq_ignore_ascii_case("QRCode") {
+                self.warn(format!(
+                    "{name}: barcode type {kind:?} is not implemented; marker emitted"
+                ));
+            } else {
+                if value.is_empty() {
+                    self.warn(format!("{name}: QRCode barcode has no value"));
+                }
+                if let Some(level) = error_correction {
+                    if !(0..=3).contains(&level) {
+                        self.warn(format!(
+                            "{name}: QRCode errorCorrectionLevel {level} is not 0..3; using M"
+                        ));
+                    }
+                }
+            }
             let item = XfaItem {
                 kind: XfaItemKind::Barcode,
                 name: name.clone(),
@@ -1390,6 +1438,13 @@ impl<'a> Builder<'a> {
                     .and_then(|b| b.attr("match"))
                     .map(str::to_string),
                 text: None,
+                barcode: Some(XfaBarcode {
+                    kind,
+                    value,
+                    error_correction,
+                    module_width: spec.and_then(|b| measure_attr(b, "moduleWidth")),
+                    module_height: spec.and_then(|b| measure_attr(b, "moduleHeight")),
+                }),
             };
             self.items.push(item);
             return;
@@ -1790,6 +1845,7 @@ impl<'a> Builder<'a> {
                 ui: ui.clone(),
                 bind: bind.clone(),
                 text: Some(run),
+                barcode: None,
             });
         }
     }
@@ -2110,6 +2166,7 @@ impl<'a> Builder<'a> {
                     .and_then(|b| b.attr("match"))
                     .map(str::to_string),
                 text: Some(run),
+                barcode: None,
             });
             top += line_height;
         }
@@ -3997,5 +4054,93 @@ mod tests {
         // the cursor, so D follows C's 20pt.
         assert!((text_top(&page, "Abs") - (top - 200.0)).abs() < 0.01);
         assert!((text_top(&page, "D") - (top - 70.0)).abs() < 0.01);
+    }
+
+    const QR_FIELD: &str = r#"<field name="QR" x="20mm" y="20mm" w="25.4mm" h="25.4mm">
+      <ui><barcode type="QRCode" dataLength="100" moduleWidth="0.0167in"
+                   moduleHeight="0.0167in" errorCorrectionLevel="1"/></ui>
+      <value><text>1234567890</text></value>
+    </field>"#;
+
+    #[test]
+    fn barcode_field_carries_its_spec_and_value() {
+        let page = layout(&form(&page_template(QR_FIELD))).unwrap();
+        let item = page
+            .items
+            .iter()
+            .find(|item| item.kind == XfaItemKind::Barcode)
+            .expect("barcode item");
+        let spec = item.barcode.as_ref().expect("barcode spec");
+        assert_eq!(spec.kind, "QRCode");
+        assert_eq!(spec.value, "1234567890");
+        assert_eq!(spec.error_correction, Some(1));
+        // 0.0167in * 72 pt/in.
+        assert!((spec.module_width.expect("module width") - 1.2024).abs() < 0.001);
+        assert!((spec.module_height.expect("module height") - 1.2024).abs() < 0.001);
+        assert!(page.warnings.is_empty(), "warnings: {:?}", page.warnings);
+    }
+
+    #[test]
+    fn barcode_value_can_come_from_datasets() {
+        let datasets = r#"<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"><xfa:data><form1><QR>9876543210</QR></form1></xfa:data></xfa:datasets>"#;
+        let template = page_template(
+            r#"<field name="QR" x="20mm" y="20mm" w="25.4mm" h="25.4mm">
+                 <ui><barcode type="QRCode"/></ui>
+                 <value><text/></value>
+               </field>"#,
+        );
+        let form = form_with_datasets(&template, datasets);
+        let page = layout_page_with_datasets(&form, 1, 1, &ApproxMeasure, true).unwrap();
+        let spec = page
+            .items
+            .iter()
+            .find_map(|item| item.barcode.as_ref())
+            .expect("barcode spec");
+        assert_eq!(spec.value, "9876543210");
+    }
+
+    #[test]
+    fn empty_qr_barcode_warns_without_failing() {
+        let template = page_template(
+            r#"<field name="QR" x="20mm" y="20mm" w="25.4mm" h="25.4mm">
+                 <ui><barcode type="QRCode" errorCorrectionLevel="1"/></ui>
+                 <value><text/></value>
+               </field>"#,
+        );
+        let page = layout(&form(&template)).unwrap();
+        let spec = page
+            .items
+            .iter()
+            .find_map(|item| item.barcode.as_ref())
+            .expect("barcode spec");
+        assert!(spec.value.is_empty());
+        assert!(
+            page.warnings.iter().any(|warning| warning.contains("has no value")),
+            "warnings: {:?}",
+            page.warnings
+        );
+    }
+
+    #[test]
+    fn pdf417_still_reports_the_missing_encoder() {
+        let template = page_template(
+            r#"<field name="PDF" x="20mm" y="20mm" w="60mm" h="20mm">
+                 <ui><barcode type="pdf417" errorCorrectionLevel="5"/></ui>
+                 <value><text>1234567890</text></value>
+               </field>"#,
+        );
+        let page = layout(&form(&template)).unwrap();
+        let spec = page
+            .items
+            .iter()
+            .find_map(|item| item.barcode.as_ref())
+            .expect("barcode spec");
+        assert_eq!(spec.kind, "pdf417");
+        assert!(page.warnings.iter().any(|warning| {
+            warning.contains("not implemented") && warning.contains("pdf417")
+        }));
+        // PDF417's level 5 is valid for that symbology, so the QR 0..3 check
+        // must not fire.
+        assert!(!page.warnings.iter().any(|warning| warning.contains("0..3")));
     }
 }
