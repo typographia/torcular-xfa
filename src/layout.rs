@@ -618,6 +618,25 @@ impl<'a> Builder<'a> {
     }
 
     fn walk_tb(&mut self, container: &El, area: Tr) -> f64 {
+        // A container's own margin insets shrink its child area; an
+        // auto-height container adds them back to the height it consumes.
+        // (Corpus templates do not use subform margins, so this only moves
+        // a container that declares one.)
+        let margin = container.child("margin");
+        let inset = |side: &str| {
+            margin
+                .and_then(|m| measure_attr(m, side))
+                .unwrap_or(0.0)
+        };
+        let inset_top = inset("topInset");
+        let inset_bottom = inset("bottomInset");
+        let area = area.deflate(
+            inset("leftInset"),
+            inset_top,
+            inset("rightInset"),
+            inset_bottom,
+        );
+
         let mut cursor_y = area.y;
         for child in &container.children {
             match child.name.as_str() {
@@ -629,12 +648,17 @@ impl<'a> Builder<'a> {
             let x = explicit_x.map(|v| area.x + v).unwrap_or(area.x);
             let y = explicit_y.map(|v| area.y + v).unwrap_or(cursor_y);
             let w = measure_attr(child, "w").unwrap_or(area.w);
-            let h = measure_attr(child, "h").unwrap_or(0.0);
-            let pos = Tr { x, y, w, h };
+            let explicit_h = measure_attr(child, "h");
+            let h = explicit_h.unwrap_or(0.0);
             if child.name == "subform" || child.name == "exclGroup" {
+                let pos = Tr { x, y, w, h };
                 let inner = if h > 0.0 {
                     pos
                 } else {
+                    // Children of an auto-height container still lay out
+                    // against the remaining area (absolute children and
+                    // vAlign need a box); the container's own height is the
+                    // accumulated child height returned below, not this.
                     Tr {
                         h: (area.h - (y - area.y)).max(0.0),
                         ..pos
@@ -669,22 +693,61 @@ impl<'a> Builder<'a> {
                 let consumed = self.walk_container(child, inner);
                 self.data_scope = saved;
                 if explicit_y.is_none() {
-                    // A table/row knows its real height even when the
-                    // subform carries no h; tb subforms keep the old
-                    // behaviour (advance by h, usually 0).
-                    cursor_y = y + match child.attr("layout") {
-                        Some("table") | Some("row") => consumed,
-                        _ => h.max(0.0),
-                    };
+                    // An explicit h keeps the declared height; otherwise the
+                    // parent cursor advances by what the container actually
+                    // consumed (table/row height or stacked tb children).
+                    cursor_y = y + if h > 0.0 { h } else { consumed };
                 }
             } else {
+                // A leaf without h is as tall as its single line: the line
+                // box plus its top/bottom margin insets.  A leaf with h keeps
+                // the declared height.
+                let leaf_h = explicit_h.unwrap_or_else(|| self.leaf_content_height(child));
+                let pos = Tr {
+                    x,
+                    y,
+                    w,
+                    h: leaf_h,
+                };
                 self.layout_leaf(child, pos);
                 if explicit_y.is_none() {
-                    cursor_y = y + h;
+                    cursor_y = y + leaf_h;
                 }
             }
         }
-        cursor_y - area.y
+        let height = cursor_y - area.y + inset_top + inset_bottom;
+        if height > area.h + 1e-6 {
+            self.warn(format!(
+                "container \"{}\" content {height:.2}pt exceeds its area {:.2}pt; not paginated",
+                container.attr("name").unwrap_or(""),
+                area.h
+            ));
+        }
+        height
+    }
+
+    /// Height a leaf consumes in a flow without an explicit h: one line box
+    /// (font size * line-height factor) plus the top/bottom margin insets.
+    /// minH is a lower bound.  A check button is its ui square.  Multi-line
+    /// text is still clamped to one line.
+    fn leaf_content_height(&mut self, node: &El) -> f64 {
+        let margin = node.child("margin");
+        let top = margin
+            .and_then(|m| measure_attr(m, "topInset"))
+            .unwrap_or(0.0);
+        let bottom = margin
+            .and_then(|m| measure_attr(m, "bottomInset"))
+            .unwrap_or(0.0);
+        let content = if ui_kind(node).as_deref() == Some("checkButton") {
+            node.child("ui")
+                .and_then(|ui| ui.child("checkButton"))
+                .and_then(|cb| measure_attr(cb, "size"))
+                .unwrap_or(10.0)
+        } else {
+            let font = node_font(node);
+            (font.size * LINE_HEIGHT_FACTOR).max(font.size) + top + bottom
+        };
+        content.max(measure_attr(node, "minH").unwrap_or(0.0))
     }
 
     /// Lays a repeated subform: instance *n* binds to the *n*-th same-named
@@ -3462,5 +3525,76 @@ mod tests {
             .warnings
             .iter()
             .any(|warning| warning.contains("does not fit")));
+    }
+
+    fn flowed_draw(name: &str, extra: &str) -> String {
+        format!(
+            r#"<draw name="{name}" w="100pt"{extra}>
+                 <font size="10pt"/>
+                 <margin topInset="4pt" bottomInset="4pt"/>
+                 <value><text>{name}</text></value>
+               </draw>"#
+        )
+    }
+
+    fn text_top(page: &XfaLayoutPage, name: &str) -> f64 {
+        page.items
+            .iter()
+            .find(|item| item.name == name && item.kind == XfaItemKind::Text)
+            .and_then(|item| item.text.as_ref())
+            .map(|run| run.rect.top)
+            .unwrap_or_else(|| panic!("no text run for {name}"))
+    }
+
+    #[test]
+    fn flowed_leaves_without_h_stack_by_content_height() {
+        // Three leaves with no h inside a subform with no h: each line is
+        // 10pt * 1.2 + 4pt + 4pt = 20pt, so they start 20pt apart and the
+        // container consumes 60pt instead of eating the remaining area.
+        let body = format!(
+            r#"<subform name="Block" layout="tb">{}{}{}</subform>{}"#,
+            flowed_draw("A", ""),
+            flowed_draw("B", ""),
+            flowed_draw("C", ""),
+            flowed_draw("After", ""),
+        );
+        let page = layout(&form(&page_template(&body))).unwrap();
+        let (a, b, c, after) = (
+            text_top(&page, "A"),
+            text_top(&page, "B"),
+            text_top(&page, "C"),
+            text_top(&page, "After"),
+        );
+        // The content area starts at y = 0.25in = 18pt; each text box is
+        // margin-deflated by 4pt, so the run top sits 22pt below the page top.
+        let top = page.height - 18.0 - 4.0;
+        assert!((a - top).abs() < 0.01, "A at {a}");
+        assert!((b - (top - 20.0)).abs() < 0.01, "B at {b}");
+        assert!((c - (top - 40.0)).abs() < 0.01, "C at {c}");
+        // The wrapper's height is the 60pt its children consumed.
+        assert!((after - (top - 60.0)).abs() < 0.01, "After at {after}");
+    }
+
+    #[test]
+    fn explicit_height_and_absolute_position_keep_their_geometry() {
+        let body = format!(
+            r#"{}{}{}{}{}"#,
+            flowed_draw("A", ""),
+            flowed_draw("B", r#" h="30pt""#),
+            flowed_draw("C", ""),
+            flowed_draw("Abs", r#" y="200pt""#),
+            flowed_draw("D", ""),
+        );
+        let page = layout(&form(&page_template(&body))).unwrap();
+        let top = page.height - 18.0 - 4.0;
+        // A uses its 20pt content height; B keeps the declared 30pt.
+        assert!((text_top(&page, "A") - top).abs() < 0.01);
+        assert!((text_top(&page, "B") - (top - 20.0)).abs() < 0.01);
+        // C starts after the declared 30pt, not B's line box.
+        assert!((text_top(&page, "C") - (top - 50.0)).abs() < 0.01);
+        // The absolutely positioned draw sits at its y and does not advance
+        // the cursor, so D follows C's 20pt.
+        assert!((text_top(&page, "Abs") - (top - 200.0)).abs() < 0.01);
+        assert!((text_top(&page, "D") - (top - 70.0)).abs() < 0.01);
     }
 }
