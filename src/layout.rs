@@ -4464,4 +4464,29 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["FirstArea", "RestArea", "LastArea"]);
     }
+
+    #[test]
+    fn page_area_furniture_is_painted_only_when_requested() {
+        let form = form(&page_position_template());
+        // Slice 1's page-1 render output: body flow only, no furniture.
+        let page1 = layout_page_with_options(&form, 1, 5, &ApproxMeasure, false, false).unwrap();
+        let texts = item_texts(&page1);
+        assert!(texts.contains(&"Body"), "{texts:?}");
+        assert!(
+            !texts.contains(&"First"),
+            "page 1 must not paint pageArea furniture by default: {texts:?}"
+        );
+
+        // The same page with furniture carries both the body and FirstArea's draw.
+        let page1 = layout_page_with_options(&form, 1, 5, &ApproxMeasure, false, true).unwrap();
+        let texts = item_texts(&page1);
+        assert!(texts.contains(&"Body"), "{texts:?}");
+        assert!(texts.contains(&"First"), "{texts:?}");
+
+        // A later logical page has only its selected pageArea's furniture.
+        let page2 = layout_page_with_options(&form, 2, 5, &ApproxMeasure, false, true).unwrap();
+        let texts = item_texts(&page2);
+        assert!(texts.contains(&"Any"), "{texts:?}");
+        assert!(!texts.contains(&"Body"), "{texts:?}");
+    }
 }
