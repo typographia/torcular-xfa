@@ -144,6 +144,9 @@ pub struct XfaTextRun {
     pub valign: XfaVerticalAlign,
     /// font size * 1.2, the XFA line step.
     pub line_height: f64,
+    /// Extra advance per inter-word space for a justified line, in points.
+    /// Zero on every non-justified run and on the last line of a paragraph.
+    pub word_spacing: f64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2006,6 +2009,7 @@ impl<'a> Builder<'a> {
                 _ => XfaVerticalAlign::Top,
             },
             line_height,
+            word_spacing: 0.0,
         }
     }
 
@@ -2076,6 +2080,7 @@ impl<'a> Builder<'a> {
             "bottom" => rect.y + rect.h - text_height,
             _ => rect.y,
         };
+        let justify = align == "justify";
         let align = match align {
             "center" => XfaTextAlign::Center,
             "right" => XfaTextAlign::Right,
@@ -2083,7 +2088,24 @@ impl<'a> Builder<'a> {
         };
         let mut runs = Vec::with_capacity(count);
         for (index, line) in lines.into_iter().enumerate() {
-            let width = self.measure.width(&line, font).min(available);
+            let measured = self.measure.width(&line, font);
+            let width = measured.min(available);
+            // A justified paragraph stretches every line but the last to the
+            // box width by widening the inter-word spaces; the last line keeps
+            // the paragraph's ordinary (left) alignment.  The first line also
+            // loses its `textIndent` width.  A line with no space (CJK) is not
+            // stretched: word spacing only exists between words.
+            let word_spacing = if justify && index + 1 < count {
+                let spaces = line.matches(' ').count();
+                let line_available = available - if index == 0 { indent } else { 0.0 };
+                if spaces > 0 {
+                    ((line_available - measured) / spaces as f64).max(0.0)
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
             let line_top = top + index as f64 * line_height;
             let origin_x = rect.x
                 + margin_left
@@ -2114,6 +2136,7 @@ impl<'a> Builder<'a> {
                     _ => XfaVerticalAlign::Top,
                 },
                 line_height,
+                word_spacing,
             });
         }
         runs
@@ -4472,6 +4495,90 @@ mod tests {
         let first = text_top(&page, "Wrap");
         let after = text_top(&page, "After");
         assert!((first - after - 50.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn justify_widens_spaces_on_every_line_but_the_last() {
+        // 10pt ApproxMeasure: 5pt per character incl. space.  The 100pt draw
+        // fills "alpha bravo charlie" (95pt, 2 spaces) then the last line
+        // "delta echo foxtrot" (90pt).  Justification adds
+        // (100 - 95) / 2 = 2.5pt per space to the first line only.
+        let body = wrapped_draw(
+            "Just",
+            "alpha bravo charlie delta echo foxtrot",
+            r#"<para hAlign="justify"/>"#,
+        );
+        let page = layout(&form(&page_template(&body))).unwrap();
+        let runs = name_runs(&page, "Just");
+        let texts: Vec<&str> = runs.iter().map(|run| run.text.as_str()).collect();
+        assert_eq!(texts, ["alpha bravo charlie", "delta echo foxtrot"]);
+        assert!((runs[0].word_spacing - 2.5).abs() < 1e-9, "{runs:?}");
+        assert_eq!(runs[1].word_spacing, 0.0);
+    }
+
+    #[test]
+    fn justify_leaves_space_free_cjk_lines_unstretched() {
+        let cjk: String = "汉".repeat(25);
+        let body = wrapped_draw("Cjk", &cjk, r#"<para hAlign="justify"/>"#);
+        let page = layout(&form(&page_template(&body))).unwrap();
+        let runs = name_runs(&page, "Cjk");
+        assert_eq!(runs.len(), 2);
+        for run in &runs {
+            assert_eq!(run.word_spacing, 0.0, "{run:?}");
+        }
+    }
+
+    #[test]
+    fn justify_does_not_stretch_a_single_line() {
+        let body = wrapped_draw("One", "hi there", r#"<para hAlign="justify"/>"#);
+        let page = layout(&form(&page_template(&body))).unwrap();
+        let runs = name_runs(&page, "One");
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].word_spacing, 0.0);
+    }
+
+    #[test]
+    fn fixed_height_text_stays_one_line_and_is_not_justified() {
+        // A declared height turns wrap off (leaf_text_wraps), so the long text
+        // is a single left-aligned run even under hAlign="justify".
+        let body = format!(
+            r#"<draw name="Fixed" w="100pt" h="40pt">
+                 <font size="10pt"/>
+                 <para hAlign="justify"/>
+                 <value><text>{}</text></value>
+               </draw>"#,
+            WRAP_TEXT
+        );
+        let page = layout(&form(&page_template(&body))).unwrap();
+        let runs = name_runs(&page, "Fixed");
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        assert_eq!(runs[0].text, WRAP_TEXT);
+        assert_eq!(runs[0].word_spacing, 0.0);
+    }
+
+    #[test]
+    fn justify_counts_each_space_and_never_shrinks_a_line() {
+        // "aa  bb  cc" keeps both spaces of each pair as one whitespace run;
+        // the line is 13 chars = 65pt over 4 spaces, so 8.75pt each.  A line
+        // that already overflowed by the break tolerance clamps to zero.
+        let body = wrapped_draw(
+            "Spaces",
+            "aa  bb  cc  dd  ee  ff  gg  hh  ii  jj  kk  ll",
+            r#"<para hAlign="justify"/>"#,
+        );
+        let page = layout(&form(&page_template(&body))).unwrap();
+        let runs = name_runs(&page, "Spaces");
+        assert!(runs.len() > 1);
+        let spaces = runs[0].text.matches(' ').count();
+        assert!(spaces > 0);
+        let measured = runs[0].text.chars().count() as f64 * 5.0;
+        let expected = ((100.0 - measured) / spaces as f64).max(0.0);
+        assert!(
+            (runs[0].word_spacing - expected).abs() < 1e-9,
+            "{:?} vs {expected}",
+            runs[0]
+        );
+        assert_eq!(runs.last().unwrap().word_spacing, 0.0);
     }
 
     #[test]
