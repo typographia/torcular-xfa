@@ -292,7 +292,15 @@ pub fn layout_page_with_datasets(
     measure: &dyn TextMeasure,
     bind_datasets: bool,
 ) -> Result<XfaLayoutPage, XfaError> {
-    layout_page_with_options(form, page_number, page_count, measure, bind_datasets, true)
+    layout_page_with_options(
+        form,
+        page_number,
+        page_count,
+        measure,
+        bind_datasets,
+        true,
+        false,
+    )
 }
 
 /// Like [layout_page_with_datasets], but with control over the pageArea's
@@ -309,6 +317,7 @@ pub fn layout_page_with_options(
     measure: &dyn TextMeasure,
     bind_datasets: bool,
     include_page_area_furniture: bool,
+    wrap_fixed: bool,
 ) -> Result<XfaLayoutPage, XfaError> {
     let template = form
         .packet("template")
@@ -321,6 +330,7 @@ pub fn layout_page_with_options(
         measure,
         bind_datasets,
         include_page_area_furniture,
+        wrap_fixed,
     );
     builder.run(&root, page_number.max(1), page_count.max(1))?;
     Ok(XfaLayoutPage {
@@ -345,7 +355,7 @@ pub fn layout_page_with_options(
 /// template page count reuses a "rest" area (then "any", then "last") and
 /// warns.
 pub fn layout_pages(form: &XfaForm) -> Result<Vec<XfaLayoutPage>, XfaError> {
-    layout_pages_with_options(form, &ApproxMeasure, false, true)
+    layout_pages_with_options(form, &ApproxMeasure, false, true, false)
 }
 
 /// Like [layout_pages], but with the painter's font measure, optional datasets
@@ -355,6 +365,7 @@ pub fn layout_pages_with_options(
     measure: &dyn TextMeasure,
     bind_datasets: bool,
     include_page_area_furniture: bool,
+    wrap_fixed: bool,
 ) -> Result<Vec<XfaLayoutPage>, XfaError> {
     let template = form
         .packet("template")
@@ -367,6 +378,7 @@ pub fn layout_pages_with_options(
         measure,
         bind_datasets,
         include_page_area_furniture,
+        wrap_fixed,
     );
     let mut pages = builder.run_pages(&root)?;
     let count = pages.len() as u32;
@@ -383,6 +395,7 @@ fn new_builder<'a>(
     measure: &'a dyn TextMeasure,
     bind_datasets: bool,
     include_page_area_furniture: bool,
+    wrap_fixed: bool,
 ) -> Builder<'a> {
     Builder {
         page_height: 792.0,
@@ -406,6 +419,7 @@ fn new_builder<'a>(
         data_scope: None,
         instance_depth: 0,
         include_page_area_furniture,
+        wrap_fixed,
         pending_table: None,
     }
 }
@@ -680,6 +694,11 @@ struct Builder<'a> {
     instance_depth: usize,
     /// Whether to lay out the pageArea's own draw/field children.
     include_page_area_furniture: bool,
+    /// Wrap static text that carries an explicit h instead of clamping it to
+    /// one line.  Opt-in: the substitute faces can measure a few percent
+    /// wider than the golden's XFA font map, so the default keeps the old
+    /// one-line geometry.
+    wrap_fixed: bool,
     /// Rows of a fragmented table that did not fit and continue at the top
     /// of the next column/page.  Only the single-column body flow sets it.
     pending_table: Option<PendingTable>,
@@ -1413,7 +1432,7 @@ impl<'a> Builder<'a> {
             let para = node.child("para");
             let line_height = para_line_height(&font, para);
             let available = self.leaf_text_width(node, w);
-            let lines = if leaf_text_wraps(node) {
+            let lines = if leaf_text_wraps(node, self.wrap_fixed) {
                 self.leaf_value_text(node)
                     .filter(|text| !text.is_empty())
                     .map(|text| self.wrap_text(&text, &font, available).len())
@@ -2111,6 +2130,7 @@ impl<'a> Builder<'a> {
                     &font,
                     para,
                     false,
+                    false,
                 );
                 self.push_text_items(&name, &ui, None, runs);
             }
@@ -2135,6 +2155,7 @@ impl<'a> Builder<'a> {
                     boxed,
                     &font,
                     para,
+                    false,
                     false,
                 );
                 self.push_text_items(&name, &ui, None, runs);
@@ -2163,7 +2184,8 @@ impl<'a> Builder<'a> {
                         margin_box,
                         &font,
                         para,
-                        leaf_text_wraps(node),
+                        leaf_text_wraps(node, self.wrap_fixed),
+                        self.wrap_fixed && static_fixed_height(node),
                     );
                     self.push_text_items(&name, &ui, None, runs);
                 }
@@ -2286,7 +2308,8 @@ impl<'a> Builder<'a> {
                             text_box,
                             &font,
                             para,
-                            leaf_text_wraps(node),
+                            leaf_text_wraps(node, self.wrap_fixed),
+                            false,
                         );
                         let bind = node
                             .child("bind")
@@ -2347,7 +2370,8 @@ impl<'a> Builder<'a> {
                     margin_box,
                     &font,
                     para,
-                    leaf_text_wraps(node),
+                    leaf_text_wraps(node, self.wrap_fixed),
+                    self.wrap_fixed && static_fixed_height(node),
                 );
                 self.push_text_items(&name, &ui, None, runs);
             }
@@ -2436,6 +2460,7 @@ impl<'a> Builder<'a> {
     /// 2422-2432) and font size * 1.2 otherwise; the vertical alignment uses
     /// pdfium's text height, (lines - 1) * step + font size (cxfa_node.cpp:
     /// 3900-3902), which reduces to the old font-size block for one line.
+    #[allow(clippy::too_many_arguments)]
     fn text_runs(
         &mut self,
         meta: TextMeta<'_>,
@@ -2444,6 +2469,7 @@ impl<'a> Builder<'a> {
         font: &XfaFont,
         para: Option<&El>,
         wrap: bool,
+        clip: bool,
     ) -> Vec<XfaTextRun> {
         let TextMeta {
             role,
@@ -2465,6 +2491,9 @@ impl<'a> Builder<'a> {
         if !wrap
             || (!text.contains('\n') && self.measure.width(text, font) <= available + tolerance)
         {
+            if clip && font.size > rect.h + 1e-6 {
+                return Vec::new();
+            }
             return vec![self.text_run(
                 TextMeta {
                     role,
@@ -2499,6 +2528,13 @@ impl<'a> Builder<'a> {
         };
         let mut runs = Vec::with_capacity(count);
         for (index, line) in lines.into_iter().enumerate() {
+            let line_top = top + index as f64 * line_height;
+            // A fixed-h box clips: a line whose block falls past the box is
+            // dropped instead of growing the box (the sibling cursor already
+            // uses the declared h).
+            if clip && line_top + block_height > rect.y + rect.h + 1e-6 {
+                continue;
+            }
             let measured = self.measure.width(&line, font);
             let width = measured.min(available);
             // A justified paragraph stretches every line but the last to the
@@ -2517,7 +2553,6 @@ impl<'a> Builder<'a> {
             } else {
                 0.0
             };
-            let line_top = top + index as f64 * line_height;
             let origin_x = rect.x
                 + margin_left
                 + if index == 0 { indent } else { 0.0 }
@@ -3371,15 +3406,26 @@ fn para_line_height(font: &XfaFont, para: Option<&El>) -> f64 {
 /// explicit h: a declared h keeps its height, and the old one-line clamp there
 /// is also what keeps the absolute-positioned corpus stable when our
 /// substitute face is a few percent wider than the golden's.  Fixed-h static
-/// text is therefore still one line (clipping/overflow unchanged).
-fn leaf_text_wraps(node: &El) -> bool {
-    if node.name == "draw" || ui_kind(node).is_none() {
-        return measure_attr(node, "h").is_none();
+/// text is therefore still one line by default; `wrap_fixed` opts in to
+/// wrapping it, clipping whatever does not fit the declared h.
+fn leaf_text_wraps(node: &El, wrap_fixed: bool) -> bool {
+    if is_static_text(node) {
+        return wrap_fixed || measure_attr(node, "h").is_none();
     }
     node.child("ui")
         .and_then(|ui| ui.child("textEdit"))
         .and_then(|edit| edit.attr("multiLine"))
         .is_some_and(|value| matches!(value.trim(), "1" | "true"))
+}
+
+/// Static text: a draw, or a field that owns no editable widget.
+fn is_static_text(node: &El) -> bool {
+    node.name == "draw" || ui_kind(node).is_none()
+}
+
+/// Static text that declares an explicit h, so a fixed-h box clips its lines.
+fn static_fixed_height(node: &El) -> bool {
+    is_static_text(node) && measure_attr(node, "h").is_some()
 }
 
 /// True for scripts XFA may break between any two characters (Han, Kana,
@@ -5116,6 +5162,89 @@ mod tests {
         assert_eq!(runs[0].word_spacing, 0.0);
     }
 
+    fn fixed_draw(name: &str, h: &str) -> String {
+        format!(
+            r#"<draw name="{name}" w="100pt" h="{h}">
+                 <font size="10pt"/>
+                 <value><text>{WRAP_TEXT}</text></value>
+               </draw>"#
+        )
+    }
+
+    fn after_draw() -> &'static str {
+        r#"<draw name="After" w="100pt" h="20pt">
+             <font size="10pt"/>
+             <value><text>After</text></value>
+           </draw>"#
+    }
+
+    #[test]
+    fn wrap_fixed_wraps_static_text_in_a_declared_height() {
+        // 10pt text in a 100pt draw needs three lines.  The opt-in flag wraps
+        // it inside the declared 50pt box instead of one clamped line; the
+        // box keeps its h, so the next sibling does not move.
+        let body = format!("{}{}", fixed_draw("Fixed", "50pt"), after_draw());
+        let form = form(&page_template(&body));
+        let default = layout(&form).unwrap();
+        assert_eq!(name_runs(&default, "Fixed").len(), 1);
+
+        let wrapped =
+            layout_page_with_options(&form, 1, 1, &ApproxMeasure, false, true, true).unwrap();
+        let runs = name_runs(&wrapped, "Fixed");
+        let texts: Vec<&str> = runs.iter().map(|run| run.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "absolute bootstrap",
+                "creation dwelling",
+                "elephant familiar"
+            ]
+        );
+        // 10pt * 1.2 = 12pt between line tops.
+        let tops: Vec<f64> = runs.iter().map(|run| run.rect.top).collect();
+        for pair in tops.windows(2) {
+            assert!((pair[0] - pair[1] - 12.0).abs() < 0.01, "{tops:?}");
+        }
+        let box_bottom = runs[0].rect.top - 50.0;
+        for run in &runs {
+            assert!(run.rect.bottom >= box_bottom - 1e-6, "{run:?}");
+        }
+        assert!((text_top(&wrapped, "After") - text_top(&default, "After")).abs() < 1e-9);
+    }
+
+    #[test]
+    fn wrap_fixed_clips_lines_that_overflow_the_declared_height() {
+        // Three lines need (3 - 1) * 12 + 10 = 34pt.  A 26pt box keeps the
+        // two lines that fit and drops the third instead of growing the box.
+        let body = format!("{}{}", fixed_draw("Fixed", "26pt"), after_draw());
+        let form = form(&page_template(&body));
+        let page = layout_page_with_options(&form, 1, 1, &ApproxMeasure, false, true, true).unwrap();
+        let runs = name_runs(&page, "Fixed");
+        assert_eq!(runs.len(), 2, "{runs:?}");
+        assert_eq!(
+            runs.iter().map(|run| run.text.as_str()).collect::<Vec<_>>(),
+            ["absolute bootstrap", "creation dwelling"]
+        );
+        // The sibling still starts at the declared 26pt, not the text height.
+        let top = page.height - 18.0 - 26.0;
+        assert!((text_top(&page, "After") - top).abs() < 0.01);
+    }
+
+    #[test]
+    fn wrap_fixed_leaves_a_single_line_text_edit_alone() {
+        let template = page_template(&format!(
+            r#"<field name="One" x="20pt" y="20pt" w="100pt" h="50pt">
+                 <ui><textEdit/></ui>
+                 <font size="10pt"/>
+                 <value><text>{WRAP_TEXT}</text></value>
+               </field>"#
+        ));
+        let form = form(&template);
+        let page = layout_page_with_options(&form, 1, 1, &ApproxMeasure, false, true, true).unwrap();
+        let runs = name_runs(&page, "One");
+        assert_eq!(runs.len(), 1, "{runs:?}");
+    }
+
     #[test]
     fn justify_counts_each_space_and_never_shrinks_a_line() {
         // "aa  bb  cc" keeps both spaces of each pair as one whitespace run;
@@ -5708,7 +5837,7 @@ mod tests {
     fn page_area_furniture_is_painted_only_when_requested() {
         let form = form(&page_position_template());
         // Slice 1's page-1 render output: body flow only, no furniture.
-        let page1 = layout_page_with_options(&form, 1, 5, &ApproxMeasure, false, false).unwrap();
+        let page1 = layout_page_with_options(&form, 1, 5, &ApproxMeasure, false, false, false).unwrap();
         let texts = item_texts(&page1);
         assert!(texts.contains(&"Body"), "{texts:?}");
         assert!(
@@ -5717,13 +5846,13 @@ mod tests {
         );
 
         // The same page with furniture carries both the body and FirstArea's draw.
-        let page1 = layout_page_with_options(&form, 1, 5, &ApproxMeasure, false, true).unwrap();
+        let page1 = layout_page_with_options(&form, 1, 5, &ApproxMeasure, false, true, false).unwrap();
         let texts = item_texts(&page1);
         assert!(texts.contains(&"Body"), "{texts:?}");
         assert!(texts.contains(&"First"), "{texts:?}");
 
         // A later logical page has only its selected pageArea's furniture.
-        let page2 = layout_page_with_options(&form, 2, 5, &ApproxMeasure, false, true).unwrap();
+        let page2 = layout_page_with_options(&form, 2, 5, &ApproxMeasure, false, true, false).unwrap();
         let texts = item_texts(&page2);
         assert!(texts.contains(&"Any"), "{texts:?}");
         assert!(!texts.contains(&"Body"), "{texts:?}");
