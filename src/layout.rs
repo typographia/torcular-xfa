@@ -312,7 +312,76 @@ pub fn layout_page_with_options(
         .ok_or_else(|| XfaError::Malformed("no template packet".to_string()))?;
     let root = parse_xml(template)?;
     let locale_set = form.packet("localeSet").map(parse_xml).transpose()?;
-    let mut builder = Builder {
+    let mut builder = new_builder(
+        form,
+        locale_set,
+        measure,
+        bind_datasets,
+        include_page_area_furniture,
+    );
+    builder.run(&root, page_number.max(1), page_count.max(1))?;
+    Ok(XfaLayoutPage {
+        page_number: page_number.max(1),
+        page_count: page_count.max(1),
+        width: builder.page_width,
+        height: builder.page_height,
+        page_area: builder.page_area,
+        items: builder.items,
+        warnings: builder.warnings,
+    })
+}
+
+/// Lays the whole form out as a sequence of pages, paginating the body flow at
+/// top-level child boundaries.
+///
+/// The template page set still decides the minimum page count and the
+/// pageArea each page selects (first / any / rest / last).  When the body does
+/// not fit the first page's contentArea, the rest of the body continues on the
+/// next page's contentArea; a body child is never split, and a single child
+/// taller than a page is placed alone with a warning.  Body overflow past the
+/// template page count reuses a "rest" area (then "any", then "last") and
+/// warns.
+pub fn layout_pages(form: &XfaForm) -> Result<Vec<XfaLayoutPage>, XfaError> {
+    layout_pages_with_options(form, &ApproxMeasure, false, true)
+}
+
+/// Like [layout_pages], but with the painter's font measure, optional datasets
+/// binding and control over the pageArea's own draw/field children.
+pub fn layout_pages_with_options(
+    form: &XfaForm,
+    measure: &dyn TextMeasure,
+    bind_datasets: bool,
+    include_page_area_furniture: bool,
+) -> Result<Vec<XfaLayoutPage>, XfaError> {
+    let template = form
+        .packet("template")
+        .ok_or_else(|| XfaError::Malformed("no template packet".to_string()))?;
+    let root = parse_xml(template)?;
+    let locale_set = form.packet("localeSet").map(parse_xml).transpose()?;
+    let mut builder = new_builder(
+        form,
+        locale_set,
+        measure,
+        bind_datasets,
+        include_page_area_furniture,
+    );
+    let mut pages = builder.run_pages(&root)?;
+    let count = pages.len() as u32;
+    for (index, page) in pages.iter_mut().enumerate() {
+        page.page_number = index as u32 + 1;
+        page.page_count = count;
+    }
+    Ok(pages)
+}
+
+fn new_builder<'a>(
+    form: &XfaForm,
+    locale_set: Option<El>,
+    measure: &'a dyn TextMeasure,
+    bind_datasets: bool,
+    include_page_area_furniture: bool,
+) -> Builder<'a> {
+    Builder {
         page_height: 792.0,
         page_width: 612.0,
         items: Vec::new(),
@@ -334,17 +403,7 @@ pub fn layout_page_with_options(
         data_scope: None,
         instance_depth: 0,
         include_page_area_furniture,
-    };
-    builder.run(&root, page_number.max(1), page_count.max(1))?;
-    Ok(XfaLayoutPage {
-        page_number: page_number.max(1),
-        page_count: page_count.max(1),
-        width: builder.page_width,
-        height: builder.page_height,
-        page_area: builder.page_area,
-        items: builder.items,
-        warnings: builder.warnings,
-    })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -713,6 +772,199 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// Lays out every page, continuing the body flow across page areas.
+    ///
+    /// The template page set decides the minimum page count and which pageArea
+    /// each page selects.  The body starts on page 1 and continues on the next
+    /// page when the next top-level child does not fit the contentArea; a
+    /// child is never split.  Pages past the template count reuse a rest/any/
+    /// last area and warn.
+    fn run_pages(&mut self, template: &El) -> Result<Vec<XfaLayoutPage>, XfaError> {
+        let page_set = template
+            .find("pageSet", 4)
+            .ok_or_else(|| XfaError::Malformed("template has no pageSet".to_string()))?;
+        let areas: Vec<&El> = page_set.kids("pageArea").collect();
+        if areas.is_empty() {
+            return Err(XfaError::Malformed("pageSet has no pageArea".to_string()));
+        }
+        let template_pages = page_count_at(template).max(1);
+
+        // The body subform is the one that does not own the pageSet.
+        let body = template
+            .find("subform", 3)
+            .and_then(|form1| {
+                form1
+                    .kids("subform")
+                    .find(|candidate| candidate.child("pageSet").is_none())
+            })
+            .or_else(|| template.find("subform", 3));
+        let Some(body) = body else {
+            return Err(XfaError::Malformed(
+                "template has no body subform".to_string(),
+            ));
+        };
+        self.default_locale = body
+            .attr("locale")
+            .or_else(|| template.attr("locale"))
+            .unwrap_or("en_US")
+            .to_string();
+        self.data_scope = self.dataset_tree.clone();
+
+        let paginate = matches!(body.attr("layout"), None | Some("tb"));
+        if !paginate {
+            self.warn(format!(
+                "body layout=\"{}\" is not paginated; laid out on page 1 only",
+                body.attr("layout").unwrap_or("")
+            ));
+        }
+        let children: Vec<&El> = if paginate {
+            body.children
+                .iter()
+                .filter(|child| {
+                    matches!(
+                        child.name.as_str(),
+                        "field" | "draw" | "subform" | "exclGroup"
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let has_scripts =
+            body.find("script", 12).is_some() || template.find("script", 12).is_some();
+
+        // A body margin insets the flow box on every page.  (Corpus bodies do
+        // not carry one; this only moves a body that declares it.)
+        let body_margin = body.child("margin");
+        let body_inset = |side: &str| {
+            body_margin
+                .and_then(|margin| measure_attr(margin, side))
+                .unwrap_or(0.0)
+        };
+
+        let mut pages = Vec::new();
+        let mut page_number = 1u32;
+        let mut next_child = 0usize;
+        loop {
+            let overflow = page_number > template_pages;
+            let (area, matched) = if overflow {
+                select_overflow_area(&areas).ok_or_else(|| {
+                    XfaError::Malformed("no pageArea for overflow page".to_string())
+                })?
+            } else {
+                select_page_area(&areas, page_number, template_pages).ok_or_else(|| {
+                    XfaError::Malformed(format!("no pageArea for page {page_number}"))
+                })?
+            };
+            let name = area.attr("name").unwrap_or("");
+            if overflow {
+                self.warn(format!(
+                    "body content exceeds the template's {template_pages} page(s); page {page_number} reuses pageArea \"{name}\""
+                ));
+            } else if !matched {
+                self.warn(format!(
+                    "page {page_number} of {template_pages}: no pageArea matches pagePosition; using \"{name}\""
+                ));
+            }
+
+            let medium = area.child("medium");
+            let short = medium
+                .and_then(|m| measure_attr(m, "short"))
+                .unwrap_or(612.0);
+            let long = medium
+                .and_then(|m| measure_attr(m, "long"))
+                .unwrap_or(792.0);
+            let content = area.child("contentArea");
+            let cx = content.and_then(|c| measure_attr(c, "x")).unwrap_or(0.0);
+            let cy = content.and_then(|c| measure_attr(c, "y")).unwrap_or(0.0);
+            let cw = content.and_then(|c| measure_attr(c, "w")).unwrap_or(short);
+            let ch = content.and_then(|c| measure_attr(c, "h")).unwrap_or(long);
+            self.page_width = short;
+            self.page_height = long;
+            self.page_area = name.to_string();
+
+            if page_number == 1 && has_scripts {
+                self.warn(
+                    "template contains scripts; FormCalc/JavaScript is not executed".to_string(),
+                );
+            }
+            // Page furniture: a pageArea's own draw/field children repeat on
+            // every page that selects that area, laid out from (0, 0) with
+            // the contentArea as the flow box.
+            if self.include_page_area_furniture {
+                let furniture_area = Tr {
+                    x: 0.0,
+                    y: 0.0,
+                    w: cw,
+                    h: ch,
+                };
+                self.walk_container(area, furniture_area);
+            }
+
+            let flow = Tr {
+                x: cx,
+                y: cy,
+                w: cw,
+                h: ch,
+            }
+            .deflate(
+                body_inset("leftInset"),
+                body_inset("topInset"),
+                body_inset("rightInset"),
+                body_inset("bottomInset"),
+            );
+
+            if !paginate && page_number == 1 {
+                self.walk_container(body, flow);
+            }
+
+            let mut cursor_y = flow.y;
+            let first_on_page = next_child;
+            while next_child < children.len() {
+                let item_mark = self.items.len();
+                let warning_mark = self.warnings.len();
+                let (next_cursor, bottom) =
+                    self.walk_tb_child(children[next_child], flow, cursor_y);
+                let used = bottom - flow.y;
+                if used > flow.h + 1e-6 {
+                    if next_child > first_on_page {
+                        // The child starts a new page: undo the probe.
+                        self.items.truncate(item_mark);
+                        self.warnings.truncate(warning_mark);
+                        break;
+                    }
+                    // A single child taller than the page: place it alone
+                    // and continue on the next page rather than splitting.
+                    self.warn(format!(
+                        "body item \"{}\" is {used:.2}pt tall, taller than the {:.2}pt content area; placed without splitting",
+                        children[next_child].attr("name").unwrap_or(""),
+                        flow.h
+                    ));
+                    next_child += 1;
+                    cursor_y = next_cursor;
+                    break;
+                }
+                next_child += 1;
+                cursor_y = next_cursor;
+            }
+
+            pages.push(XfaLayoutPage {
+                page_number,
+                page_count: 0,
+                width: self.page_width,
+                height: self.page_height,
+                page_area: self.page_area.clone(),
+                items: std::mem::take(&mut self.items),
+                warnings: std::mem::take(&mut self.warnings),
+            });
+            if next_child >= children.len() && page_number >= template_pages {
+                break;
+            }
+            page_number += 1;
+        }
+        Ok(pages)
+    }
+
     fn warn(&mut self, message: String) {
         if !self.warnings.contains(&message) {
             self.warnings.push(message);
@@ -735,6 +987,89 @@ impl<'a> Builder<'a> {
             }
         }
         self.walk_tb(container, area)
+    }
+
+    /// Lays out one flow child at `cursor_y` and returns the new cursor plus
+    /// the child's bottom edge relative to the container's top.  Pagination
+    /// uses the bottom to decide whether the child still fits the page.
+    fn walk_tb_child(&mut self, child: &El, area: Tr, cursor_y: f64) -> (f64, f64) {
+        let explicit_x = measure_attr(child, "x");
+        let explicit_y = measure_attr(child, "y");
+        let x = explicit_x.map(|v| area.x + v).unwrap_or(area.x);
+        let y = explicit_y.map(|v| area.y + v).unwrap_or(cursor_y);
+        let w = measure_attr(child, "w").unwrap_or(area.w);
+        let explicit_h = measure_attr(child, "h");
+        let h = explicit_h.unwrap_or(0.0);
+        let mut cursor = cursor_y;
+        let bottom;
+        if child.name == "subform" || child.name == "exclGroup" {
+            let pos = Tr { x, y, w, h };
+            let inner = if h > 0.0 {
+                pos
+            } else {
+                // Children of an auto-height container still lay out
+                // against the remaining area (absolute children and
+                // vAlign need a box); the container's own height is the
+                // accumulated child height returned below, not this.
+                Tr {
+                    h: (area.h - (y - area.y)).max(0.0),
+                    ..pos
+                }
+            };
+            if child.name == "subform" {
+                if let Some(occur) = repeated_occur(child) {
+                    let total = self.walk_repeated(child, pos, area, occur);
+                    if explicit_y.is_none() {
+                        cursor = y + total;
+                    }
+                    return (cursor, y + total);
+                }
+            }
+            // A subform/exclGroup binds to the same-named data element
+            // below the current scope, so a field inside it resolves
+            // inside that element.  An unnamed wrapper keeps the parent
+            // scope; a name the data does not carry leaves the container
+            // unbound (fields fall back to their template value).
+            let saved = match child.attr("name") {
+                Some(name) => {
+                    let scope = self
+                        .data_scope
+                        .as_ref()
+                        .and_then(|scope| scope.children_named(name).next())
+                        .cloned();
+                    std::mem::replace(&mut self.data_scope, scope)
+                }
+                // An unnamed wrapper keeps the parent's data scope.
+                None => self.data_scope.take(),
+            };
+            let consumed = self.walk_container(child, inner);
+            self.data_scope = saved;
+            let block = if h > 0.0 { h } else { consumed };
+            bottom = y + block;
+            if explicit_y.is_none() {
+                // An explicit h keeps the declared height; otherwise the
+                // parent cursor advances by what the container actually
+                // consumed (table/row height or stacked tb children).
+                cursor = y + block;
+            }
+        } else {
+            // A leaf without h is as tall as its single line: the line
+            // box plus its top/bottom margin insets.  A leaf with h keeps
+            // the declared height.
+            let leaf_h = explicit_h.unwrap_or_else(|| self.leaf_content_height(child, w));
+            let pos = Tr {
+                x,
+                y,
+                w,
+                h: leaf_h,
+            };
+            self.layout_leaf(child, pos);
+            bottom = y + leaf_h;
+            if explicit_y.is_none() {
+                cursor = y + leaf_h;
+            }
+        }
+        (cursor, bottom)
     }
 
     fn walk_tb(&mut self, container: &El, area: Tr) -> f64 {
@@ -763,77 +1098,7 @@ impl<'a> Builder<'a> {
                 "field" | "draw" | "subform" | "exclGroup" => {}
                 _ => continue,
             }
-            let explicit_x = measure_attr(child, "x");
-            let explicit_y = measure_attr(child, "y");
-            let x = explicit_x.map(|v| area.x + v).unwrap_or(area.x);
-            let y = explicit_y.map(|v| area.y + v).unwrap_or(cursor_y);
-            let w = measure_attr(child, "w").unwrap_or(area.w);
-            let explicit_h = measure_attr(child, "h");
-            let h = explicit_h.unwrap_or(0.0);
-            if child.name == "subform" || child.name == "exclGroup" {
-                let pos = Tr { x, y, w, h };
-                let inner = if h > 0.0 {
-                    pos
-                } else {
-                    // Children of an auto-height container still lay out
-                    // against the remaining area (absolute children and
-                    // vAlign need a box); the container's own height is the
-                    // accumulated child height returned below, not this.
-                    Tr {
-                        h: (area.h - (y - area.y)).max(0.0),
-                        ..pos
-                    }
-                };
-                if child.name == "subform" {
-                    if let Some(occur) = repeated_occur(child) {
-                        let total = self.walk_repeated(child, pos, area, occur);
-                        if explicit_y.is_none() {
-                            cursor_y = y + total;
-                        }
-                        continue;
-                    }
-                }
-                // A subform/exclGroup binds to the same-named data element
-                // below the current scope, so a field inside it resolves
-                // inside that element.  An unnamed wrapper keeps the parent
-                // scope; a name the data does not carry leaves the container
-                // unbound (fields fall back to their template value).
-                let saved = match child.attr("name") {
-                    Some(name) => {
-                        let scope = self
-                            .data_scope
-                            .as_ref()
-                            .and_then(|scope| scope.children_named(name).next())
-                            .cloned();
-                        std::mem::replace(&mut self.data_scope, scope)
-                    }
-                    // An unnamed wrapper keeps the parent's data scope.
-                    None => self.data_scope.take(),
-                };
-                let consumed = self.walk_container(child, inner);
-                self.data_scope = saved;
-                if explicit_y.is_none() {
-                    // An explicit h keeps the declared height; otherwise the
-                    // parent cursor advances by what the container actually
-                    // consumed (table/row height or stacked tb children).
-                    cursor_y = y + if h > 0.0 { h } else { consumed };
-                }
-            } else {
-                // A leaf without h is as tall as its single line: the line
-                // box plus its top/bottom margin insets.  A leaf with h keeps
-                // the declared height.
-                let leaf_h = explicit_h.unwrap_or_else(|| self.leaf_content_height(child, w));
-                let pos = Tr {
-                    x,
-                    y,
-                    w,
-                    h: leaf_h,
-                };
-                self.layout_leaf(child, pos);
-                if explicit_y.is_none() {
-                    cursor_y = y + leaf_h;
-                }
-            }
+            cursor_y = self.walk_tb_child(child, area, cursor_y).0;
         }
         let height = cursor_y - area.y + inset_top + inset_bottom;
         if height > area.h + 1e-6 {
@@ -3010,6 +3275,22 @@ fn select_page_area<'a>(areas: &'a [&El], page: u32, count: u32) -> Option<(&'a 
     Some((first, false))
 }
 
+/// Selects the pageArea for a page past the template's page count: body
+/// overflow reuses a "rest" area, then "any", then "last".  Never matches the
+/// page's preferred position, so the caller warns.
+fn select_overflow_area<'a>(areas: &'a [&El]) -> Option<(&'a El, bool)> {
+    for wanted in [PagePosition::Rest, PagePosition::Any, PagePosition::Last] {
+        if let Some(area) = areas
+            .iter()
+            .copied()
+            .find(|area| page_position(area) == wanted)
+        {
+            return Some((area, false));
+        }
+    }
+    areas.first().map(|area| (*area, false))
+}
+
 fn unescape(text: &str) -> String {
     text.trim()
         .replace("&lt;", "<")
@@ -4463,6 +4744,124 @@ mod tests {
             })
             .collect();
         assert_eq!(names, vec!["FirstArea", "RestArea", "LastArea"]);
+    }
+
+    /// Body of N fixed-height draws, one per flow item.
+    fn draw_body(count: usize) -> String {
+        (1..=count)
+            .map(|index| {
+                format!(
+                    r#"<draw name="D{index}" w="180pt" h="20pt"><font size="10pt"/><value><text>L{index}</text></value></draw>"#
+                )
+            })
+            .collect()
+    }
+
+    fn paginated_template(content_h: f64, areas: &str, body: &str, breaks: &str) -> String {
+        format!(
+            r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+              <subform name="form1" layout="tb">
+                <pageSet>{areas}</pageSet>
+                <subform w="200pt" h="{content_h}pt">{body}</subform>
+                {breaks}
+              </subform>
+            </template>"#
+        )
+    }
+
+    fn simple_area(name: &str, position: Option<&str>) -> String {
+        let position = position
+            .map(|value| format!(" pagePosition=\"{value}\""))
+            .unwrap_or_default();
+        format!(
+            r#"<pageArea name="{name}"{position}>
+                 <medium short="200pt" long="300pt"/>
+                 <contentArea x="0pt" y="0pt" w="200pt" h="100pt"/>
+               </pageArea>"#
+        )
+    }
+
+    #[test]
+    fn body_paginates_at_item_boundaries() {
+        let areas = simple_area("Page1", None);
+        let form = form(&paginated_template(100.0, &areas, &draw_body(10), ""));
+        let pages = layout_pages(&form).unwrap();
+        assert_eq!(pages.len(), 2, "10 x 20pt in a 100pt area is 2 pages");
+        assert_eq!(item_texts(&pages[0]), vec!["L1", "L2", "L3", "L4", "L5"]);
+        assert_eq!(
+            item_texts(&pages[1]),
+            vec!["L6", "L7", "L8", "L9", "L10"]
+        );
+        assert!(pages
+            .iter()
+            .all(|page| page.page_count == 2 && page.page_area == "Page1"));
+        assert!(pages[1]
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("reuses pageArea")));
+        // Each page's own page_number is 1-based.
+        assert_eq!(pages[0].page_number, 1);
+        assert_eq!(pages[1].page_number, 2);
+    }
+
+    #[test]
+    fn item_taller_than_the_page_is_not_split() {
+        let areas = simple_area("Page1", None);
+        let body = format!(
+            r#"<draw name="Tall" w="180pt" h="150pt"><font size="10pt"/><value><text>Tall</text></value></draw>{}"#,
+            draw_body(3)
+        );
+        let form = form(&paginated_template(100.0, &areas, &body, ""));
+        let pages = layout_pages(&form).unwrap();
+        assert_eq!(pages.len(), 2);
+        assert_eq!(item_texts(&pages[0]), vec!["Tall"]);
+        assert_eq!(item_texts(&pages[1]), vec!["L1", "L2", "L3"]);
+        assert!(pages[0].warnings.iter().any(|warning| {
+            warning.contains("Tall") && warning.contains("taller than")
+        }));
+    }
+
+    #[test]
+    fn body_past_the_template_pages_reuses_rest() {
+        let areas = [
+            simple_area("FirstArea", Some("first")),
+            simple_area("AnyArea", None),
+            simple_area("RestArea", Some("rest")),
+        ]
+        .join("");
+        let breaks =
+            r#"<subform w="200pt" h="100pt"><breakBefore targetType="pageArea"/></subform>"#;
+        let form = form(&paginated_template(100.0, &areas, &draw_body(15), breaks));
+        assert_eq!(page_count(&form).unwrap(), 2);
+        let pages = layout_pages(&form).unwrap();
+        assert_eq!(pages.len(), 3, "body overflow adds a page past the template");
+        let names: Vec<&str> = pages.iter().map(|page| page.page_area.as_str()).collect();
+        assert_eq!(names, vec!["FirstArea", "AnyArea", "RestArea"]);
+        assert!(pages[2]
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("reuses pageArea \"RestArea\"")));
+        for (index, page) in pages.iter().enumerate() {
+            assert_eq!(item_texts(page).len(), 5, "page {}", index + 1);
+        }
+    }
+
+    #[test]
+    fn page_position_pages_stay_at_five_with_body_pagination() {
+        let form = form(&page_position_template());
+        let pages = layout_pages(&form).unwrap();
+        assert_eq!(pages.len(), 5);
+        let expected = ["First", "Any", "Any", "Any", "Last"];
+        for (index, want) in expected.iter().enumerate() {
+            assert_eq!(&pages[index].page_area, &format!("{want}Area"));
+            assert!(item_texts(&pages[index]).contains(want));
+            assert_eq!(
+                item_texts(&pages[index]).contains(&"Body"),
+                index == 0,
+                "body must stay on page 1, page {}",
+                index + 1
+            );
+        }
     }
 
     #[test]
