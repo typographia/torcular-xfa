@@ -2936,9 +2936,10 @@ impl<'a> Builder<'a> {
             || (!text.contains('\n')
                 && self.line_advance(text, font, &stops) <= available + tolerance)
         {
-            if clip && font.size > rect.h + 1e-6 {
-                return Vec::new();
-            }
+            // A single line always paints, even when its em box is taller than
+            // the content rect: the goldens keep it (Date_FormCale's 10 pt line
+            // in a 27 pt draw, Test_RadioButton's 16 pt label in a 18.8 pt box)
+            // and only later wrapped lines are dropped.
             return vec![self.text_run(
                 TextMeta {
                     role,
@@ -2978,10 +2979,11 @@ impl<'a> Builder<'a> {
             let has_tabs = line.contains('\t');
             let line_align = if has_tabs { XfaTextAlign::Left } else { align };
             let line_top = top + index as f64 * line_height;
-            // A fixed-h box clips: a line whose block falls past the box is
-            // dropped instead of growing the box (the sibling cursor already
-            // uses the declared h).
-            if clip && line_top + block_height > rect.y + rect.h + 1e-6 {
+            // A fixed-h box clips: a wrapped line whose block falls past the
+            // box is dropped instead of growing the box (the sibling cursor
+            // already uses the declared h).  The first line is kept so a box
+            // shorter than the font never loses its whole text.
+            if clip && index > 0 && line_top + block_height > rect.y + rect.h + 1e-6 {
                 continue;
             }
             let measured = self.line_advance(&line, font, &stops);
@@ -6062,6 +6064,23 @@ mod tests {
         // The sibling still starts at the declared 26pt, not the text height.
         let top = page.height - 18.0 - 26.0;
         assert!((text_top(&page, "After") - top).abs() < 0.01);
+    }
+
+    #[test]
+    fn wrap_fixed_keeps_a_single_line_taller_than_the_box() {
+        // A 16pt label in a 12pt box: its em box is taller than the content
+        // rect, but the goldens still paint the line (Test_RadioButton's
+        // "Your gender:"), so only wrapped overflow lines are dropped.
+        let body = r#"<draw name="Tall" w="100pt" h="12pt">
+             <font size="16pt"/>
+             <value><text>Your gender:</text></value>
+           </draw>"#;
+        let form = form(&page_template(body));
+        let page =
+            layout_page_with_options(&form, 1, 1, &ApproxMeasure, false, true, true).unwrap();
+        let runs = name_runs(&page, "Tall");
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        assert_eq!(runs[0].text, "Your gender:");
     }
 
     #[test]
