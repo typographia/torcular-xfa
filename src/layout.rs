@@ -921,30 +921,55 @@ impl<'a> Builder<'a> {
                 self.walk_container(body, flow);
             }
 
-            let mut cursor_y = flow.y;
-            let first_on_page = next_child;
+            // A tb body with columnCount > 1 fills a column top to bottom,
+            // then continues at the top of the next column; only when every
+            // column is full does the flow move to the next page.  A single
+            // column keeps the original page-area geometry.
+            let columns = self.column_flow(body, flow).unwrap_or_else(|| vec![flow]);
+            let mut column = 0usize;
+            let mut column_first = next_child;
+            let mut cursor_y = columns[0].y;
             while next_child < children.len() {
+                let column_area = columns[column];
                 let item_mark = self.items.len();
                 let warning_mark = self.warnings.len();
                 let (next_cursor, bottom) =
-                    self.walk_tb_child(children[next_child], flow, cursor_y);
-                let used = bottom - flow.y;
-                if used > flow.h + 1e-6 {
-                    if next_child > first_on_page {
-                        // The child starts a new page: undo the probe.
+                    self.walk_tb_child(children[next_child], column_area, cursor_y);
+                let used = bottom - column_area.y;
+                if used > column_area.h + 1e-6 {
+                    if next_child > column_first {
+                        // Undo the probe and try the same child at the top of
+                        // the next column, or start a new page when full.
                         self.items.truncate(item_mark);
                         self.warnings.truncate(warning_mark);
+                        if column + 1 < columns.len() {
+                            column += 1;
+                            column_first = next_child;
+                            cursor_y = columns[column].y;
+                            continue;
+                        }
                         break;
                     }
-                    // A single child taller than the page: place it alone
-                    // and continue on the next page rather than splitting.
+                    // A single child taller than a column: place it alone
+                    // and continue on the next column/page rather than
+                    // splitting it.
+                    let what = if columns.len() > 1 {
+                        "column"
+                    } else {
+                        "content area"
+                    };
                     self.warn(format!(
-                        "body item \"{}\" is {used:.2}pt tall, taller than the {:.2}pt content area; placed without splitting",
+                        "body item \"{}\" is {used:.2}pt tall, taller than the {:.2}pt {what}; placed without splitting",
                         children[next_child].attr("name").unwrap_or(""),
-                        flow.h
+                        column_area.h
                     ));
                     next_child += 1;
-                    cursor_y = next_cursor;
+                    if column + 1 < columns.len() {
+                        column += 1;
+                        column_first = next_child;
+                        cursor_y = columns[column].y;
+                        continue;
+                    }
                     break;
                 }
                 next_child += 1;
@@ -1095,6 +1120,10 @@ impl<'a> Builder<'a> {
             inset_bottom,
         );
 
+        if let Some(columns) = self.column_flow(container, area) {
+            return self.walk_tb_columns(container, area, &columns, inset_top, inset_bottom);
+        }
+
         let mut cursor_y = area.y;
         for child in &container.children {
             match child.name.as_str() {
@@ -1104,6 +1133,171 @@ impl<'a> Builder<'a> {
             cursor_y = self.walk_tb_child(child, area, cursor_y).0;
         }
         let height = cursor_y - area.y + inset_top + inset_bottom;
+        if height > area.h + 1e-6 {
+            self.warn(format!(
+                "container \"{}\" content {height:.2}pt exceeds its area {:.2}pt; not paginated",
+                container.attr("name").unwrap_or(""),
+                area.h
+            ));
+        }
+        height
+    }
+
+    /// Column rectangles for a tb container that declares more than one
+    /// column.  Returns None for the single-column case, so callers keep the
+    /// original geometry byte for byte.
+    ///
+    /// `columnCount` is the column count; when it is absent the number of
+    /// `columnWidths` values decides.  `columnWidths` is whitespace-separated
+    /// measurements; -1 takes an equal share of the width left after the fixed
+    /// columns and the gaps, and a missing or mismatched list splits the
+    /// content width equally.  `columnGaps` is one gap repeated for every
+    /// boundary, or one value per boundary.  All values accept the usual
+    /// XFA length units.
+    fn column_flow(&mut self, container: &El, area: Tr) -> Option<Vec<Tr>> {
+        let count_attr = container.attr("columnCount");
+        let declared = count_attr.and_then(|value| value.trim().parse::<usize>().ok());
+        if count_attr.is_some() && declared.is_none() {
+            self.warn(format!(
+                "columnCount=\"{}\" is not an integer; laid out as one column",
+                count_attr.unwrap_or("")
+            ));
+            return None;
+        }
+        let width_attr = container.attr("columnWidths");
+        let width_tokens = parse_measure_list(width_attr);
+        if width_attr.is_some() && width_tokens.is_none() {
+            self.warn(
+                "columnWidths is not a measurement list; columns are equal width".to_string(),
+            );
+        }
+        let count = declared
+            .or_else(|| width_tokens.as_ref().map(Vec::len))
+            .unwrap_or(1);
+        if count <= 1 {
+            return None;
+        }
+
+        let gap_attr = container.attr("columnGaps");
+        let gap_tokens = parse_measure_list(gap_attr);
+        if gap_attr.is_some() && gap_tokens.is_none() {
+            self.warn("columnGaps is not a measurement list; columns have no gap".to_string());
+        }
+        let gaps: Vec<f64> = (0..count - 1)
+            .map(|index| match gap_tokens.as_ref() {
+                Some(tokens) if !tokens.is_empty() => tokens
+                    .get(index)
+                    .copied()
+                    .unwrap_or_else(|| *tokens.last().unwrap()),
+                _ => 0.0,
+            })
+            .collect();
+        let gap_total: f64 = gaps.iter().sum();
+        let available = (area.w - gap_total).max(0.0);
+
+        let widths = match width_tokens {
+            Some(tokens)
+                if tokens.len() == count
+                    && tokens.iter().all(|value| *value >= 0.0 || *value == -1.0) =>
+            {
+                resolve_column_widths(tokens, available)
+            }
+            Some(tokens) => {
+                if tokens.len() != count {
+                    self.warn(format!(
+                        "columnWidths has {} value(s) for {count} columns; equal columns used",
+                        tokens.len()
+                    ));
+                } else {
+                    self.warn(
+                        "columnWidths has an invalid value; equal columns used".to_string(),
+                    );
+                }
+                equal_columns(available, count)
+            }
+            None => equal_columns(available, count),
+        };
+
+        let mut columns = Vec::with_capacity(count);
+        let mut x = area.x;
+        for (index, width) in widths.into_iter().enumerate() {
+            columns.push(Tr {
+                x,
+                y: area.y,
+                w: width,
+                h: area.h,
+            });
+            if index + 1 < count {
+                x += width + gaps[index];
+            }
+        }
+        let end = columns
+            .last()
+            .map(|column| column.x + column.w)
+            .unwrap_or(x);
+        if end > area.x + area.w + 1e-6 {
+            self.warn(format!(
+                "columns span {:.2}pt, wider than the {:.2}pt content area",
+                end - area.x,
+                area.w
+            ));
+        }
+        Some(columns)
+    }
+
+    /// Lays out a tb container's children across its columns without
+    /// pagination.  A child that does not fit a column that already has
+    /// content starts the next column; a child taller than a whole column is
+    /// placed alone with a warning.
+    fn walk_tb_columns(
+        &mut self,
+        container: &El,
+        area: Tr,
+        columns: &[Tr],
+        inset_top: f64,
+        inset_bottom: f64,
+    ) -> f64 {
+        let mut column = 0usize;
+        let mut cursor_y = columns[0].y;
+        let mut column_has_item = false;
+        let mut max_bottom = columns[0].y;
+        for child in &container.children {
+            if !matches!(
+                child.name.as_str(),
+                "field" | "draw" | "subform" | "exclGroup"
+            ) {
+                continue;
+            }
+            loop {
+                let column_area = columns[column];
+                let item_mark = self.items.len();
+                let warning_mark = self.warnings.len();
+                let (next_cursor, bottom) = self.walk_tb_child(child, column_area, cursor_y);
+                let used = bottom - column_area.y;
+                if used > column_area.h + 1e-6 {
+                    if column_has_item && column + 1 < columns.len() {
+                        self.items.truncate(item_mark);
+                        self.warnings.truncate(warning_mark);
+                        column += 1;
+                        cursor_y = columns[column].y;
+                        column_has_item = false;
+                        continue;
+                    }
+                    if !column_has_item {
+                        self.warn(format!(
+                            "item \"{}\" is {used:.2}pt tall, taller than the {:.2}pt column; placed without splitting",
+                            child.attr("name").unwrap_or(""),
+                            column_area.h
+                        ));
+                    }
+                }
+                max_bottom = max_bottom.max(bottom);
+                cursor_y = next_cursor;
+                column_has_item = true;
+                break;
+            }
+        }
+        let height = max_bottom - area.y + inset_top + inset_bottom;
         if height > area.h + 1e-6 {
             self.warn(format!(
                 "container \"{}\" content {height:.2}pt exceeds its area {:.2}pt; not paginated",
@@ -3074,6 +3268,37 @@ fn row_cells(row: &El) -> Vec<&El> {
         .collect()
 }
 
+/// A whitespace-separated list of XFA measurements (e.g. `columnWidths` or
+/// `columnGaps`).  Returns None when the attribute is absent, empty, or any
+/// token is not a measurement.
+fn parse_measure_list(value: Option<&str>) -> Option<Vec<f64>> {
+    let value = value?.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let mut list = Vec::new();
+    for token in value.split_whitespace() {
+        list.push(parse_measure(token)?);
+    }
+    (!list.is_empty()).then_some(list)
+}
+
+/// Replaces each -1 in a column size list with an equal share of the width
+/// left after the fixed columns.
+fn resolve_column_widths(tokens: Vec<f64>, available: f64) -> Vec<f64> {
+    let fills = tokens.iter().filter(|value| **value == -1.0).count();
+    let fixed: f64 = tokens.iter().filter(|value| **value >= 0.0).sum();
+    let share = if fills > 0 {
+        ((available - fixed) / fills as f64).max(0.0)
+    } else {
+        0.0
+    };
+    tokens
+        .into_iter()
+        .map(|value| if value == -1.0 { share } else { value })
+        .collect()
+}
+
 /// A table's columnWidths is a whitespace-separated list of measurements;
 /// -1 takes a share of the space left by the fixed columns (XFA columnWidths,
 /// pdf.js html_utils.js:333-357).  Returns None when the attribute is absent
@@ -4983,6 +5208,147 @@ mod tests {
         for (index, page) in pages.iter().enumerate() {
             assert_eq!(item_texts(page).len(), 5, "page {}", index + 1);
         }
+    }
+
+    /// Fixed-height flow items that leave w unset, so a column flow gives
+    /// each one the column width.
+    fn column_items(count: usize) -> String {
+        (1..=count)
+            .map(|index| {
+                format!(
+                    r#"<draw name="D{index}" h="20pt"><font size="10pt"/><value><text>L{index}</text></value></draw>"#
+                )
+            })
+            .collect()
+    }
+
+    /// Page area with a furniture draw plus a body subform that declares
+    /// columns.  The page is content_w wide and content_h tall.
+    fn column_template(
+        content_w: f64,
+        content_h: f64,
+        count: usize,
+        widths: &str,
+        gaps: &str,
+        body: &str,
+    ) -> String {
+        let widths = if widths.is_empty() {
+            String::new()
+        } else {
+            format!(" columnWidths=\"{widths}\"")
+        };
+        let gaps = if gaps.is_empty() {
+            String::new()
+        } else {
+            format!(" columnGaps=\"{gaps}\"")
+        };
+        format!(
+            r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+              <subform name="form1" layout="tb">
+                <pageSet>
+                  <pageArea name="Page1">
+                    <medium short="{content_w}pt" long="200pt"/>
+                    <contentArea x="0pt" y="0pt" w="{content_w}pt" h="{content_h}pt"/>
+                    <draw name="Furniture" x="10pt" y="10pt"><font size="8pt"/><value><text>F</text></value></draw>
+                  </pageArea>
+                </pageSet>
+                <subform w="{content_w}pt" h="{content_h}pt" columnCount="{count}"{widths}{gaps}>{body}</subform>
+              </subform>
+            </template>"#
+        )
+    }
+
+    #[test]
+    fn body_flows_into_columns_before_the_next_page() {
+        // 2 columns of 100pt, 100pt tall, ten 20pt items: five per column.
+        let template = column_template(200.0, 100.0, 2, "100pt 100pt", "", &column_items(10));
+        let form = form(&template);
+        let pages = layout_pages(&form).unwrap();
+        assert_eq!(pages.len(), 1, "ten items fit two 5-item columns");
+        let top = |run: &XfaTextRun| pages[0].height - run.rect.top;
+        for (index, name) in ["D1", "D2", "D3", "D4", "D5"].iter().enumerate() {
+            let run = text_item(&pages[0], name);
+            assert!((run.rect.left - 0.0).abs() < 1e-6, "{name} x {}", run.rect.left);
+            assert!((run.rect.width() - 100.0).abs() < 1e-6, "{name} w {}", run.rect.width());
+            assert!(
+                (top(run) - index as f64 * 20.0).abs() < 1e-6,
+                "{name} y {}",
+                top(run)
+            );
+        }
+        for (index, name) in ["D6", "D7", "D8", "D9", "D10"].iter().enumerate() {
+            let run = text_item(&pages[0], name);
+            assert!(
+                (run.rect.left - 100.0).abs() < 1e-6,
+                "{name} x {} (column 2 starts at 100)",
+                run.rect.left
+            );
+            assert!((run.rect.width() - 100.0).abs() < 1e-6, "{name} w {}", run.rect.width());
+            assert!(
+                (top(run) - index as f64 * 20.0).abs() < 1e-6,
+                "{name} y {}",
+                top(run)
+            );
+        }
+        assert!(item_texts(&pages[0]).contains(&"F"), "page furniture");
+    }
+
+    #[test]
+    fn columns_fill_before_the_body_continues_on_the_next_page() {
+        // 3 columns of 60pt with 10pt gaps (200pt total), 100pt tall: five
+        // items per column, so fifteen fit page 1 and the last three start
+        // page 2 at column 1.
+        let template = column_template(200.0, 100.0, 3, "60pt 60pt 60pt", "10pt", &column_items(18));
+        let form = form(&template);
+        let pages = layout_pages(&form).unwrap();
+        assert_eq!(pages.len(), 2);
+        assert_eq!(
+            pages[0]
+                .items
+                .iter()
+                .filter(|item| item.kind == XfaItemKind::Text && item.name.starts_with('D'))
+                .count(),
+            15
+        );
+        let page2: Vec<&str> = item_texts(&pages[1])
+            .into_iter()
+            .filter(|text| *text != "F")
+            .collect();
+        assert_eq!(page2, vec!["L16", "L17", "L18"]);
+        let last = text_item(&pages[0], "D15");
+        assert!((last.rect.left - 140.0).abs() < 1e-6, "D15 x {}", last.rect.left);
+        assert!(
+            (pages[0].height - last.rect.top - 80.0).abs() < 1e-6,
+            "D15 y {}",
+            pages[0].height - last.rect.top
+        );
+        let first = text_item(&pages[1], "D16");
+        assert!((first.rect.left - 0.0).abs() < 1e-6, "D16 x {}", first.rect.left);
+        assert!(
+            (pages[1].height - first.rect.top - 0.0).abs() < 1e-6,
+            "D16 y {}",
+            pages[1].height - first.rect.top
+        );
+        // Page furniture repeats on both pages.
+        assert!(item_texts(&pages[0]).contains(&"F"));
+        assert!(item_texts(&pages[1]).contains(&"F"));
+    }
+
+    #[test]
+    fn one_column_is_the_existing_pagination() {
+        let template = column_template(200.0, 100.0, 1, "", "", &draw_body(10));
+        let form = form(&template);
+        let pages = layout_pages(&form).unwrap();
+        assert_eq!(pages.len(), 2);
+        let body = |page: &XfaLayoutPage| -> Vec<String> {
+            item_texts(page)
+                .into_iter()
+                .filter(|text| *text != "F")
+                .map(str::to_string)
+                .collect()
+        };
+        assert_eq!(body(&pages[0]), vec!["L1", "L2", "L3", "L4", "L5"]);
+        assert_eq!(body(&pages[1]), vec!["L6", "L7", "L8", "L9", "L10"]);
     }
 
     #[test]
