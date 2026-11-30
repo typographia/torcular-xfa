@@ -421,6 +421,7 @@ fn new_builder<'a>(
         include_page_area_furniture,
         wrap_fixed,
         pending_table: None,
+        pending_repeat: None,
     }
 }
 
@@ -702,6 +703,9 @@ struct Builder<'a> {
     /// Rows of a fragmented table that did not fit and continue at the top
     /// of the next column/page.  Only the single-column body flow sets it.
     pending_table: Option<PendingTable>,
+    /// Instances of a repeated subform that did not fit and continue at the
+    /// top of the next page/column.  Only the body flow sets it.
+    pending_repeat: Option<PendingRepeat>,
 }
 
 /// One row kept for a table fragment: the element plus the column widths
@@ -720,6 +724,24 @@ struct PendingTable {
     table_name: String,
     rows: Vec<TableRowPlan>,
     scope: Option<XfaDatasetNode>,
+}
+
+/// The tail of a repeated subform that continues on the next page.  Each
+/// instance is one atomic flow item; the x, width and pitch of the first page
+/// carry over so every page repeats look the same, and the remaining
+/// instances bind to the same dataset nodes they would have on page one.
+#[derive(Clone, Debug)]
+struct PendingRepeat {
+    subform: El,
+    /// Flow geometry of the subform: x and width are reused, y is the first
+    /// page's start (continuation pages restart at the content area top).
+    pos: Tr,
+    instances: Vec<XfaDatasetNode>,
+    /// Total instances to place (data count or an occur bound), which can be
+    /// larger than the data nodes when occur min pads blank instances.
+    count: usize,
+    next: usize,
+    pitch: f64,
 }
 
 impl<'a> Builder<'a> {
@@ -977,8 +999,29 @@ impl<'a> Builder<'a> {
             // next column/page instead of being placed overflowing.
             let mut column_started = false;
             let mut cursor_y = columns[0].y;
-            while next_child < children.len() || self.pending_table.is_some() {
+            while next_child < children.len()
+                || self.pending_table.is_some()
+                || self.pending_repeat.is_some()
+            {
                 let column_area = columns[column];
+
+                if self.pending_repeat.is_some() {
+                    // A repeated subform's remaining instances come first on
+                    // this column/page, before any following body child.
+                    let (next_cursor, _done, page_full) = self.flush_pending_repeat(column_area);
+                    if page_full {
+                        if column + 1 < columns.len() {
+                            column += 1;
+                            column_started = false;
+                            cursor_y = columns[column].y;
+                            continue;
+                        }
+                        break;
+                    }
+                    cursor_y = next_cursor;
+                    column_started = true;
+                    continue;
+                }
 
                 if self.pending_table.is_some() {
                     // A fragmented table's tail comes first on this
@@ -1006,6 +1049,7 @@ impl<'a> Builder<'a> {
                     cursor_y,
                     split_table,
                     !column_started,
+                    true,
                 );
                 let used = bottom - column_area.y;
                 if used > column_area.h + 1e-6 {
@@ -1058,6 +1102,17 @@ impl<'a> Builder<'a> {
                     }
                     break;
                 }
+                if self.pending_repeat.is_some() {
+                    // Instance stacks are consecutive too: the remaining
+                    // instances continue at the top of the next page.
+                    if column + 1 < columns.len() {
+                        column += 1;
+                        column_started = false;
+                        cursor_y = columns[column].y;
+                        continue;
+                    }
+                    break;
+                }
             }
 
             pages.push(XfaLayoutPage {
@@ -1071,6 +1126,7 @@ impl<'a> Builder<'a> {
             });
             if next_child >= children.len()
                 && self.pending_table.is_none()
+                && self.pending_repeat.is_none()
                 && page_number >= template_pages
             {
                 break;
@@ -1114,6 +1170,7 @@ impl<'a> Builder<'a> {
         cursor_y: f64,
         split_table: bool,
         at_flow_top: bool,
+        paginate_repeat: bool,
     ) -> (f64, f64) {
         let explicit_x = measure_attr(child, "x");
         let explicit_y = measure_attr(child, "y");
@@ -1140,11 +1197,19 @@ impl<'a> Builder<'a> {
             };
             if child.name == "subform" {
                 if let Some(occur) = repeated_occur(child) {
-                    let total = self.walk_repeated(child, pos, area, occur);
+                    // Only the body flow paginates a repeated subform, and
+                    // only when the instance stack follows the flow (an
+                    // explicit y is an absolute placement, kept atomic).
+                    let (next, bottom) = if paginate_repeat && explicit_y.is_none() {
+                        self.walk_repeated_paged(child, pos, area, occur)
+                    } else {
+                        let total = self.walk_repeated(child, pos, area, occur);
+                        (y + total, y + total)
+                    };
                     if explicit_y.is_none() {
-                        cursor = y + total;
+                        cursor = next;
                     }
-                    return (cursor, y + total);
+                    return (cursor, bottom);
                 }
             }
             // A subform/exclGroup binds to the same-named data element
@@ -1231,7 +1296,9 @@ impl<'a> Builder<'a> {
                 "field" | "draw" | "subform" | "exclGroup" => {}
                 _ => continue,
             }
-            cursor_y = self.walk_tb_child(child, area, cursor_y, false, false).0;
+            cursor_y = self
+                .walk_tb_child(child, area, cursor_y, false, false, false)
+                .0;
         }
         let height = cursor_y - area.y + inset_top + inset_bottom;
         if height > area.h + 1e-6 {
@@ -1374,7 +1441,7 @@ impl<'a> Builder<'a> {
                 let item_mark = self.items.len();
                 let warning_mark = self.warnings.len();
                 let (next_cursor, bottom) =
-                    self.walk_tb_child(child, column_area, cursor_y, false, false);
+                    self.walk_tb_child(child, column_area, cursor_y, false, false, false);
                 let used = bottom - column_area.y;
                 if used > column_area.h + 1e-6 {
                     if column_has_item && column + 1 < columns.len() {
@@ -1559,13 +1626,161 @@ impl<'a> Builder<'a> {
                     ..pos
                 }
             };
-            let saved = std::mem::replace(&mut self.data_scope, instances.get(index).cloned());
-            self.instance_depth += 1;
-            self.walk_container(subform, instance);
-            self.instance_depth -= 1;
-            self.data_scope = saved;
+            self.place_repeat_instance(subform, instance, instances.get(index).cloned());
         }
         total
+    }
+
+    /// Lays out one repeated instance with its own data scope.
+    fn place_repeat_instance(
+        &mut self,
+        subform: &El,
+        rect: Tr,
+        data: Option<crate::XfaDatasetNode>,
+    ) {
+        let saved = std::mem::replace(&mut self.data_scope, data);
+        self.instance_depth += 1;
+        self.walk_container(subform, rect);
+        self.instance_depth -= 1;
+        self.data_scope = saved;
+    }
+
+    /// Lays a repeated subform as pageable instances instead of one atomic
+    /// item: instances fill the current page top to bottom and the rest
+    /// continue at the top of the next page (or column).  An instance is never
+    /// split; one taller than the whole content area is placed alone and the
+    /// caller warns.  Returns the new cursor and the bottom edge, matching
+    /// [Self::walk_tb_child].
+    fn walk_repeated_paged(
+        &mut self,
+        subform: &El,
+        pos: Tr,
+        area: Tr,
+        occur: Occur,
+    ) -> (f64, f64) {
+        let name = subform.attr("name").unwrap_or("subform").to_string();
+        let instances: Vec<crate::XfaDatasetNode> = self
+            .data_scope
+            .as_ref()
+            .map(|scope| scope.children_named(&name).cloned().collect())
+            .unwrap_or_default();
+        let count = self.repeat_count(&name, occur, instances.len());
+        if count == 0 {
+            return (pos.y, pos.y);
+        }
+        let pitch = if pos.h > 0.0 {
+            pos.h
+        } else {
+            self.probe_instance_height(subform, pos, area, instances.first())
+        };
+        if pitch <= 0.0 {
+            // No height to page on: keep the atomic overlap behaviour.
+            let total = self.walk_repeated(subform, pos, area, occur);
+            return (pos.y + total, pos.y + total);
+        }
+
+        let limit = area.y + area.h;
+        let mut y = pos.y;
+        let mut index = 0usize;
+        while index < count && y + pitch <= limit + 1e-6 {
+            self.place_repeat_instance(
+                subform,
+                Tr {
+                    y,
+                    h: pitch,
+                    ..pos
+                },
+                instances.get(index).cloned(),
+            );
+            y += pitch;
+            index += 1;
+        }
+
+        if index == 0 {
+            if pos.y > area.y + 1e-6 {
+                // No room left on this page/column; the caller retries at the
+                // top of the next one.
+                return (pos.y, pos.y + pitch);
+            }
+            // The instance itself is taller than a whole page: place one
+            // alone, report the overflow through the bottom edge so the
+            // caller ends the page, and queue whatever follows.
+            self.place_repeat_instance(
+                subform,
+                Tr {
+                    y: pos.y,
+                    h: pitch,
+                    ..pos
+                },
+                instances.first().cloned(),
+            );
+            y = pos.y + pitch;
+            index = 1;
+        }
+
+        if index < count {
+            self.pending_repeat = Some(PendingRepeat {
+                subform: subform.clone(),
+                pos,
+                instances,
+                count,
+                next: index,
+                pitch,
+            });
+        }
+        (y, y)
+    }
+
+    /// Places the queued instances at the top of the area.  Returns the new
+    /// cursor, whether the queue is empty, and whether the page is full (the
+    /// caller then moves to the next column/page even when done).
+    fn flush_pending_repeat(&mut self, area: Tr) -> (f64, bool, bool) {
+        let Some(mut pending) = self.pending_repeat.take() else {
+            return (area.y, true, false);
+        };
+        let limit = area.y + area.h;
+        let mut y = area.y;
+        let mut placed = 0usize;
+        while pending.next < pending.count && y + pending.pitch <= limit + 1e-6 {
+            self.place_repeat_instance(
+                &pending.subform,
+                Tr {
+                    y,
+                    h: pending.pitch,
+                    ..pending.pos
+                },
+                pending.instances.get(pending.next).cloned(),
+            );
+            pending.next += 1;
+            y += pending.pitch;
+            placed += 1;
+        }
+        if pending.next < pending.count {
+            if placed == 0 {
+                // Taller than a whole page: place it alone with a warning.
+                self.place_repeat_instance(
+                    &pending.subform,
+                    Tr {
+                        y: area.y,
+                        h: pending.pitch,
+                        ..pending.pos
+                    },
+                    pending.instances.get(pending.next).cloned(),
+                );
+                pending.next += 1;
+                self.warn(format!(
+                    "body item \"{}\" is {:.2}pt tall, taller than the {:.2}pt content area; placed without splitting",
+                    pending.subform.attr("name").unwrap_or(""),
+                    pending.pitch,
+                    area.h
+                ));
+                return (area.y + pending.pitch, pending.next >= pending.count, true);
+            }
+            let done = false;
+            self.pending_repeat = Some(pending);
+            return (y, done, true);
+        }
+        (y, true, false)
     }
 
     /// Number of instances to create: the datasets element count wins over
@@ -4835,6 +5050,133 @@ mod tests {
             .warnings
             .iter()
             .any(|warning| warning.contains("exceed occur max")));
+    }
+
+    const REPEAT_PAGED_TEMPLATE: &str = r#"<subform name="Items" layout="tb" h="40pt">
+        <occur max="-1"/>
+        <field name="V" x="0pt" y="0pt" w="180pt" h="40pt">
+          <ui><textEdit><border><edge/></border></textEdit></ui>
+          <font typeface="Myriad Pro"/><margin/><para vAlign="middle"/>
+        </field>
+      </subform>"#;
+
+    fn repeat_paged_form(count: usize) -> XfaForm {
+        repeat_paged_body(REPEAT_PAGED_TEMPLATE, "", count)
+    }
+
+    fn repeat_paged_body(subform: &str, lead: &str, count: usize) -> XfaForm {
+        let items: String = (1..=count)
+            .map(|index| format!("<Items><V>I{index}</V></Items>"))
+            .collect();
+        let datasets = format!(
+            r#"<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"><xfa:data><form1>{items}</form1></xfa:data></xfa:datasets>"#
+        );
+        let body = format!("{lead}{subform}");
+        form_with_datasets(
+            &paginated_template(100.0, &simple_area("Page1", None), &body, ""),
+            &datasets,
+        )
+    }
+
+    fn repeat_boxes(page: &XfaLayoutPage) -> Vec<XfaBox> {
+        page.items
+            .iter()
+            .filter(|item| item.name == "V" && item.kind == XfaItemKind::Border)
+            .map(|item| item.rect)
+            .collect()
+    }
+
+    /// Distance from the page top to a box's top edge.
+    fn top_from_page(page: &XfaLayoutPage, rect: XfaBox) -> f64 {
+        page.height - rect.top
+    }
+
+    #[test]
+    fn repeated_subform_instances_paginate_as_separate_flow_items() {
+        // Three 40pt instances in a 100pt content area: two on page 1, the
+        // third at the top of page 2.
+        let form = repeat_paged_form(3);
+        let pages = layout_pages_with_options(&form, &ApproxMeasure, true, false, false).unwrap();
+        assert_eq!(pages.len(), 2);
+        assert_eq!(item_texts(&pages[0]), vec!["I1", "I2"]);
+        assert_eq!(item_texts(&pages[1]), vec!["I3"]);
+
+        // Every page starts its instances at the content area top and keeps
+        // the 40pt pitch and the subform's width.
+        let first = repeat_boxes(&pages[0]);
+        assert_eq!(first.len(), 2);
+        assert!((top_from_page(&pages[0], first[0]) - 0.0).abs() < 0.01);
+        assert!((top_from_page(&pages[0], first[1]) - 40.0).abs() < 0.01);
+        assert!((first[0].width() - 180.0).abs() < 0.01);
+        assert!((first[0].height() - 40.0).abs() < 0.01);
+        let second = repeat_boxes(&pages[1]);
+        assert_eq!(second.len(), 1);
+        assert!((top_from_page(&pages[1], second[0]) - 0.0).abs() < 0.01);
+        assert!((second[0].height() - 40.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn repeated_instances_continue_after_a_lead_item() {
+        // A 40pt lead leaves 60pt: one 40pt instance fits, the other two
+        // continue at the top of page 2.
+        let lead = r#"<draw name="Lead" w="180pt" h="40pt"><font size="10pt"/><value><text>Lead</text></value></draw>"#;
+        let form = repeat_paged_body(REPEAT_PAGED_TEMPLATE, lead, 3);
+        let pages = layout_pages_with_options(&form, &ApproxMeasure, true, false, false).unwrap();
+        assert_eq!(pages.len(), 2);
+        assert_eq!(item_texts(&pages[0]), vec!["Lead", "I1"]);
+        assert_eq!(item_texts(&pages[1]), vec!["I2", "I3"]);
+        let boxes = repeat_boxes(&pages[0]);
+        assert!((top_from_page(&pages[0], boxes[0]) - 40.0).abs() < 0.01);
+        let next = repeat_boxes(&pages[1]);
+        assert!((top_from_page(&pages[1], next[0]) - 0.0).abs() < 0.01);
+        assert!((top_from_page(&pages[1], next[1]) - 40.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn repeated_instance_taller_than_the_page_is_placed_alone() {
+        // A single 120pt instance in a 100pt content area: it owns the page
+        // and the page warns instead of splitting the instance.
+        let tall = r#"<subform name="Items" layout="tb" h="120pt">
+            <occur max="-1"/>
+            <field name="V" x="0pt" y="0pt" w="180pt" h="120pt">
+              <ui><textEdit><border><edge/></border></textEdit></ui>
+              <font typeface="Myriad Pro"/><margin/><para vAlign="middle"/>
+            </field>
+          </subform>"#;
+        let form = repeat_paged_body(tall, "", 1);
+        let pages = layout_pages_with_options(&form, &ApproxMeasure, true, false, false).unwrap();
+        assert_eq!(pages.len(), 1);
+        assert_eq!(item_texts(&pages[0]), vec!["I1"]);
+        let boxes = repeat_boxes(&pages[0]);
+        assert_eq!(boxes.len(), 1);
+        assert!((boxes[0].height() - 120.0).abs() < 0.01);
+        assert!(pages[0].warnings.iter().any(|warning| {
+            warning.contains("Items") && warning.contains("taller than")
+        }));
+    }
+
+    #[test]
+    fn repeated_blank_instances_pad_across_pages() {
+        // occur min pads blank instances beyond the data; the padded ones
+        // continue on the next page like any other instance.
+        let template = r#"<subform name="Items" layout="tb" h="40pt">
+            <occur min="3" max="-1"/>
+            <field name="V" x="0pt" y="0pt" w="180pt" h="40pt">
+              <ui><textEdit><border><edge/></border></textEdit></ui>
+              <font typeface="Myriad Pro"/><margin/><para vAlign="middle"/>
+            </field>
+          </subform>"#;
+        let form = form(&paginated_template(
+            100.0,
+            &simple_area("Page1", None),
+            template,
+            "",
+        ));
+        let pages = layout_pages(&form).unwrap();
+        assert_eq!(pages.len(), 2);
+        assert_eq!(repeat_boxes(&pages[0]).len(), 2);
+        assert_eq!(repeat_boxes(&pages[1]).len(), 1);
+        assert!((top_from_page(&pages[1], repeat_boxes(&pages[1])[0]) - 0.0).abs() < 0.01);
     }
 
     #[test]
