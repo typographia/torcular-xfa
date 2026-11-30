@@ -21,7 +21,7 @@ use quick_xml::events::Event;
 use quick_xml::reader::Reader;
 use quick_xml::XmlVersion;
 
-use crate::{XfaError, XfaForm};
+use crate::{XfaDatasetNode, XfaError, XfaForm};
 
 /// XFA default font size (cxfa_font.cpp:40, GetFontSize falls back to 10).
 pub const DEFAULT_FONT_SIZE: f64 = 10.0;
@@ -406,6 +406,7 @@ fn new_builder<'a>(
         data_scope: None,
         instance_depth: 0,
         include_page_area_furniture,
+        pending_table: None,
     }
 }
 
@@ -679,6 +680,27 @@ struct Builder<'a> {
     instance_depth: usize,
     /// Whether to lay out the pageArea's own draw/field children.
     include_page_area_furniture: bool,
+    /// Rows of a fragmented table that did not fit and continue at the top
+    /// of the next column/page.  Only the single-column body flow sets it.
+    pending_table: Option<PendingTable>,
+}
+
+/// One row kept for a table fragment: the element plus the column widths
+/// resolved for the table, so every fragment uses the same columns.
+#[derive(Clone, Debug)]
+struct TableRowPlan {
+    row: El,
+    widths: Vec<f64>,
+}
+
+/// The tail of a table that continues on the next page.  The data scope is
+/// the one the table was bound in; the continuation runs outside
+/// `walk_tb_child`, so it has to restore that scope explicitly.
+#[derive(Clone, Debug)]
+struct PendingTable {
+    table_name: String,
+    rows: Vec<TableRowPlan>,
+    scope: Option<XfaDatasetNode>,
 }
 
 impl<'a> Builder<'a> {
@@ -926,25 +948,56 @@ impl<'a> Builder<'a> {
             // column is full does the flow move to the next page.  A single
             // column keeps the original page-area geometry.
             let columns = self.column_flow(body, flow).unwrap_or_else(|| vec![flow]);
+            // A table splits at row boundaries only in a single-column flow;
+            // the multi-column path keeps the old "skip a table that does not
+            // fit" behaviour.
+            let split_table = columns.len() == 1;
             let mut column = 0usize;
-            let mut column_first = next_child;
+            // Whether this column already holds content (body child or a
+            // table fragment).  A child that does not fit then moves to the
+            // next column/page instead of being placed overflowing.
+            let mut column_started = false;
             let mut cursor_y = columns[0].y;
-            while next_child < children.len() {
+            while next_child < children.len() || self.pending_table.is_some() {
                 let column_area = columns[column];
+
+                if self.pending_table.is_some() {
+                    // A fragmented table's tail comes first on this
+                    // column/page, before any following body child.
+                    let (next_cursor, done) = self.flush_pending_table(column_area);
+                    if !done {
+                        if column + 1 < columns.len() {
+                            column += 1;
+                            column_started = false;
+                            cursor_y = columns[column].y;
+                            continue;
+                        }
+                        break;
+                    }
+                    cursor_y = next_cursor;
+                    column_started = true;
+                    continue;
+                }
+
                 let item_mark = self.items.len();
                 let warning_mark = self.warnings.len();
-                let (next_cursor, bottom) =
-                    self.walk_tb_child(children[next_child], column_area, cursor_y);
+                let (next_cursor, bottom) = self.walk_tb_child(
+                    children[next_child],
+                    column_area,
+                    cursor_y,
+                    split_table,
+                    !column_started,
+                );
                 let used = bottom - column_area.y;
                 if used > column_area.h + 1e-6 {
-                    if next_child > column_first {
+                    if column_started {
                         // Undo the probe and try the same child at the top of
                         // the next column, or start a new page when full.
                         self.items.truncate(item_mark);
                         self.warnings.truncate(warning_mark);
                         if column + 1 < columns.len() {
                             column += 1;
-                            column_first = next_child;
+                            column_started = false;
                             cursor_y = columns[column].y;
                             continue;
                         }
@@ -966,7 +1019,7 @@ impl<'a> Builder<'a> {
                     next_child += 1;
                     if column + 1 < columns.len() {
                         column += 1;
-                        column_first = next_child;
+                        column_started = false;
                         cursor_y = columns[column].y;
                         continue;
                     }
@@ -974,6 +1027,18 @@ impl<'a> Builder<'a> {
                 }
                 next_child += 1;
                 cursor_y = next_cursor;
+                column_started = true;
+                if self.pending_table.is_some() {
+                    // Table fragments are consecutive: the rest starts at the
+                    // top of the next column/page, so end this one here.
+                    if column + 1 < columns.len() {
+                        column += 1;
+                        column_started = false;
+                        cursor_y = columns[column].y;
+                        continue;
+                    }
+                    break;
+                }
             }
 
             pages.push(XfaLayoutPage {
@@ -985,7 +1050,10 @@ impl<'a> Builder<'a> {
                 items: std::mem::take(&mut self.items),
                 warnings: std::mem::take(&mut self.warnings),
             });
-            if next_child >= children.len() && page_number >= template_pages {
+            if next_child >= children.len()
+                && self.pending_table.is_none()
+                && page_number >= template_pages
+            {
                 break;
             }
             page_number += 1;
@@ -1006,7 +1074,7 @@ impl<'a> Builder<'a> {
     fn walk_container(&mut self, container: &El, area: Tr) -> f64 {
         match container.attr("layout") {
             None | Some("tb") => {}
-            Some("table") => return self.layout_table(container, area),
+            Some("table") => return self.layout_table(container, area, false, false),
             Some("row") => return self.layout_row(container, area, None),
             Some(other) => {
                 self.warn(format!(
@@ -1020,7 +1088,14 @@ impl<'a> Builder<'a> {
     /// Lays out one flow child at `cursor_y` and returns the new cursor plus
     /// the child's bottom edge relative to the container's top.  Pagination
     /// uses the bottom to decide whether the child still fits the page.
-    fn walk_tb_child(&mut self, child: &El, area: Tr, cursor_y: f64) -> (f64, f64) {
+    fn walk_tb_child(
+        &mut self,
+        child: &El,
+        area: Tr,
+        cursor_y: f64,
+        split_table: bool,
+        at_flow_top: bool,
+    ) -> (f64, f64) {
         let explicit_x = measure_attr(child, "x");
         let explicit_y = measure_attr(child, "y");
         let x = explicit_x.map(|v| area.x + v).unwrap_or(area.x);
@@ -1070,7 +1145,14 @@ impl<'a> Builder<'a> {
                 // An unnamed wrapper keeps the parent's data scope.
                 None => self.data_scope.take(),
             };
-            let consumed = self.walk_container(child, inner);
+            let consumed = if split_table
+                && child.attr("layout") == Some("table")
+                && repeated_occur(child).is_none()
+            {
+                self.layout_table(child, inner, true, at_flow_top)
+            } else {
+                self.walk_container(child, inner)
+            };
             self.data_scope = saved;
             let block = if h > 0.0 { h } else { consumed };
             bottom = y + block;
@@ -1130,7 +1212,7 @@ impl<'a> Builder<'a> {
                 "field" | "draw" | "subform" | "exclGroup" => {}
                 _ => continue,
             }
-            cursor_y = self.walk_tb_child(child, area, cursor_y).0;
+            cursor_y = self.walk_tb_child(child, area, cursor_y, false, false).0;
         }
         let height = cursor_y - area.y + inset_top + inset_bottom;
         if height > area.h + 1e-6 {
@@ -1272,7 +1354,8 @@ impl<'a> Builder<'a> {
                 let column_area = columns[column];
                 let item_mark = self.items.len();
                 let warning_mark = self.warnings.len();
-                let (next_cursor, bottom) = self.walk_tb_child(child, column_area, cursor_y);
+                let (next_cursor, bottom) =
+                    self.walk_tb_child(child, column_area, cursor_y, false, false);
                 let used = bottom - column_area.y;
                 if used > column_area.h + 1e-6 {
                     if column_has_item && column + 1 < columns.len() {
@@ -1528,7 +1611,7 @@ impl<'a> Builder<'a> {
     /// is the tallest cell's explicit h, minH or content line height.
     /// Only static geometry is handled: colSpan, rowSpan and nested tables
     /// are reported and laid out as one ordinary cell.
-    fn layout_table(&mut self, table: &El, area: Tr) -> f64 {
+    fn layout_table(&mut self, table: &El, area: Tr, split: bool, at_flow_top: bool) -> f64 {
         let table_name = table.attr("name").unwrap_or("table").to_string();
         let rows: Vec<&El> = table
             .children
@@ -1563,10 +1646,11 @@ impl<'a> Builder<'a> {
             ));
         }
 
-        // Measure every row before emitting anything: a table that does not
-        // fit the remaining page area is skipped whole, never fragmented.
-        let mut planned = Vec::with_capacity(rows.len());
-        let mut total = 0.0;
+        // Measure every row before emitting anything.  The single-page path
+        // keeps the original rule: a table that does not fit is skipped
+        // whole.  The paginated body flow instead splits at row boundaries
+        // and carries the tail to the next page.
+        let mut planned: Vec<TableRowPlan> = Vec::with_capacity(rows.len());
         for row in &rows {
             let cells = row_cells(row);
             if cells.is_empty() {
@@ -1577,30 +1661,163 @@ impl<'a> Builder<'a> {
                 continue;
             }
             let widths = self.row_widths(&table_name, row, &cells, declared.as_deref(), area.w);
-            let height = self.row_height(&table_name, &cells);
-            planned.push((cells, widths, height));
-            total += height;
-        }
-        if total > area.h + 0.001 {
-            self.warn(format!(
-                "{table_name}: {total:.2}pt does not fit the remaining {:.2}pt; table skipped",
-                area.h
-            ));
-            return 0.0;
+            planned.push(TableRowPlan {
+                row: (*row).clone(),
+                widths,
+            });
         }
 
-        let mut row_y = area.y;
-        for (cells, widths, height) in planned {
-            let row_area = Tr {
+        if !split {
+            let total = self.table_rows_height(&table_name, &planned);
+            if total > area.h + 0.001 {
+                self.warn(format!(
+                    "{table_name}: {total:.2}pt does not fit the remaining {:.2}pt; table skipped",
+                    area.h
+                ));
+                return 0.0;
+            }
+            self.place_table_rows(&table_name, &planned, area);
+            return total;
+        }
+
+        let placed = self.place_table_rows(&table_name, &planned, area);
+        if placed == planned.len() {
+            return self.table_rows_height(&table_name, &planned[..placed]);
+        }
+        if placed == 0 && at_flow_top {
+            // Not even one row fits the top of a column/page: the row is
+            // taller than the page, so it gets the page to itself instead of
+            // being dropped.  Rows are never split.
+            let height = self.table_row_height(&table_name, &planned[0]);
+            self.warn(format!(
+                "{table_name}: row \"{}\" is {height:.2}pt tall, taller than the {:.2}pt content area; placed without splitting",
+                planned[0].row.attr("name").unwrap_or(""),
+                area.h
+            ));
+            self.place_table_row(&planned[0], area, area.y, height);
+            planned.drain(..1);
+            if !planned.is_empty() {
+                self.pending_table = Some(PendingTable {
+                    table_name,
+                    rows: planned,
+                    scope: self.data_scope.clone(),
+                });
+            }
+            return height;
+        }
+
+        // Some rows fit; the rest start the next page.  When none fits the
+        // space left on this page, consume that space so no later child runs
+        // before the table's continuation.
+        let consumed = self.table_rows_height(&table_name, &planned[..placed]);
+        planned.drain(..placed);
+        if !planned.is_empty() {
+            self.warn(format!(
+                "{table_name}: table does not fit the remaining content area; continued on the next page"
+            ));
+            self.pending_table = Some(PendingTable {
+                table_name,
+                rows: planned,
+                scope: self.data_scope.clone(),
+            });
+        }
+        if placed == 0 {
+            return area.h;
+        }
+        consumed
+    }
+
+    /// Row height as measured now.  Fragments recompute it, so a row whose
+    /// content changed between pages would still size itself.
+    fn table_row_height(&mut self, table_name: &str, plan: &TableRowPlan) -> f64 {
+        let cells = row_cells(&plan.row);
+        self.row_height(table_name, &cells)
+    }
+
+    fn table_rows_height(&mut self, table_name: &str, plans: &[TableRowPlan]) -> f64 {
+        plans
+            .iter()
+            .map(|plan| self.table_row_height(table_name, plan))
+            .sum()
+    }
+
+    /// Places the leading rows that fit the area height from the top of
+    /// the area, returning how many were placed.  Column widths come from
+    /// the plan so every fragment of one table keeps the same columns; row
+    /// heights and cell borders are recomputed here.
+    fn place_table_rows(&mut self, table_name: &str, plans: &[TableRowPlan], area: Tr) -> usize {
+        let mut placed = 0usize;
+        let mut y = area.y;
+        let mut used = 0.0;
+        for plan in plans {
+            let height = self.table_row_height(table_name, plan);
+            if used + height > area.h + 0.001 {
+                break;
+            }
+            self.place_table_row(plan, area, y, height);
+            y += height;
+            used += height;
+            placed += 1;
+        }
+        placed
+    }
+
+    fn place_table_row(&mut self, plan: &TableRowPlan, area: Tr, y: f64, height: f64) {
+        let cells = row_cells(&plan.row);
+        self.place_row(
+            &cells,
+            &plan.widths,
+            Tr {
                 x: area.x,
-                y: row_y,
+                y,
                 w: area.w,
                 h: height,
-            };
-            self.place_row(&cells, &widths, row_area);
-            row_y += height;
+            },
+        );
+    }
+
+    /// Lays a fragmented table's tail at the top of the area, returning the
+    /// new cursor and whether the tail is finished.  The table is bound to
+    /// its own data scope, which the flow loop no longer carries when the
+    /// continuation runs, so it is restored around the placement.
+    fn flush_pending_table(&mut self, area: Tr) -> (f64, bool) {
+        let Some(mut pending) = self.pending_table.take() else {
+            return (area.y, true);
+        };
+        let saved = std::mem::replace(&mut self.data_scope, pending.scope.clone());
+        let mut y = area.y;
+        let mut used = 0.0;
+        let mut placed = 0usize;
+        while placed < pending.rows.len() {
+            let height = self.table_row_height(&pending.table_name, &pending.rows[placed]);
+            if used + height > area.h + 0.001 {
+                break;
+            }
+            self.place_table_row(&pending.rows[placed], area, y, height);
+            y += height;
+            used += height;
+            placed += 1;
         }
-        total
+        if placed == 0 && !pending.rows.is_empty() {
+            // A row taller than the whole page: place it alone and warn.
+            let height = self.table_row_height(&pending.table_name, &pending.rows[0]);
+            self.warn(format!(
+                "{}: row \"{}\" is {height:.2}pt tall, taller than the {:.2}pt content area; placed without splitting",
+                pending.table_name,
+                pending.rows[0].row.attr("name").unwrap_or(""),
+                area.h
+            ));
+            self.place_table_row(&pending.rows[0], area, area.y, height);
+            y = area.y + height;
+            placed = 1;
+        }
+        self.data_scope = saved;
+        pending.rows.drain(..placed);
+        let done = pending.rows.is_empty();
+        if !done {
+            self.pending_table = Some(pending);
+        }
+        (y, done)
     }
 
     /// A standalone row subform: the cells take the column widths supplied
@@ -4589,6 +4806,124 @@ mod tests {
             .warnings
             .iter()
             .any(|warning| warning.contains("does not fit")));
+    }
+
+    fn table_row(index: usize, height: &str) -> String {
+        format!(
+            r#"<subform name="Row{index}" layout="row">
+                 <draw name="A{index}" h="{height}"><border><edge/></border><value><text>A{index}</text></value></draw>
+                 <draw name="B{index}" h="{height}"><border><edge/></border><value><text>B{index}</text></value></draw>
+               </subform>"#
+        )
+    }
+
+    #[test]
+    fn table_splits_between_pages_at_row_boundaries() {
+        // Ten 20pt rows in a 100pt content area: five rows on each page.
+        let rows: String = (1..=10).map(|index| table_row(index, "20pt")).collect();
+        let body = format!(
+            r#"<subform name="Table" layout="table" columnWidths="40pt 60pt">{rows}</subform>"#
+        );
+        let form = form(&paginated_template(
+            100.0,
+            &simple_area("Page1", None),
+            &body,
+            "",
+        ));
+        let pages = layout_pages(&form).unwrap();
+        assert_eq!(pages.len(), 2);
+
+        let names = |page: &XfaLayoutPage| -> Vec<String> {
+            page.items
+                .iter()
+                .filter(|item| item.kind == XfaItemKind::Text)
+                .map(|item| item.name.clone())
+                .collect()
+        };
+        let expected = |first: usize| -> Vec<String> {
+            (first..first + 5)
+                .flat_map(|index| [format!("A{index}"), format!("B{index}")])
+                .collect()
+        };
+        assert_eq!(names(&pages[0]), expected(1));
+        assert_eq!(names(&pages[1]), expected(6));
+
+        // Each fragment restarts at the top of its content area, keeps the
+        // table's column widths and its 20pt row height.
+        for (page, first) in [(&pages[0], 1usize), (&pages[1], 6usize)] {
+            let a = cell_box(page, &format!("A{first}"));
+            let b = cell_box(page, &format!("B{first}"));
+            assert!((a.left - 0.0).abs() < 0.01, "page {first} A left");
+            assert!((a.width() - 40.0).abs() < 0.01, "page {first} A width");
+            assert!((b.left - 40.0).abs() < 0.01, "page {first} B left");
+            assert!((b.width() - 60.0).abs() < 0.01, "page {first} B width");
+            assert!((a.top - page.height).abs() < 0.01, "page {first} top");
+            assert!((a.height() - 20.0).abs() < 0.01, "page {first} height");
+            let last = cell_box(page, &format!("A{}", first + 4));
+            assert!(
+                (last.bottom - (page.height - 100.0)).abs() < 0.01,
+                "page {first} fragment bottom"
+            );
+        }
+    }
+
+    #[test]
+    fn table_split_leaves_the_rest_of_the_body_in_order() {
+        // A 40pt lead leaves 60pt on page 1: three rows fit, five continue on
+        // page 2, and the draw after the table follows the last fragment (on
+        // page 3, because the second fragment fills its page).
+        let rows: String = (1..=8).map(|index| table_row(index, "20pt")).collect();
+        let body = format!(
+            r#"<draw name="Lead" h="40pt"><font size="10pt"/><value><text>Lead</text></value></draw>
+               <subform name="Table" layout="table" columnWidths="40pt 60pt">{rows}</subform>
+               <draw name="Tail" h="10pt"><font size="10pt"/><value><text>Tail</text></value></draw>"#
+        );
+        let form = form(&paginated_template(
+            100.0,
+            &simple_area("Page1", None),
+            &body,
+            "",
+        ));
+        let pages = layout_pages(&form).unwrap();
+        assert_eq!(pages.len(), 3);
+        assert_eq!(
+            item_texts(&pages[0]),
+            vec!["Lead", "A1", "B1", "A2", "B2", "A3", "B3"]
+        );
+        assert_eq!(
+            item_texts(&pages[1]),
+            vec!["A4", "B4", "A5", "B5", "A6", "B6", "A7", "B7", "A8", "B8"]
+        );
+        assert_eq!(item_texts(&pages[2]), vec!["Tail"]);
+        // The continuation starts at the top of its own content area.
+        let a4 = cell_box(&pages[1], "A4");
+        assert!((a4.top - pages[1].height).abs() < 0.01);
+    }
+
+    #[test]
+    fn table_row_taller_than_the_page_is_placed_alone() {
+        let body = r#"<subform name="Table" layout="table" columnWidths="100pt">
+            <subform name="TallRow" layout="row">
+              <draw name="Cell" h="120pt"><border><edge/></border><value><text>Tall</text></value></draw>
+            </subform>
+            <subform name="After" layout="row">
+              <draw name="Next" h="20pt"><border><edge/></border><value><text>Next</text></value></draw>
+            </subform>
+          </subform>"#;
+        let form = form(&paginated_template(
+            100.0,
+            &simple_area("Page1", None),
+            body,
+            "",
+        ));
+        let pages = layout_pages(&form).unwrap();
+        assert_eq!(pages.len(), 2);
+        assert_eq!(item_texts(&pages[0]), vec!["Tall"]);
+        assert_eq!(item_texts(&pages[1]), vec!["Next"]);
+        assert!(pages[0]
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("TallRow") && warning.contains("taller than")));
     }
 
     fn flowed_draw(name: &str, extra: &str) -> String {
