@@ -588,37 +588,66 @@ fn measure_attr(el: &El, name: &str) -> Option<f64> {
     el.attr(name).and_then(parse_measure)
 }
 
+/// Alignment a tab stop gives the text that follows it.
+///
+/// pdfium parses `para/tabStops` as alignment/location pairs
+/// (cxfa_textparser.cpp GetTabstops) and shifts the piece after the tab by its
+/// half width, full width or decimal prefix in cxfa_textlayout.cpp DoTabstops.
+/// The one-letter XFA spellings (`l`, `r`, `c`, `d`) and the trailing-letter
+/// form (`36ptl`) resolve to the same values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabAlign {
+    Left,
+    Right,
+    Center,
+    Decimal,
+}
+
+/// One resolved tab stop: a position measured from the line origin, plus the
+/// alignment of the text that starts there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TabStop {
+    pos: f64,
+    align: TabAlign,
+}
+
 /// Resolved tab stop geometry for a paragraph.  Positions are distances from
 /// the line origin (the left edge text starts at).
 ///
 /// XFA declares `para/tabDefault` (the repeating interval) and
 /// `para/tabStops` (an explicit list).  pdf.js reads tabStops as alternating
 /// alignment and measurement tokens (template.js Para), so `left 36pt right
-/// 72pt` and a bare `36 72` list both resolve; alignment is ignored because
-/// this layout only tab-aligns to the left.
+/// 72pt` and a bare `36 72` list both resolve.  Alignment applies to the
+/// explicit stop that follows it; implicit stops are always left-aligned.
 #[derive(Clone, Debug, PartialEq)]
 struct TabStops {
     /// Distance between implicit stops when no explicit stop lies ahead.
     interval: f64,
-    /// Explicit stop positions, ascending.  Empty when only tabDefault applies.
-    explicit: Vec<f64>,
+    /// Explicit stops, ascending.  Empty when only tabDefault applies.
+    explicit: Vec<TabStop>,
 }
 
 impl TabStops {
-    /// Advance from a pen at `pen` (distance from the line origin) to the next
-    /// tab stop.  A stop at exactly `pen` is passed: consecutive tabs move on
-    /// (pdfium's tab stops are strict-greater, so A\t\tB puts B two stops on).
+    /// Next stop after `pen` and the alignment it carries.  A stop at exactly
+    /// `pen` is passed: consecutive tabs move on (pdfium's positioned tabs use
+    /// a strict upper bound, so A\t\tB puts B two stops on).  Past the last
+    /// explicit stop the repeating interval applies, left-aligned.
+    fn next(&self, pen: f64) -> (f64, TabAlign) {
+        if let Some(stop) = self.explicit.iter().find(|stop| stop.pos > pen + 1e-6) {
+            return (stop.pos, stop.align);
+        }
+        let base = self.explicit.last().map(|stop| stop.pos).unwrap_or(0.0);
+        let interval = self.interval.max(1e-6);
+        let steps = ((pen.max(base) - base) / interval).floor() + 1.0;
+        (base + steps * interval, TabAlign::Left)
+    }
+
+    /// Advance from a pen at `pen` to the next stop.  Line breaking uses this
+    /// left-aligned reach (pdfium's break engine advances the tab to the stop
+    /// in cfgas_rtfbreak.cpp AppendChar_Tab and only shifts the following
+    /// piece afterwards), so wrapped lines keep the existing rule.
     fn advance(&self, pen: f64) -> f64 {
-        let target = match self.explicit.iter().find(|stop| **stop > pen + 1e-6) {
-            Some(stop) => *stop,
-            None => {
-                let base = self.explicit.last().copied().unwrap_or(0.0);
-                let interval = self.interval.max(1e-6);
-                let steps = ((pen.max(base) - base) / interval).floor() + 1.0;
-                base + steps * interval
-            }
-        };
-        (target - pen).max(0.0)
+        (self.next(pen).0 - pen).max(0.0)
     }
 }
 
@@ -628,27 +657,56 @@ fn para_tab_stops(para: Option<&El>) -> TabStops {
         .and_then(|p| measure_attr(p, "tabDefault"))
         .filter(|value| *value > 0.0)
         .unwrap_or(DEFAULT_TAB_STOP);
-    let mut explicit: Vec<f64> = para
+    let mut explicit: Vec<TabStop> = para
         .and_then(|p| p.attr("tabStops"))
         .map(parse_tab_stop_list)
         .unwrap_or_default();
-    explicit.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    explicit.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+    explicit.sort_by(|a, b| {
+        a.pos
+            .partial_cmp(&b.pos)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    explicit.dedup_by(|a, b| (a.pos - b.pos).abs() < 1e-6);
     TabStops { interval, explicit }
 }
 
-/// Parse a tabStops attribute.  Tokens that are not measurements (an alignment
-/// word, or a trailing l/r/c alignment letter such as `36l`) are skipped.
-fn parse_tab_stop_list(value: &str) -> Vec<f64> {
+/// Alignment word or letter at the start of a tabStops token.
+fn tab_align_word(token: &str) -> Option<TabAlign> {
+    match token {
+        "left" | "l" => Some(TabAlign::Left),
+        "right" | "r" => Some(TabAlign::Right),
+        "center" | "centre" | "c" => Some(TabAlign::Center),
+        "decimal" | "d" => Some(TabAlign::Decimal),
+        _ => None,
+    }
+}
+
+/// Parse a tabStops attribute.  A measurement takes the alignment word that
+/// precedes it (left when none does) or a trailing l/r/c/d letter such as
+/// `36ptl`; other tokens are ignored.
+fn parse_tab_stop_list(value: &str) -> Vec<TabStop> {
     let mut stops = Vec::new();
+    let mut align = TabAlign::Left;
     for token in value.split_whitespace() {
-        if let Some(stop) = parse_measure(token) {
-            stops.push(stop);
+        let lower = token.to_ascii_lowercase();
+        if let Some(word) = tab_align_word(&lower) {
+            align = word;
+            continue;
+        }
+        if let Some(pos) = parse_measure(token) {
+            stops.push(TabStop { pos, align });
+            align = TabAlign::Left;
             continue;
         }
         let trimmed = token.trim_end_matches(['l', 'L', 'r', 'R', 'c', 'C', 'd', 'D']);
-        if let Some(stop) = parse_measure(trimmed) {
-            stops.push(stop);
+        if trimmed.len() == token.len() {
+            continue;
+        }
+        if let Some(pos) = parse_measure(trimmed) {
+            let suffix = token[trimmed.len()..].to_ascii_lowercase();
+            align = tab_align_word(&suffix).unwrap_or(TabAlign::Left);
+            stops.push(TabStop { pos, align });
+            align = TabAlign::Left;
         }
     }
     stops
@@ -2695,9 +2753,9 @@ impl<'a> Builder<'a> {
     }
 
     /// Split a line into the segments between its tabs, each with its dx from
-    /// the line origin.  A tab jump is `stops.advance` from the pen after the
-    /// preceding segment; empty segments (a leading or doubled tab) are dropped
-    /// but still move the pen.
+    /// the line origin.  Empty segments (a leading or doubled tab) are dropped
+    /// but still move the pen.  The piece after a tab is anchored to the stop
+    /// by its alignment, so its dx can sit left of the stop.
     fn tab_segments<'t>(
         &self,
         text: &'t str,
@@ -2706,22 +2764,45 @@ impl<'a> Builder<'a> {
     ) -> Vec<(f64, &'t str)> {
         let mut segments = Vec::new();
         let mut pen = 0.0;
-        let mut start = 0;
-        for (index, ch) in text.char_indices() {
-            if ch != '\t' {
+        for (index, piece) in text.split('\t').enumerate() {
+            if index > 0 {
+                let (stop, align) = stops.next(pen);
+                pen = self.tab_piece_x(piece, stop, align, pen, font);
+            }
+            if piece.is_empty() {
                 continue;
             }
-            if index > start {
-                segments.push((pen, &text[start..index]));
-                pen += self.measure.width(&text[start..index], font);
-            }
-            pen += stops.advance(pen);
-            start = index + 1;
-        }
-        if start < text.len() {
-            segments.push((pen, &text[start..]));
+            segments.push((pen, piece));
+            pen += self.measure.width(piece, font);
         }
         segments
+    }
+
+    /// Left edge of the piece that follows a tab stop.  The stop anchors the
+    /// piece: left starts on it, right ends on it, center straddles it, and
+    /// decimal puts the first '.' on it (pdfium sums the widths before the dot
+    /// in cxfa_textlayout.cpp DoTabstops).  A piece wider than the gap never
+    /// moves left past the current pen, matching pdfium's
+    /// `left_ = min(fLeft, tab_width_)` clamp.
+    fn tab_piece_x(
+        &self,
+        piece: &str,
+        stop: f64,
+        align: TabAlign,
+        pen: f64,
+        font: &XfaFont,
+    ) -> f64 {
+        let width = self.measure.width(piece, font);
+        let x = match align {
+            TabAlign::Left => stop,
+            TabAlign::Right => stop - width,
+            TabAlign::Center => stop - width / 2.0,
+            TabAlign::Decimal => match piece.find('.') {
+                Some(dot) => stop - self.measure.width(&piece[..dot], font),
+                None => stop - width,
+            },
+        };
+        x.max(pen)
     }
 
     fn text_run(
@@ -5725,6 +5806,135 @@ mod tests {
         let page = layout(&form(&page_template(&body))).unwrap();
         let run = text_item(&page, "Plain");
         assert!(run.tabs.is_empty(), "{run:?}");
+    }
+
+    #[test]
+    fn right_tab_stop_anchors_the_segment_end() {
+        // "B" is 10pt at 20pt, so a right stop at 72 puts its left edge at 62.
+        let body = tabbed_draw(
+            "Tab",
+            "20pt",
+            r#"<para tabStops="right 72pt"/>"#,
+            "A\tB",
+        );
+        let page = layout(&form(&page_template(&body))).unwrap();
+        let run = text_item(&page, "Tab");
+        assert!((run.tabs[1].0 - 62.0).abs() < 1e-9, "{:?}", run.tabs);
+    }
+
+    #[test]
+    fn center_tab_stop_centres_the_segment() {
+        // "B" is 10pt wide: half of it sits left of the 72pt stop.
+        let body = tabbed_draw(
+            "Tab",
+            "20pt",
+            r#"<para tabStops="center 72pt"/>"#,
+            "A\tB",
+        );
+        let page = layout(&form(&page_template(&body))).unwrap();
+        let run = text_item(&page, "Tab");
+        assert!((run.tabs[1].0 - 67.0).abs() < 1e-9, "{:?}", run.tabs);
+    }
+
+    #[test]
+    fn left_tab_stop_starts_the_segment_on_the_stop() {
+        let body = tabbed_draw(
+            "Tab",
+            "20pt",
+            r#"<para tabStops="left 72pt"/>"#,
+            "A\tB",
+        );
+        let page = layout(&form(&page_template(&body))).unwrap();
+        let run = text_item(&page, "Tab");
+        assert!((run.tabs[1].0 - 72.0).abs() < 1e-9, "{:?}", run.tabs);
+    }
+
+    #[test]
+    fn decimal_tab_stop_puts_the_dot_on_the_stop() {
+        // 20pt ApproxMeasure: "12" is 20pt, so "12.3" starts at 80 and its
+        // decimal point lands exactly on the 100pt stop.
+        let body = tabbed_draw(
+            "Tab",
+            "20pt",
+            r#"<para tabStops="decimal 100pt"/>"#,
+            "A\t12.3",
+        );
+        let page = layout(&form(&page_template(&body))).unwrap();
+        let run = text_item(&page, "Tab");
+        let dx = run.tabs[1].0;
+        assert!((dx - 80.0).abs() < 1e-9, "{:?}", run.tabs);
+        assert_eq!(run.tabs[1].1, "12.3");
+        // The prefix is two characters wide, so dot_offset = dx + 20 = 100.
+        assert!((dx + 20.0 - 100.0).abs() < 1e-9, "{:?}", run.tabs);
+    }
+
+    #[test]
+    fn decimal_tab_stop_without_a_dot_right_aligns() {
+        // No '.' in the segment: the stop behaves like a right stop.
+        let body = tabbed_draw(
+            "Tab",
+            "20pt",
+            r#"<para tabStops="decimal 72pt"/>"#,
+            "A\tB",
+        );
+        let page = layout(&form(&page_template(&body))).unwrap();
+        let run = text_item(&page, "Tab");
+        assert!((run.tabs[1].0 - 62.0).abs() < 1e-9, "{:?}", run.tabs);
+    }
+
+    #[test]
+    fn trailing_letter_tab_stops_select_the_alignment() {
+        // The one-letter suffix form (36l / 36r / 36c / 36d) must resolve like
+        // the full alignment word.
+        for (stops, expected) in [
+            ("72l", 72.0),
+            ("72r", 62.0),
+            ("72c", 67.0),
+            ("100d", 90.0),
+        ] {
+            let para = format!(r#"<para tabStops="{stops}"/>"#);
+            let body = tabbed_draw("Tab", "20pt", &para, "A\tB");
+            let page = layout(&form(&page_template(&body))).unwrap();
+            let run = text_item(&page, "Tab");
+            assert!(
+                (run.tabs[1].0 - expected).abs() < 1e-9,
+                "{stops}: {:?}",
+                run.tabs
+            );
+        }
+    }
+
+    #[test]
+    fn aligned_tab_segment_wider_than_the_gap_stays_at_the_pen() {
+        // Ten characters at 20pt are 100pt: wider than the 36pt gap after the
+        // 10pt "A".  pdfium clamps the shift to the gap, so the segment starts
+        // at the pen (10pt) instead of crossing back over "A".
+        let body = tabbed_draw(
+            "Tab",
+            "20pt",
+            r#"<para tabStops="right 36pt"/>"#,
+            "A\tABCDEFGHIJ",
+        );
+        let page = layout(&form(&page_template(&body))).unwrap();
+        let run = text_item(&page, "Tab");
+        assert!((run.tabs[1].0 - 10.0).abs() < 1e-9, "{:?}", run.tabs);
+    }
+
+    #[test]
+    fn later_aligned_tabs_measure_from_the_shifted_pen() {
+        // "B" ends on the 72pt right stop, so the pen is at 72; the second
+        // right stop at 120 then puts "C" at 110.
+        let body = tabbed_draw(
+            "Tab",
+            "20pt",
+            r#"<para tabStops="right 72pt right 120pt"/>"#,
+            "A\tB\tC",
+        );
+        let page = layout(&form(&page_template(&body))).unwrap();
+        let run = text_item(&page, "Tab");
+        assert_eq!(run.tabs.len(), 3, "{run:?}");
+        assert!((run.tabs[1].0 - 62.0).abs() < 1e-9, "{:?}", run.tabs);
+        assert!((run.tabs[2].0 - 110.0).abs() < 1e-9, "{:?}", run.tabs);
     }
 
     #[test]
