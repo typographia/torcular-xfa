@@ -431,6 +431,7 @@ fn new_builder<'a>(
         wrap_fixed,
         pending_table: None,
         pending_repeat: None,
+        pending_fragment: None,
     }
 }
 
@@ -796,6 +797,38 @@ fn repeated_occur(subform: &El) -> Option<Occur> {
     (max != Some(1) || initial > 1).then_some(Occur { min, max, initial })
 }
 
+/// Direct flow children of a container, in template order.  A repeated
+/// instance splits at these boundaries only: a table/repeat/subform child
+/// stays one atomic item.
+fn flow_children(container: &El) -> Vec<&El> {
+    container
+        .children
+        .iter()
+        .filter(|child| {
+            matches!(
+                child.name.as_str(),
+                "field" | "draw" | "subform" | "exclGroup"
+            )
+        })
+        .collect()
+}
+
+/// Whether a repeated instance can be split at its direct-child boundaries.
+/// Only a `tb` container with flow children qualifies: a child that carries
+/// its own `y` is absolutely positioned inside the instance, so moving it to
+/// another page would change its meaning, and `table`/`row` own their child
+/// geometry.
+fn instance_splittable(subform: &El) -> bool {
+    if !matches!(subform.attr("layout"), None | Some("tb")) {
+        return false;
+    }
+    let children = flow_children(subform);
+    !children.is_empty()
+        && children
+            .iter()
+            .all(|child| measure_attr(child, "y").is_none())
+}
+
 struct TextMeta<'a> {
     role: &'static str,
     align: &'a str,
@@ -839,6 +872,10 @@ struct Builder<'a> {
     /// Instances of a repeated subform that did not fit and continue at the
     /// top of the next page/column.  Only the body flow sets it.
     pending_repeat: Option<PendingRepeat>,
+    /// Tail of one repeated instance that was split at a direct-child
+    /// boundary; it continues before any remaining whole instance.  Only the
+    /// body flow sets it.
+    pending_fragment: Option<PendingFragment>,
 }
 
 /// One row kept for a table fragment: the element plus the column widths
@@ -875,6 +912,21 @@ struct PendingRepeat {
     count: usize,
     next: usize,
     pitch: f64,
+}
+
+/// The tail of one repeated instance that was split at a direct-child
+/// boundary.  The instance keeps its x, width and data binding; only its
+/// children's flow position moves to the top of the next page/column.
+#[derive(Clone, Debug)]
+struct PendingFragment {
+    subform: El,
+    /// Instance flow geometry: x and width are reused, y is unused (the
+    /// continuation restarts at the content area top).
+    pos: Tr,
+    /// Data node the instance binds to, so its children keep their values.
+    data: Option<crate::XfaDatasetNode>,
+    /// Index of the first direct flow child not placed yet.
+    next_child: usize,
 }
 
 impl<'a> Builder<'a> {
@@ -1135,13 +1187,33 @@ impl<'a> Builder<'a> {
             while next_child < children.len()
                 || self.pending_table.is_some()
                 || self.pending_repeat.is_some()
+                || self.pending_fragment.is_some()
             {
                 let column_area = columns[column];
+
+                if self.pending_fragment.is_some() {
+                    // The tail of a split repeated instance continues before
+                    // any remaining instance of the same stack.
+                    let (next_cursor, done) = self.flush_pending_fragment(column_area, cursor_y);
+                    if !done {
+                        if column + 1 < columns.len() {
+                            column += 1;
+                            column_started = false;
+                            cursor_y = columns[column].y;
+                            continue;
+                        }
+                        break;
+                    }
+                    cursor_y = next_cursor;
+                    column_started = true;
+                    continue;
+                }
 
                 if self.pending_repeat.is_some() {
                     // A repeated subform's remaining instances come first on
                     // this column/page, before any following body child.
-                    let (next_cursor, _done, page_full) = self.flush_pending_repeat(column_area);
+                    let (next_cursor, _done, page_full) =
+                        self.flush_pending_repeat(column_area, cursor_y, split_table);
                     if page_full {
                         if column + 1 < columns.len() {
                             column += 1;
@@ -1235,9 +1307,10 @@ impl<'a> Builder<'a> {
                     }
                     break;
                 }
-                if self.pending_repeat.is_some() {
+                if self.pending_repeat.is_some() || self.pending_fragment.is_some() {
                     // Instance stacks are consecutive too: the remaining
-                    // instances continue at the top of the next page.
+                    // instances (or a split instance's tail) continue at the
+                    // top of the next page.
                     if column + 1 < columns.len() {
                         column += 1;
                         column_started = false;
@@ -1260,6 +1333,7 @@ impl<'a> Builder<'a> {
             if next_child >= children.len()
                 && self.pending_table.is_none()
                 && self.pending_repeat.is_none()
+                && self.pending_fragment.is_none()
                 && page_number >= template_pages
             {
                 break;
@@ -1296,12 +1370,16 @@ impl<'a> Builder<'a> {
     /// Lays out one flow child at `cursor_y` and returns the new cursor plus
     /// the child's bottom edge relative to the container's top.  Pagination
     /// uses the bottom to decide whether the child still fits the page.
+    ///
+    /// `split_flow` is set only by the single-column body flow: it lets a
+    /// table split at row boundaries and a repeated instance split at its
+    /// direct-child boundaries.
     fn walk_tb_child(
         &mut self,
         child: &El,
         area: Tr,
         cursor_y: f64,
-        split_table: bool,
+        split_flow: bool,
         at_flow_top: bool,
         paginate_repeat: bool,
     ) -> (f64, f64) {
@@ -1334,7 +1412,7 @@ impl<'a> Builder<'a> {
                     // only when the instance stack follows the flow (an
                     // explicit y is an absolute placement, kept atomic).
                     let (next, bottom) = if paginate_repeat && explicit_y.is_none() {
-                        self.walk_repeated_paged(child, pos, area, occur)
+                        self.walk_repeated_paged(child, pos, area, occur, split_flow)
                     } else {
                         let total = self.walk_repeated(child, pos, area, occur);
                         (y + total, y + total)
@@ -1362,7 +1440,7 @@ impl<'a> Builder<'a> {
                 // An unnamed wrapper keeps the parent's data scope.
                 None => self.data_scope.take(),
             };
-            let consumed = if split_table
+            let consumed = if split_flow
                 && child.attr("layout") == Some("table")
                 && repeated_occur(child).is_none()
             {
@@ -1781,16 +1859,22 @@ impl<'a> Builder<'a> {
 
     /// Lays a repeated subform as pageable instances instead of one atomic
     /// item: instances fill the current page top to bottom and the rest
-    /// continue at the top of the next page (or column).  An instance is never
-    /// split; one taller than the whole content area is placed alone and the
-    /// caller warns.  Returns the new cursor and the bottom edge, matching
-    /// [Self::walk_tb_child].
+    /// continue at the top of the next page (or column).
+    ///
+    /// When `split` is set (single-column body flow) an instance that does not
+    /// fit the space left is split at its direct-child boundaries: as many
+    /// children as fit stay on this page and the rest continue at the top of
+    /// the next one, keeping the instance x, width and data binding.  A child
+    /// is never split (a table/repeat/subform child stays atomic), and an
+    /// instance whose children are absolutely positioned stays whole.  Returns
+    /// the new cursor and the bottom edge, matching [Self::walk_tb_child].
     fn walk_repeated_paged(
         &mut self,
         subform: &El,
         pos: Tr,
         area: Tr,
         occur: Occur,
+        split: bool,
     ) -> (f64, f64) {
         let name = subform.attr("name").unwrap_or("subform").to_string();
         let instances: Vec<crate::XfaDatasetNode> = self
@@ -1814,31 +1898,57 @@ impl<'a> Builder<'a> {
         }
 
         let limit = area.y + area.h;
+        let child_count = flow_children(subform).len();
         let mut y = pos.y;
         let mut index = 0usize;
-        while index < count && y + pitch <= limit + 1e-6 {
-            self.place_repeat_instance(
+        let mut split_instance = false;
+        while index < count {
+            if y + pitch <= limit + 1e-6 {
+                self.place_repeat_instance(
+                    subform,
+                    Tr { y, h: pitch, ..pos },
+                    instances.get(index).cloned(),
+                );
+                y += pitch;
+                index += 1;
+                continue;
+            }
+            // The next whole instance does not fit the space left: keep the
+            // children that do fit and continue the rest on the next page.
+            if !split || !instance_splittable(subform) {
+                break;
+            }
+            let (cursor, next_child) = self.place_instance_slice(
                 subform,
-                Tr {
-                    y,
-                    h: pitch,
-                    ..pos
-                },
+                Tr { y, ..pos },
                 instances.get(index).cloned(),
+                0,
+                limit,
+                pos.y <= area.y + 1e-6,
             );
-            y += pitch;
+            y = cursor;
             index += 1;
+            if next_child < child_count {
+                self.pending_fragment = Some(PendingFragment {
+                    subform: subform.clone(),
+                    pos,
+                    data: instances.get(index - 1).cloned(),
+                    next_child,
+                });
+                split_instance = true;
+                break;
+            }
         }
 
-        if index == 0 {
+        if index == 0 && !split_instance {
             if pos.y > area.y + 1e-6 {
                 // No room left on this page/column; the caller retries at the
                 // top of the next one.
                 return (pos.y, pos.y + pitch);
             }
-            // The instance itself is taller than a whole page: place one
-            // alone, report the overflow through the bottom edge so the
-            // caller ends the page, and queue whatever follows.
+            // The instance itself is taller than a whole page and cannot be
+            // split: place one alone, report the overflow through the bottom
+            // edge so the caller ends the page, and queue whatever follows.
             self.place_repeat_instance(
                 subform,
                 Tr {
@@ -1865,33 +1975,218 @@ impl<'a> Builder<'a> {
         (y, y)
     }
 
-    /// Places the queued instances at the top of the area.  Returns the new
-    /// cursor, whether the queue is empty, and whether the page is full (the
-    /// caller then moves to the next column/page even when done).
-    fn flush_pending_repeat(&mut self, area: Tr) -> (f64, bool, bool) {
-        let Some(mut pending) = self.pending_repeat.take() else {
-            return (area.y, true, false);
+    /// Lays part of one repeated instance: its direct flow children from
+    /// `start`, starting at `pos.y` and filling down to `limit`.  The
+    /// instance keeps its own data scope and x/width, so the children bind and
+    /// align exactly as they would inside the whole instance.  Returns the new
+    /// cursor and the index of the first child not placed.
+    ///
+    /// A single child taller than the space left is placed alone (its bottom
+    /// runs past `limit`, which ends the page) instead of being split, and one
+    /// child is always placed so the caller makes progress.
+    fn place_instance_slice(
+        &mut self,
+        subform: &El,
+        pos: Tr,
+        data: Option<crate::XfaDatasetNode>,
+        start: usize,
+        limit: f64,
+        force_first: bool,
+    ) -> (f64, usize) {
+        let children = flow_children(subform);
+        // Mirror walk_tb: the instance margin insets its child area.
+        let margin = subform.child("margin");
+        let inset = |side: &str| margin.and_then(|m| measure_attr(m, side)).unwrap_or(0.0);
+        let area = Tr {
+            x: pos.x + inset("leftInset"),
+            y: pos.y + inset("topInset"),
+            w: (pos.w - inset("leftInset") - inset("rightInset")).max(0.0),
+            h: (limit - pos.y).max(0.0),
+        };
+        let saved = std::mem::replace(&mut self.data_scope, data);
+        self.instance_depth += 1;
+        let mut cursor = area.y;
+        let mut index = start;
+        while index < children.len() {
+            let child = children[index];
+            // A subform/table child has no cheap declared height: measure it
+            // against the whole page so a child that only fits a fresh page is
+            // deferred instead of being dropped by the table fit rule.
+            if let Some(block) = self.instance_child_height(child, area, cursor, limit) {
+                if cursor + block > limit + 1e-6 {
+                    if index > start || !force_first {
+                        // Nothing of this child fits; it starts the next page.
+                        break;
+                    }
+                    self.warn(format!(
+                        "instance child \"{}\" is {block:.2}pt tall, taller than the {:.2}pt page; placed without splitting",
+                        child.attr("name").unwrap_or(""),
+                        (limit - pos.y).max(0.0)
+                    ));
+                }
+            }
+            let item_mark = self.items.len();
+            let warning_mark = self.warnings.len();
+            let (next, bottom) = self.walk_tb_child(child, area, cursor, false, false, false);
+            if bottom > limit + 1e-6 {
+                if index > start || !force_first {
+                    // The child does not fit the space left; the tail starts
+                    // on the next page.
+                    self.items.truncate(item_mark);
+                    self.warnings.truncate(warning_mark);
+                    break;
+                }
+                // One child taller than the space left: place it alone so the
+                // page makes progress instead of looping.
+                self.warn(format!(
+                    "instance child \"{}\" is {:.2}pt tall, taller than the {:.2}pt left on the page; placed without splitting",
+                    child.attr("name").unwrap_or(""),
+                    bottom - cursor,
+                    (limit - cursor).max(0.0)
+                ));
+            }
+            cursor = next;
+            index += 1;
+        }
+        self.instance_depth -= 1;
+        self.data_scope = saved;
+        (cursor, index)
+    }
+
+    /// Height a subform/exclGroup instance child consumes when it has no
+    /// explicit h.  Measured against the whole remaining page (not the space
+    /// left at the cursor) so the caller can tell "does not fit here" from
+    /// "taller than a page".  The probe items and warnings are dropped and the
+    /// data scope is untouched: only the height is used.
+    fn instance_child_height(
+        &mut self,
+        child: &El,
+        area: Tr,
+        cursor: f64,
+        limit: f64,
+    ) -> Option<f64> {
+        if child.name != "subform" && child.name != "exclGroup" {
+            return None;
+        }
+        if measure_attr(child, "h").is_some() {
+            return None;
+        }
+        let items = self.items.len();
+        let warnings = self.warnings.len();
+        let x = measure_attr(child, "x")
+            .map(|value| area.x + value)
+            .unwrap_or(area.x);
+        let w = measure_attr(child, "w").unwrap_or(area.w);
+        let height = self.walk_container(
+            child,
+            Tr {
+                x,
+                y: cursor,
+                w,
+                h: (limit - area.y).max(0.0),
+            },
+        );
+        self.items.truncate(items);
+        self.warnings.truncate(warnings);
+        Some(height.max(0.0))
+    }
+
+    /// Continues a split instance at `start_y`.  Returns the new cursor and
+    /// whether the instance is finished.
+    fn flush_pending_fragment(&mut self, area: Tr, start_y: f64) -> (f64, bool) {
+        let Some(pending) = self.pending_fragment.take() else {
+            return (start_y, true);
         };
         let limit = area.y + area.h;
-        let mut y = area.y;
+        let total = flow_children(&pending.subform).len();
+        let (y, next_child) = self.place_instance_slice(
+            &pending.subform,
+            Tr {
+                y: start_y,
+                ..pending.pos
+            },
+            pending.data.clone(),
+            pending.next_child,
+            limit,
+            start_y <= area.y + 1e-6,
+        );
+        if next_child < total {
+            self.pending_fragment = Some(PendingFragment {
+                next_child,
+                ..pending
+            });
+            return (y, false);
+        }
+        (y, true)
+    }
+
+    /// Places the queued instances from `start_y` down.  Returns the new
+    /// cursor, whether the queue is empty, and whether the page is full (the
+    /// caller then moves to the next column/page even when done).  With
+    /// `split` an instance that does not fit the space left is split at its
+    /// direct-child boundaries and the tail goes to [Self::pending_fragment].
+    fn flush_pending_repeat(&mut self, area: Tr, start_y: f64, split: bool) -> (f64, bool, bool) {
+        let Some(mut pending) = self.pending_repeat.take() else {
+            return (start_y, true, false);
+        };
+        let limit = area.y + area.h;
+        let mut y = start_y;
         let mut placed = 0usize;
-        while pending.next < pending.count && y + pending.pitch <= limit + 1e-6 {
-            self.place_repeat_instance(
-                &pending.subform,
-                Tr {
-                    y,
-                    h: pending.pitch,
-                    ..pending.pos
-                },
-                pending.instances.get(pending.next).cloned(),
-            );
-            pending.next += 1;
-            y += pending.pitch;
-            placed += 1;
+        while pending.next < pending.count {
+            if y + pending.pitch <= limit + 1e-6 {
+                self.place_repeat_instance(
+                    &pending.subform,
+                    Tr {
+                        y,
+                        h: pending.pitch,
+                        ..pending.pos
+                    },
+                    pending.instances.get(pending.next).cloned(),
+                );
+                pending.next += 1;
+                y += pending.pitch;
+                placed += 1;
+                continue;
+            }
+            if split && instance_splittable(&pending.subform) {
+                let total = flow_children(&pending.subform).len();
+                let instance = pending.instances.get(pending.next).cloned();
+                let (cursor, next_child) = self.place_instance_slice(
+                    &pending.subform,
+                    Tr { y, ..pending.pos },
+                    instance.clone(),
+                    0,
+                    limit,
+                    y <= area.y + 1e-6,
+                );
+                y = cursor;
+                pending.next += 1;
+                placed += 1;
+                if next_child < total {
+                    self.pending_fragment = Some(PendingFragment {
+                        subform: pending.subform.clone(),
+                        pos: pending.pos,
+                        data: instance,
+                        next_child,
+                    });
+                    // The rest of the stack waits behind the split instance.
+                    self.pending_repeat = Some(pending);
+                    return (y, false, true);
+                }
+                continue;
+            }
+            break;
         }
         if pending.next < pending.count {
             if placed == 0 {
-                // Taller than a whole page: place it alone with a warning.
+                if start_y > area.y + 1e-6 {
+                    // The space left below an earlier fragment cannot hold a
+                    // whole instance; continue it on the next page.
+                    self.pending_repeat = Some(pending);
+                    return (start_y, false, true);
+                }
+                // Taller than a whole page and not splittable: place it alone
+                // with a warning.
                 self.place_repeat_instance(
                     &pending.subform,
                     Tr {
@@ -1910,9 +2205,8 @@ impl<'a> Builder<'a> {
                 ));
                 return (area.y + pending.pitch, pending.next >= pending.count, true);
             }
-            let done = false;
             self.pending_repeat = Some(pending);
-            return (y, done, true);
+            return (y, false, true);
         }
         (y, true, false)
     }
@@ -5437,6 +5731,124 @@ mod tests {
         assert!((top_from_page(&pages[1], repeat_boxes(&pages[1])[0]) - 0.0).abs() < 0.01);
     }
 
+    /// One 30pt field row of a repeated instance fixture.
+    fn split_field(name: &str, h: &str) -> String {
+        format!(
+            r#"<field name="{name}" w="180pt" h="{h}">
+                 <ui><textEdit><border><edge/></border></textEdit></ui>
+                 <font typeface="Myriad Pro"/><margin/><para vAlign="middle"/>
+               </field>"#
+        )
+    }
+
+    fn split_boxes(page: &XfaLayoutPage, name: &str) -> Vec<XfaBox> {
+        page.items
+            .iter()
+            .filter(|item| item.name == name && item.kind == XfaItemKind::Border)
+            .map(|item| item.rect)
+            .collect()
+    }
+
+    #[test]
+    fn repeated_instance_splits_at_direct_child_boundaries() {
+        // Two instances of five 30pt fields in a 100pt content area.  The
+        // first instance does not fit a page, so it keeps three children on
+        // page 1 and the rest continue at the top of page 2 with the same
+        // binding, x and width.  The second instance follows on that page.
+        let fields: String = ["A", "B", "C", "D", "E"]
+            .iter()
+            .map(|name| split_field(name, "30pt"))
+            .collect();
+        let template =
+            format!(r#"<subform name="Items" layout="tb"><occur max="-1"/>{fields}</subform>"#);
+        let datasets = r#"<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"><xfa:data><form1>
+            <Items><A>a1</A><B>b1</B><C>c1</C><D>d1</D><E>e1</E></Items>
+            <Items><A>a2</A><B>b2</B><C>c2</C><D>d2</D><E>e2</E></Items>
+          </form1></xfa:data></xfa:datasets>"#;
+        let form = form_with_datasets(
+            &paginated_template(100.0, &simple_area("Page1", None), &template, ""),
+            datasets,
+        );
+        let pages = layout_pages_with_options(&form, &ApproxMeasure, true, false, false).unwrap();
+        assert_eq!(pages.len(), 4);
+        assert_eq!(item_texts(&pages[0]), vec!["a1", "b1", "c1"]);
+        assert_eq!(item_texts(&pages[1]), vec!["d1", "e1", "a2"]);
+        assert_eq!(item_texts(&pages[2]), vec!["b2", "c2", "d2"]);
+        assert_eq!(item_texts(&pages[3]), vec!["e2"]);
+
+        // The split keeps the child geometry: 30pt tall, 180pt wide, and the
+        // remaining children restart at the content area top.
+        let first = split_boxes(&pages[0], "A");
+        let fourth = split_boxes(&pages[1], "D");
+        let fifth = split_boxes(&pages[1], "E");
+        assert_eq!((first.len(), fourth.len(), fifth.len()), (1, 1, 1));
+        assert!((top_from_page(&pages[0], first[0]) - 0.0).abs() < 0.01);
+        assert!((top_from_page(&pages[1], fourth[0]) - 0.0).abs() < 0.01);
+        assert!((top_from_page(&pages[1], fifth[0]) - 30.0).abs() < 0.01);
+        assert!((fourth[0].width() - 180.0).abs() < 0.01);
+        assert!((fourth[0].height() - 30.0).abs() < 0.01);
+        assert!((fourth[0].left - first[0].left).abs() < 0.01);
+    }
+
+    #[test]
+    fn instance_children_fill_the_page_exactly_before_splitting() {
+        // 50 + 50 fill the 100pt content area exactly; the third child moves
+        // to the next page instead of overflowing.
+        let fields = [
+            split_field("A", "50pt"),
+            split_field("B", "50pt"),
+            split_field("C", "10pt"),
+        ]
+        .concat();
+        let template =
+            format!(r#"<subform name="Items" layout="tb"><occur max="-1"/>{fields}</subform>"#);
+        let datasets = r#"<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"><xfa:data><form1>
+            <Items><A>a</A><B>b</B><C>c</C></Items>
+          </form1></xfa:data></xfa:datasets>"#;
+        let form = form_with_datasets(
+            &paginated_template(100.0, &simple_area("Page1", None), &template, ""),
+            datasets,
+        );
+        let pages = layout_pages_with_options(&form, &ApproxMeasure, true, false, false).unwrap();
+        assert_eq!(pages.len(), 2);
+        assert_eq!(item_texts(&pages[0]), vec!["a", "b"]);
+        assert_eq!(item_texts(&pages[1]), vec!["c"]);
+        let second = split_boxes(&pages[0], "B");
+        assert!((top_from_page(&pages[0], second[0]) - 50.0).abs() < 0.01);
+        assert!((top_from_page(&pages[1], split_boxes(&pages[1], "C")[0]) - 0.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn instance_child_table_keeps_its_rows_together_when_split() {
+        // A table child is atomic: the leading 30pt draw stays on page 1 but
+        // the 80pt table moves whole instead of splitting between its rows.
+        let template = r#"<subform name="Items" layout="tb" h="110pt">
+            <occur max="-1"/>
+            <draw name="Lead" w="180pt" h="30pt"><border><edge/></border><value><text>lead</text></value></draw>
+            <subform name="T" layout="table" columnWidths="180pt">
+              <subform name="Row1" layout="row">
+                <draw name="R1" h="40pt"><border><edge/></border><value><text>r1</text></value></draw>
+              </subform>
+              <subform name="Row2" layout="row">
+                <draw name="R2" h="40pt"><border><edge/></border><value><text>r2</text></value></draw>
+              </subform>
+            </subform>
+          </subform>"#;
+        let form = form(&paginated_template(
+            100.0,
+            &simple_area("Page1", None),
+            template,
+            "",
+        ));
+        let pages = layout_pages(&form).unwrap();
+        assert_eq!(pages.len(), 2);
+        assert_eq!(item_texts(&pages[0]), vec!["lead"]);
+        assert_eq!(item_texts(&pages[1]), vec!["r1", "r2"]);
+        let rows = split_boxes(&pages[1], "R1");
+        let second = split_boxes(&pages[1], "R2");
+        assert!((top_from_page(&pages[1], rows[0]) - 0.0).abs() < 0.01);
+        assert!((top_from_page(&pages[1], second[0]) - 40.0).abs() < 0.01);
+    }
     #[test]
     fn table_taller_than_the_area_is_skipped() {
         let template = page_template(
