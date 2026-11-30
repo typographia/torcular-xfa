@@ -1772,7 +1772,10 @@ impl<'a> Builder<'a> {
                 .and_then(|level| level.trim().parse::<i32>().ok());
             let is_qr = kind.eq_ignore_ascii_case("QRCode");
             let is_pdf417 = kind.eq_ignore_ascii_case("pdf417");
-            if !is_qr && !is_pdf417 {
+            // pdfium maps the exact XFA type string "dataMatrix" to
+            // BC_TYPE::kDataMatrix (cxfa_ffbarcode.cpp:51).
+            let is_data_matrix = kind.eq_ignore_ascii_case("dataMatrix");
+            if !is_qr && !is_pdf417 && !is_data_matrix {
                 self.warn(format!(
                     "{name}: barcode type {kind:?} is not implemented; marker emitted"
                 ));
@@ -1787,7 +1790,7 @@ impl<'a> Builder<'a> {
                         ));
                     }
                 }
-            } else {
+            } else if is_pdf417 {
                 if value.is_empty() {
                     self.warn(format!("{name}: pdf417 barcode has no value"));
                 }
@@ -1799,6 +1802,11 @@ impl<'a> Builder<'a> {
                         ));
                     }
                 }
+            } else {
+                // Data Matrix ECC 200 fixes the error-correction level from
+                // the symbol size, so XFA's errorCorrectionLevel is ignored
+                // (iso/iec 16022).  An empty value is reported by the painter
+                // because that is where the encoder is invoked.
             }
             let item = XfaItem {
                 kind: XfaItemKind::Barcode,
@@ -4593,6 +4601,30 @@ mod tests {
         assert!(!page.warnings.iter().any(|warning| {
             warning.contains("not implemented") || warning.contains("0..3")
         }));
+    }
+
+    #[test]
+    fn datamatrix_is_supported_and_ignores_the_level() {
+        let template = page_template(
+            r#"<field name="DM" x="20mm" y="20mm" w="25.4mm" h="25.4mm">
+                 <ui><barcode type="dataMatrix" moduleWidth="0.0167in"
+                              moduleHeight="0.0167in" errorCorrectionLevel="9"/></ui>
+                 <value><text>12345</text></value>
+               </field>"#,
+        );
+        let page = layout(&form(&template)).unwrap();
+        let spec = page
+            .items
+            .iter()
+            .find_map(|item| item.barcode.as_ref())
+            .expect("barcode spec");
+        assert_eq!(spec.kind, "dataMatrix");
+        assert_eq!(spec.value, "12345");
+        // Data Matrix ECC 200 derives the correction level from the symbol
+        // size, so even a nonsense errorCorrectionLevel must not warn.
+        assert!(!page.warnings.iter().any(|warning| {
+            warning.contains("not implemented") || warning.contains("errorCorrectionLevel")
+        }), "warnings: {:?}", page.warnings);
     }
 
     #[test]
