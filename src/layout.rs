@@ -41,6 +41,9 @@ pub const LINE_BREAK_TOLERANCE: f64 = 0.2;
 /// ascent (CFDE_TextOut); without font metrics this is a placeholder that
 /// must be replaced by the painter's font.
 pub const ASCENT_FACTOR: f64 = 0.8;
+/// Default XFA tab stop interval: 0.5 inch in points (para tabDefault when
+/// it is absent or unparsable).
+pub const DEFAULT_TAB_STOP: f64 = 36.0;
 
 /// A rectangle in PDF user space: bottom-left origin, y up, points.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -147,6 +150,12 @@ pub struct XfaTextRun {
     /// Extra advance per inter-word space for a justified line, in points.
     /// Zero on every non-justified run and on the last line of a paragraph.
     pub word_spacing: f64,
+    /// Segments a line with embedded tabs paints as: (dx from `origin_x`, the
+    /// tab-free segment text).  Empty for every line without a tab.  A tab
+    /// jumps to the next stop instead of advancing by a space, so the painter
+    /// and the writer draw each segment at `origin_x + dx`.  Tab lines are
+    /// laid out left-aligned and are never justified.
+    pub tabs: Vec<(f64, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -577,6 +586,72 @@ fn parse_measure(value: &str) -> Option<f64> {
 
 fn measure_attr(el: &El, name: &str) -> Option<f64> {
     el.attr(name).and_then(parse_measure)
+}
+
+/// Resolved tab stop geometry for a paragraph.  Positions are distances from
+/// the line origin (the left edge text starts at).
+///
+/// XFA declares `para/tabDefault` (the repeating interval) and
+/// `para/tabStops` (an explicit list).  pdf.js reads tabStops as alternating
+/// alignment and measurement tokens (template.js Para), so `left 36pt right
+/// 72pt` and a bare `36 72` list both resolve; alignment is ignored because
+/// this layout only tab-aligns to the left.
+#[derive(Clone, Debug, PartialEq)]
+struct TabStops {
+    /// Distance between implicit stops when no explicit stop lies ahead.
+    interval: f64,
+    /// Explicit stop positions, ascending.  Empty when only tabDefault applies.
+    explicit: Vec<f64>,
+}
+
+impl TabStops {
+    /// Advance from a pen at `pen` (distance from the line origin) to the next
+    /// tab stop.  A stop at exactly `pen` is passed: consecutive tabs move on
+    /// (pdfium's tab stops are strict-greater, so A\t\tB puts B two stops on).
+    fn advance(&self, pen: f64) -> f64 {
+        let target = match self.explicit.iter().find(|stop| **stop > pen + 1e-6) {
+            Some(stop) => *stop,
+            None => {
+                let base = self.explicit.last().copied().unwrap_or(0.0);
+                let interval = self.interval.max(1e-6);
+                let steps = ((pen.max(base) - base) / interval).floor() + 1.0;
+                base + steps * interval
+            }
+        };
+        (target - pen).max(0.0)
+    }
+}
+
+/// Tab stops a paragraph declares: tabStops wins, tabDefault else 0.5in.
+fn para_tab_stops(para: Option<&El>) -> TabStops {
+    let interval = para
+        .and_then(|p| measure_attr(p, "tabDefault"))
+        .filter(|value| *value > 0.0)
+        .unwrap_or(DEFAULT_TAB_STOP);
+    let mut explicit: Vec<f64> = para
+        .and_then(|p| p.attr("tabStops"))
+        .map(parse_tab_stop_list)
+        .unwrap_or_default();
+    explicit.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    explicit.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+    TabStops { interval, explicit }
+}
+
+/// Parse a tabStops attribute.  Tokens that are not measurements (an alignment
+/// word, or a trailing l/r/c alignment letter such as `36l`) are skipped.
+fn parse_tab_stop_list(value: &str) -> Vec<f64> {
+    let mut stops = Vec::new();
+    for token in value.split_whitespace() {
+        if let Some(stop) = parse_measure(token) {
+            stops.push(stop);
+            continue;
+        }
+        let trimmed = token.trim_end_matches(['l', 'L', 'r', 'R', 'c', 'C', 'd', 'D']);
+        if let Some(stop) = parse_measure(trimmed) {
+            stops.push(stop);
+        }
+    }
+    stops
 }
 
 fn parse_color(value: &str) -> Option<[u8; 4]> {
@@ -1500,9 +1575,10 @@ impl<'a> Builder<'a> {
             let line_height = para_line_height(&font, para);
             let available = self.leaf_text_width(node, w);
             let lines = if leaf_text_wraps(node, self.wrap_fixed) {
+                let stops = para_tab_stops(para);
                 self.leaf_value_text(node)
                     .filter(|text| !text.is_empty())
-                    .map(|text| self.wrap_text(&text, &font, available).len())
+                    .map(|text| self.wrap_text(&text, &font, available, &stops).len())
                     .unwrap_or(1)
             } else {
                 1
@@ -2593,6 +2669,61 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Width of a line where a \t advances the pen to the next tab stop
+    /// instead of taking a glyph width.  Used for the fit test, wrapping and
+    /// alignment so the geometry matches [Self::tab_segments].
+    fn line_advance(&self, text: &str, font: &XfaFont, stops: &TabStops) -> f64 {
+        if !text.contains('\t') {
+            return self.measure.width(text, font);
+        }
+        let mut pen = 0.0;
+        let mut start = 0;
+        for (index, ch) in text.char_indices() {
+            if ch != '\t' {
+                continue;
+            }
+            if index > start {
+                pen += self.measure.width(&text[start..index], font);
+            }
+            pen += stops.advance(pen);
+            start = index + 1;
+        }
+        if start < text.len() {
+            pen += self.measure.width(&text[start..], font);
+        }
+        pen
+    }
+
+    /// Split a line into the segments between its tabs, each with its dx from
+    /// the line origin.  A tab jump is `stops.advance` from the pen after the
+    /// preceding segment; empty segments (a leading or doubled tab) are dropped
+    /// but still move the pen.
+    fn tab_segments<'t>(
+        &self,
+        text: &'t str,
+        font: &XfaFont,
+        stops: &TabStops,
+    ) -> Vec<(f64, &'t str)> {
+        let mut segments = Vec::new();
+        let mut pen = 0.0;
+        let mut start = 0;
+        for (index, ch) in text.char_indices() {
+            if ch != '\t' {
+                continue;
+            }
+            if index > start {
+                segments.push((pen, &text[start..index]));
+                pen += self.measure.width(&text[start..index], font);
+            }
+            pen += stops.advance(pen);
+            start = index + 1;
+        }
+        if start < text.len() {
+            segments.push((pen, &text[start..]));
+        }
+        segments
+    }
+
     fn text_run(
         &mut self,
         meta: TextMeta<'_>,
@@ -2623,12 +2754,20 @@ impl<'a> Builder<'a> {
             .and_then(|p| measure_attr(p, "textIndent"))
             .unwrap_or(0.0);
         let available = (rect.w - margin_left - margin_right).max(0.0);
-        let width = self.measure.width(text, font).min(available);
-        let align = match align {
-            "center" => XfaTextAlign::Center,
-            "right" => XfaTextAlign::Right,
-            "justify" => XfaTextAlign::Left,
-            _ => XfaTextAlign::Left,
+        let stops = para_tab_stops(para);
+        let has_tabs = text.contains('\t');
+        let width = self.line_advance(text, font, &stops).min(available);
+        // A line with tabs is left-aligned: its tab stops are measured from the
+        // line origin, so centring or right-aligning it would move the stops.
+        let align = if has_tabs {
+            XfaTextAlign::Left
+        } else {
+            match align {
+                "center" => XfaTextAlign::Center,
+                "right" => XfaTextAlign::Right,
+                "justify" => XfaTextAlign::Left,
+                _ => XfaTextAlign::Left,
+            }
         };
         let origin_x = rect.x
             + margin_left
@@ -2660,6 +2799,14 @@ impl<'a> Builder<'a> {
             },
             line_height,
             word_spacing: 0.0,
+            tabs: if has_tabs {
+                self.tab_segments(text, font, &stops)
+                    .into_iter()
+                    .map(|(dx, segment)| (dx, segment.to_string()))
+                    .collect()
+            } else {
+                Vec::new()
+            },
         }
     }
 
@@ -2698,13 +2845,15 @@ impl<'a> Builder<'a> {
             .and_then(|p| measure_attr(p, "marginRight"))
             .unwrap_or(0.0);
         let available = (rect.w - margin_left - margin_right).max(0.0);
+        let stops = para_tab_stops(para);
         // pdfium lets a line exceed the box by 0.2 em before breaking
         // (CFGAS_Break::IsGreaterThanLineWidth adds SetLineBreakTolerance;
         // cxfa_textlayout.cpp:233 sets it to font size * 0.2 for static text,
         // cxfa_node.cpp:3498 for a field's text out).
         let tolerance = font.size * LINE_BREAK_TOLERANCE;
         if !wrap
-            || (!text.contains('\n') && self.measure.width(text, font) <= available + tolerance)
+            || (!text.contains('\n')
+                && self.line_advance(text, font, &stops) <= available + tolerance)
         {
             if clip && font.size > rect.h + 1e-6 {
                 return Vec::new();
@@ -2725,7 +2874,7 @@ impl<'a> Builder<'a> {
         let indent = para
             .and_then(|p| measure_attr(p, "textIndent"))
             .unwrap_or(0.0);
-        let lines = self.wrap_text(text, font, available);
+        let lines = self.wrap_text(text, font, available, &stops);
         let line_height = para_line_height(font, para);
         let block_height = font.size;
         let count = lines.len();
@@ -2743,6 +2892,10 @@ impl<'a> Builder<'a> {
         };
         let mut runs = Vec::with_capacity(count);
         for (index, line) in lines.into_iter().enumerate() {
+            // A tab line is left-aligned and never justified: its stops are
+            // relative to the line origin, and stretching would move them.
+            let has_tabs = line.contains('\t');
+            let line_align = if has_tabs { XfaTextAlign::Left } else { align };
             let line_top = top + index as f64 * line_height;
             // A fixed-h box clips: a line whose block falls past the box is
             // dropped instead of growing the box (the sibling cursor already
@@ -2750,14 +2903,14 @@ impl<'a> Builder<'a> {
             if clip && line_top + block_height > rect.y + rect.h + 1e-6 {
                 continue;
             }
-            let measured = self.measure.width(&line, font);
+            let measured = self.line_advance(&line, font, &stops);
             let width = measured.min(available);
             // A justified paragraph stretches every line but the last to the
             // box width by widening the inter-word spaces; the last line keeps
             // the paragraph's ordinary (left) alignment.  The first line also
             // loses its `textIndent` width.  A line with no space (CJK) is not
             // stretched: word spacing only exists between words.
-            let word_spacing = if justify && index + 1 < count {
+            let word_spacing = if justify && !has_tabs && index + 1 < count {
                 let spaces = line.matches(' ').count();
                 let line_available = available - if index == 0 { indent } else { 0.0 };
                 if spaces > 0 {
@@ -2771,11 +2924,19 @@ impl<'a> Builder<'a> {
             let origin_x = rect.x
                 + margin_left
                 + if index == 0 { indent } else { 0.0 }
-                + match align {
+                + match line_align {
                     XfaTextAlign::Left => 0.0,
                     XfaTextAlign::Center => (available - width) / 2.0,
                     XfaTextAlign::Right => available - width,
                 };
+            let tabs: Vec<(f64, String)> = if has_tabs {
+                self.tab_segments(&line, font, &stops)
+                    .into_iter()
+                    .map(|(dx, segment)| (dx, segment.to_string()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let baseline_top = line_top + font.size * ASCENT_FACTOR;
             let text_rect = Tr {
                 x: rect.x,
@@ -2790,7 +2951,7 @@ impl<'a> Builder<'a> {
                 origin_x,
                 baseline: self.page_height - baseline_top,
                 font: font.clone(),
-                align,
+                align: line_align,
                 valign: match valign {
                     "middle" => XfaVerticalAlign::Middle,
                     "bottom" => XfaVerticalAlign::Bottom,
@@ -2798,6 +2959,7 @@ impl<'a> Builder<'a> {
                 },
                 line_height,
                 word_spacing,
+                tabs,
             });
         }
         runs
@@ -2807,10 +2969,16 @@ impl<'a> Builder<'a> {
     /// newlines are hard breaks; Chinese/Japanese/Korean characters may break
     /// anywhere (each is measured on its own); other scripts break on spaces,
     /// with a single over-long word split per character.
-    fn wrap_text(&self, text: &str, font: &XfaFont, available: f64) -> Vec<String> {
+    fn wrap_text(
+        &self,
+        text: &str,
+        font: &XfaFont,
+        available: f64,
+        stops: &TabStops,
+    ) -> Vec<String> {
         let mut lines = Vec::new();
         for paragraph in text.split('\n') {
-            self.wrap_paragraph(paragraph, font, available, &mut lines);
+            self.wrap_paragraph(paragraph, font, available, stops, &mut lines);
         }
         if lines.is_empty() {
             lines.push(String::new());
@@ -2823,6 +2991,7 @@ impl<'a> Builder<'a> {
         paragraph: &str,
         font: &XfaFont,
         available: f64,
+        stops: &TabStops,
         lines: &mut Vec<String>,
     ) {
         // pdfium only breaks once the line is wider than the box plus its
@@ -2832,7 +3001,7 @@ impl<'a> Builder<'a> {
         let limit = available + font.size * LINE_BREAK_TOLERANCE;
         // Without a usable width every break would produce a one-character
         // column, so keep the paragraph on one line instead.
-        if available <= 0.0 || self.measure.width(paragraph, font) <= limit {
+        if available <= 0.0 || self.line_advance(paragraph, font, stops) <= limit {
             lines.push(paragraph.to_string());
             return;
         }
@@ -2854,7 +3023,13 @@ impl<'a> Builder<'a> {
             };
             let token: String = chars[index..end].iter().collect();
             index = end;
-            let token_width = self.measure.width(&token, font);
+            // A tab is a single whitespace token that jumps to the next stop
+            // from the current pen rather than taking a glyph width.
+            let token_width = if token == "\t" {
+                stops.advance(line_width)
+            } else {
+                self.measure.width(&token, font)
+            };
             if token.chars().all(char::is_whitespace) {
                 if !line.is_empty() {
                     line.push_str(&token);
@@ -5443,6 +5618,113 @@ mod tests {
         let first = text_top(&page, "Wrap");
         let after = text_top(&page, "After");
         assert!((first - after - 50.0).abs() < 0.01);
+    }
+
+    /// A single-line draw with an explicit font size, paragraph and text.
+    fn tabbed_draw(name: &str, size: &str, para: &str, text: &str) -> String {
+        format!(
+            r#"<draw name="{name}" w="300pt">
+                 <font size="{size}"/>
+                 <margin topInset="4pt" bottomInset="4pt"/>
+                 {para}
+                 <value><text>{text}</text></value>
+               </draw>"#
+        )
+    }
+
+    #[test]
+    fn tab_jumps_to_the_next_default_stop() {
+        // 20pt under ApproxMeasure: "A" is 10pt.  A tab from x=0 must reach the
+        // 0.5in (36pt) stop, not advance by a space width (so B does not start
+        // at 10pt).
+        let body = tabbed_draw("Tab", "20pt", "", "A\tB");
+        let page = layout(&form(&page_template(&body))).unwrap();
+        let run = text_item(&page, "Tab");
+        assert_eq!(run.tabs.len(), 2, "{run:?}");
+        assert_eq!(run.tabs[0].1, "A");
+        assert_eq!(run.tabs[1].1, "B");
+        assert!((run.tabs[0].0 - 0.0).abs() < 1e-9);
+        assert!(
+            (run.tabs[1].0 - 36.0).abs() < 1e-9,
+            "B dx {:?} is not the 36pt stop",
+            run.tabs
+        );
+        // The second segment's absolute origin is the line origin plus the stop.
+        let origin = run.origin_x;
+        assert!((origin - 18.0).abs() < 1e-9, "line origin {origin}");
+        assert!((origin + run.tabs[1].0 - 54.0).abs() < 1e-9);
+        // A tab line carries no word spacing and stays left aligned.
+        assert_eq!(run.word_spacing, 0.0);
+        assert_eq!(run.align, XfaTextAlign::Left);
+    }
+
+    #[test]
+    fn two_tabs_advance_two_stops() {
+        // "A" is 10pt, so the first tab reaches 36 and the second must move on
+        // to 72 (a stop at the pen is passed, not reused).
+        let body = tabbed_draw("Tab", "20pt", "", "A\t\tB");
+        let page = layout(&form(&page_template(&body))).unwrap();
+        let run = text_item(&page, "Tab");
+        assert_eq!(run.tabs.len(), 2, "{run:?}");
+        assert!((run.tabs[1].0 - 72.0).abs() < 1e-9, "{:?}", run.tabs);
+    }
+
+    #[test]
+    fn tab_after_a_wide_segment_uses_the_next_stop() {
+        // Seven chars at 20pt are 70pt wide: past the 36pt stop but before 72,
+        // so B lands on 72 rather than at 70.
+        let body = tabbed_draw("Tab", "20pt", "", "ABCDEFG\tB");
+        let page = layout(&form(&page_template(&body))).unwrap();
+        let run = text_item(&page, "Tab");
+        assert_eq!(run.tabs.len(), 2, "{run:?}");
+        assert!((run.tabs[1].0 - 72.0).abs() < 1e-9, "{:?}", run.tabs);
+    }
+
+    #[test]
+    fn explicit_tab_stops_override_the_default_interval() {
+        // pdf.js reads tabStops as alignment/measurement pairs; the first stop
+        // past the 10pt "A" is 50pt, not the default 36pt.
+        let body = tabbed_draw(
+            "Tab",
+            "20pt",
+            r#"<para tabStops="left 50pt right 100pt"/>"#,
+            "A\tB",
+        );
+        let page = layout(&form(&page_template(&body))).unwrap();
+        let run = text_item(&page, "Tab");
+        assert!((run.tabs[1].0 - 50.0).abs() < 1e-9, "{:?}", run.tabs);
+    }
+
+    #[test]
+    fn tab_default_attribute_sets_the_interval() {
+        let body = tabbed_draw("Tab", "20pt", r#"<para tabDefault="24pt"/>"#, "A\tB");
+        let page = layout(&form(&page_template(&body))).unwrap();
+        let run = text_item(&page, "Tab");
+        assert!((run.tabs[1].0 - 24.0).abs() < 1e-9, "{:?}", run.tabs);
+    }
+
+    #[test]
+    fn wrapped_line_with_a_tab_keeps_stops_per_line() {
+        // A hard newline forces the wrap path; each display line measures its
+        // own tab stop from its own origin.
+        let body = tabbed_draw("Tab", "20pt", "", "A\tB\nC\tD");
+        let page = layout(&form(&page_template(&body))).unwrap();
+        let runs = name_runs(&page, "Tab");
+        assert_eq!(runs.len(), 2, "{runs:?}");
+        for run in &runs {
+            assert_eq!(run.tabs.len(), 2, "{run:?}");
+            assert!((run.tabs[1].0 - 36.0).abs() < 1e-9, "{:?}", run.tabs);
+        }
+        assert_eq!(runs[0].tabs[1].1, "B");
+        assert_eq!(runs[1].tabs[1].1, "D");
+    }
+
+    #[test]
+    fn text_without_tabs_has_no_segments() {
+        let body = tabbed_draw("Plain", "10pt", "", "hello world");
+        let page = layout(&form(&page_template(&body))).unwrap();
+        let run = text_item(&page, "Plain");
+        assert!(run.tabs.is_empty(), "{run:?}");
     }
 
     #[test]
