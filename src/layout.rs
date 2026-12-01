@@ -156,6 +156,10 @@ pub struct XfaTextRun {
     /// and the writer draw each segment at `origin_x + dx`.  Tab lines are
     /// laid out left-aligned and are never justified.
     pub tabs: Vec<(f64, String)>,
+    /// A fixed-h static leaf whose line runs past its box clips the paint to
+    /// `rect`; every auto-height leaf and every fitted line leaves this false
+    /// so their painter/writer bytes stay unchanged.
+    pub clip: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2828,7 +2832,7 @@ impl<'a> Builder<'a> {
                         &font,
                         para,
                         leaf_text_wraps(node, self.wrap_fixed),
-                        self.wrap_fixed && static_fixed_height(node),
+                        static_fixed_height(node),
                     );
                     self.push_text_items(&name, &ui, None, runs);
                 }
@@ -3106,6 +3110,7 @@ impl<'a> Builder<'a> {
         rect: Tr,
         font: &XfaFont,
         para: Option<&El>,
+        clip: bool,
     ) -> XfaTextRun {
         let TextMeta {
             role,
@@ -3131,7 +3136,8 @@ impl<'a> Builder<'a> {
         let available = (rect.w - margin_left - margin_right).max(0.0);
         let stops = para_tab_stops(para);
         let has_tabs = text.contains('\t');
-        let width = self.line_advance(text, font, &stops).min(available);
+        let measured = self.line_advance(text, font, &stops);
+        let width = measured.min(available);
         // A line with tabs is left-aligned: its tab stops are measured from the
         // line origin, so centring or right-aligning it would move the stops.
         let align = if has_tabs {
@@ -3152,6 +3158,12 @@ impl<'a> Builder<'a> {
                 XfaTextAlign::Center => (available - width) / 2.0,
                 XfaTextAlign::Right => available - width,
             };
+        // A fixed-h static leaf clips what its line paints past the box edge.
+        // The 0.2 em line-break tolerance is kept: pdfium lets a line exceed
+        // the box by that much without breaking, so those runs stay unclipped.
+        let clipped = clip
+            && origin_x + measured
+                > rect.x + available + font.size * LINE_BREAK_TOLERANCE + 1e-6;
         let baseline_top = top + font.size * ASCENT_FACTOR;
         let text_rect = Tr {
             x: rect.x,
@@ -3182,6 +3194,7 @@ impl<'a> Builder<'a> {
             } else {
                 Vec::new()
             },
+            clip: clipped,
         }
     }
 
@@ -3244,6 +3257,7 @@ impl<'a> Builder<'a> {
                 rect,
                 font,
                 para,
+                clip,
             )];
         }
 
@@ -3306,6 +3320,10 @@ impl<'a> Builder<'a> {
                     XfaTextAlign::Center => (available - width) / 2.0,
                     XfaTextAlign::Right => available - width,
                 };
+            // Clip each wrapped line to its own box, not to the leaf's first
+            // line: a tab segment or an unbreakable wide glyph can still put
+            // ink past this line's right edge.
+            let clipped = clip && origin_x + measured > rect.x + available + tolerance + 1e-6;
             let tabs: Vec<(f64, String)> = if has_tabs {
                 self.tab_segments(&line, font, &stops)
                     .into_iter()
@@ -3337,6 +3355,7 @@ impl<'a> Builder<'a> {
                 line_height,
                 word_spacing,
                 tabs,
+                clip: clipped,
             });
         }
         runs
@@ -3771,6 +3790,7 @@ impl<'a> Builder<'a> {
                 row.deflate(2.0, text_top, 2.0, 2.0),
                 &row_font,
                 node.child("para"),
+                false,
             );
             self.items.push(XfaItem {
                 kind: XfaItemKind::Text,
@@ -6508,6 +6528,61 @@ mod tests {
         let page = layout_page_with_options(&form, 1, 1, &ApproxMeasure, false, true, true).unwrap();
         let runs = name_runs(&page, "One");
         assert_eq!(runs.len(), 1, "{runs:?}");
+    }
+
+    #[test]
+    fn fixed_h_overflowing_token_is_marked_for_clipping() {
+        // A 100pt draw with an explicit h and one unbreakable ~240pt token:
+        // with wrap_fixed off the line stays whole and must clip at the box.
+        let body = r#"<draw name="Wide" x="20pt" y="20pt" w="100pt" h="40pt">
+             <font size="12pt"/>
+             <value><text>WIDEUNBREAKABLETOKENWIDEUNBREAKABLETOKEN</text></value>
+           </draw>"#;
+        let page = layout(&form(&page_template(body))).unwrap();
+        let runs = name_runs(&page, "Wide");
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        assert!(runs[0].clip, "{:?}", runs[0]);
+        assert!(
+            (runs[0].rect.width() - 100.0).abs() < 1e-6,
+            "{:?}",
+            runs[0].rect
+        );
+    }
+
+    #[test]
+    fn fitted_and_auto_height_runs_are_not_clipped() {
+        let body = r#"<draw name="Fitted" x="20pt" y="20pt" w="100pt" h="40pt">
+             <font size="12pt"/>
+             <value><text>Short</text></value>
+           </draw>
+           <draw name="Auto" x="20pt" y="80pt" w="100pt">
+             <font size="12pt"/>
+             <value><text>WIDEUNBREAKABLETOKENWIDEUNBREAKABLETOKEN</text></value>
+           </draw>"#;
+        let page = layout(&form(&page_template(body))).unwrap();
+        assert_eq!(name_runs(&page, "Fitted").len(), 1);
+        assert!(!name_runs(&page, "Fitted")[0].clip);
+        let auto = name_runs(&page, "Auto");
+        assert!(auto.len() > 1, "{auto:?}");
+        assert!(auto.iter().all(|run| !run.clip), "{auto:?}");
+    }
+
+    #[test]
+    fn each_wrapped_line_carries_its_own_clip_flag() {
+        // A 1pt box with 10pt CJK characters: every line is one 5pt glyph, so
+        // each line overflows its own box and is clipped independently.
+        let body = r#"<draw name="Cjk" x="20pt" y="20pt" w="1pt" h="100pt">
+             <font size="10pt"/>
+             <value><text>中文文字测试</text></value>
+           </draw>"#;
+        let form = form(&page_template(body));
+        let page =
+            layout_page_with_options(&form, 1, 1, &ApproxMeasure, false, true, true).unwrap();
+        let runs = name_runs(&page, "Cjk");
+        assert_eq!(runs.len(), 6, "{runs:?}");
+        assert!(runs.iter().all(|run| run.clip), "{runs:?}");
+        let tops: Vec<f64> = runs.iter().map(|run| run.rect.top).collect();
+        assert!(tops.windows(2).all(|pair| (pair[0] - pair[1] - 12.0).abs() < 0.01));
     }
 
     #[test]
