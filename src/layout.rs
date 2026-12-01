@@ -88,6 +88,47 @@ pub struct XfaBarcode {
     pub module_height: Option<f64>,
 }
 
+/// Symbology of an [XfaBarcode], normalised from the raw XFA `type` name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XfaBarcodeKind {
+    QrCode,
+    Pdf417,
+    /// Data Matrix, ECC 200.
+    DataMatrix,
+    /// Code 128, Code Set B.
+    Code128,
+    /// A type no painter implements yet.
+    Other,
+}
+
+impl XfaBarcodeKind {
+    /// pdfium looks the XFA `type` string up by its lowercase hash
+    /// (FX_HashCode_GetLoweredW, xfa/fxfa/cxfa_ffbarcode.cpp:129-137), so the
+    /// match is case-insensitive.  `"code128"` and `"code128B"` both select
+    /// a Code Set B writer (fxbarcode/cfx_barcode.cpp:35-39); `"code128C"`
+    /// is a different code set and stays unimplemented.
+    pub fn from_name(name: &str) -> Self {
+        if name.eq_ignore_ascii_case("QRCode") {
+            Self::QrCode
+        } else if name.eq_ignore_ascii_case("pdf417") {
+            Self::Pdf417
+        } else if name.eq_ignore_ascii_case("dataMatrix") {
+            Self::DataMatrix
+        } else if name.eq_ignore_ascii_case("code128") || name.eq_ignore_ascii_case("code128B") {
+            Self::Code128
+        } else {
+            Self::Other
+        }
+    }
+}
+
+impl XfaBarcode {
+    /// The symbology this spec asks the painter to encode.
+    pub fn symbology(&self) -> XfaBarcodeKind {
+        XfaBarcodeKind::from_name(&self.kind)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum XfaTextAlign {
     Left,
@@ -2853,43 +2894,43 @@ impl<'a> Builder<'a> {
             let error_correction = spec
                 .and_then(|b| b.attr("errorCorrectionLevel"))
                 .and_then(|level| level.trim().parse::<i32>().ok());
-            let is_qr = kind.eq_ignore_ascii_case("QRCode");
-            let is_pdf417 = kind.eq_ignore_ascii_case("pdf417");
-            // pdfium maps the exact XFA type string "dataMatrix" to
-            // BC_TYPE::kDataMatrix (cxfa_ffbarcode.cpp:51).
-            let is_data_matrix = kind.eq_ignore_ascii_case("dataMatrix");
-            if !is_qr && !is_pdf417 && !is_data_matrix {
-                self.warn(format!(
-                    "{name}: barcode type {kind:?} is not implemented; marker emitted"
-                ));
-            } else if is_qr {
-                if value.is_empty() {
-                    self.warn(format!("{name}: QRCode barcode has no value"));
-                }
-                if let Some(level) = error_correction {
-                    if !(0..=3).contains(&level) {
-                        self.warn(format!(
-                            "{name}: QRCode errorCorrectionLevel {level} is not 0..3; using M"
-                        ));
+            match XfaBarcodeKind::from_name(&kind) {
+                XfaBarcodeKind::QrCode => {
+                    if value.is_empty() {
+                        self.warn(format!("{name}: QRCode barcode has no value"));
+                    }
+                    if let Some(level) = error_correction {
+                        if !(0..=3).contains(&level) {
+                            self.warn(format!(
+                                "{name}: QRCode errorCorrectionLevel {level} is not 0..3; using M"
+                            ));
+                        }
                     }
                 }
-            } else if is_pdf417 {
-                if value.is_empty() {
-                    self.warn(format!("{name}: pdf417 barcode has no value"));
-                }
-                // PDF417 accepts 0..8, unlike QR's 0..3.
-                if let Some(level) = error_correction {
-                    if !(0..=8).contains(&level) {
-                        self.warn(format!(
-                            "{name}: pdf417 errorCorrectionLevel {level} is not 0..8; using M"
-                        ));
+                XfaBarcodeKind::Pdf417 => {
+                    if value.is_empty() {
+                        self.warn(format!("{name}: pdf417 barcode has no value"));
+                    }
+                    // PDF417 accepts 0..8, unlike QR's 0..3.
+                    if let Some(level) = error_correction {
+                        if !(0..=8).contains(&level) {
+                            self.warn(format!(
+                                "{name}: pdf417 errorCorrectionLevel {level} is not 0..8; using M"
+                            ));
+                        }
                     }
                 }
-            } else {
                 // Data Matrix ECC 200 fixes the error-correction level from
-                // the symbol size, so XFA's errorCorrectionLevel is ignored
-                // (iso/iec 16022).  An empty value is reported by the painter
-                // because that is where the encoder is invoked.
+                // the symbol size (iso/iec 16022), and Code 128 has no
+                // error-correction level at all (iso/iec 15417), so XFA's
+                // errorCorrectionLevel is ignored for both.  Their empty
+                // values are reported by the painter, where the encoder runs.
+                XfaBarcodeKind::DataMatrix | XfaBarcodeKind::Code128 => {}
+                XfaBarcodeKind::Other => {
+                    self.warn(format!(
+                        "{name}: barcode type {kind:?} is not implemented; marker emitted"
+                    ));
+                }
             }
             let item = XfaItem {
                 kind: XfaItemKind::Barcode,
@@ -6761,6 +6802,52 @@ mod tests {
         assert!(!page.warnings.iter().any(|warning| {
             warning.contains("not implemented") || warning.contains("errorCorrectionLevel")
         }), "warnings: {:?}", page.warnings);
+    }
+
+    #[test]
+    fn code128_is_supported_and_ignores_the_level() {
+        let template = page_template(
+            r#"<field name="C128" x="20mm" y="20mm" w="80mm" h="20mm">
+                 <ui><barcode type="code128" errorCorrectionLevel="9"/></ui>
+                 <value><text>123456</text></value>
+               </field>"#,
+        );
+        let page = layout(&form(&template)).unwrap();
+        let spec = page
+            .items
+            .iter()
+            .find_map(|item| item.barcode.as_ref())
+            .expect("barcode spec");
+        assert_eq!(spec.kind, "code128");
+        assert_eq!(spec.symbology(), XfaBarcodeKind::Code128);
+        assert_eq!(spec.value, "123456");
+        // Code 128 has no error-correction level, so the attribute is not
+        // read: no range warning, and the type is no longer a marker.
+        assert!(!page.warnings.iter().any(|warning| {
+            warning.contains("not implemented") || warning.contains("errorCorrectionLevel")
+        }), "warnings: {:?}", page.warnings);
+    }
+
+    #[test]
+    fn barcode_type_names_match_case_insensitively() {
+        // pdfium lowercases the type name before its table lookup
+        // (cxfa_ffbarcode.cpp:129-137).
+        for name in ["Code128", "CODE128", "code128B", "Code128B"] {
+            assert_eq!(
+                XfaBarcodeKind::from_name(name),
+                XfaBarcodeKind::Code128,
+                "{name}"
+            );
+        }
+        // Code Set C is a different encoding and stays unimplemented.
+        assert_eq!(XfaBarcodeKind::from_name("code128C"), XfaBarcodeKind::Other);
+        assert_eq!(XfaBarcodeKind::from_name("code39"), XfaBarcodeKind::Other);
+        assert_eq!(XfaBarcodeKind::from_name("QRCode"), XfaBarcodeKind::QrCode);
+        assert_eq!(XfaBarcodeKind::from_name("pdf417"), XfaBarcodeKind::Pdf417);
+        assert_eq!(
+            XfaBarcodeKind::from_name("dataMatrix"),
+            XfaBarcodeKind::DataMatrix
+        );
     }
 
     #[test]
