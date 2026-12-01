@@ -548,7 +548,7 @@ pub fn layout_pages_with_options(
 }
 
 fn new_builder<'a>(
-    form: &XfaForm,
+    form: &'a XfaForm,
     locale_set: Option<El>,
     measure: &'a dyn TextMeasure,
     bind_datasets: bool,
@@ -562,6 +562,8 @@ fn new_builder<'a>(
         warnings: Vec::new(),
         page_area: String::new(),
         measure,
+        form,
+        form_images: None,
         locale_set,
         default_locale: String::new(),
         datasets: if bind_datasets {
@@ -708,6 +710,28 @@ fn parse_xml(xml: &str) -> Result<El, XfaError> {
         }
     }
     root.ok_or_else(|| XfaError::Malformed("empty template packet".to_string()))
+}
+
+/// Collects every `<value><image>` in a form packet, keyed by the element
+/// path below `<form>` (e.g. `form1.photo`).  The first `<image>` child of a
+/// `<value>` is the one pdfium's `GetImageIfExists()` would read
+/// (cxfa_node.cpp:3316-3319); later siblings are ignored.  Walking element
+/// names rather than `name` attributes matches how XFA form packets mirror
+/// the template's SOM hierarchy.
+fn collect_form_images(el: &El, path: &mut Vec<String>, out: &mut Vec<FormImage>) {
+    for child in &el.children {
+        if child.name == "value" {
+            if let Some(image) = child.child("image") {
+                out.push(FormImage {
+                    path: path.join("."),
+                    image: image.clone(),
+                });
+            }
+        }
+        path.push(child.name.clone());
+        collect_form_images(child, path, out);
+        path.pop();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -984,6 +1008,15 @@ struct TextMeta<'a> {
     valign: &'a str,
 }
 
+/// One `<value><image>` found in the form packet.  The `path` is the chain
+/// of element names below `<form>` (e.g. `form1.photo`), so a template field
+/// can claim it by name — the same rule `dataset_value` uses for text.
+#[derive(Clone, Debug)]
+struct FormImage {
+    path: String,
+    image: El,
+}
+
 struct Builder<'a> {
     page_width: f64,
     page_height: f64,
@@ -991,6 +1024,13 @@ struct Builder<'a> {
     warnings: Vec<String>,
     page_area: String,
     measure: &'a dyn TextMeasure,
+    /// The form that owns the packets.  Kept so the form packet is only
+    /// parsed when a template field actually carries an image (see
+    /// [`Self::ensure_form_images`]).
+    form: &'a XfaForm,
+    /// Lazily parsed form-packet image overrides: `None` means the packet
+    /// has not been read yet, `Some` is the (possibly empty) entry list.
+    form_images: Option<Vec<FormImage>>,
     /// Parsed localeSet packet, used for the display picture of date/time
     /// values (CXFA_Node::GetPictureContent, cxfa_node.cpp:5041).
     locale_set: Option<El>,
@@ -3657,16 +3697,76 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// Reads the template packet's `<value><image>` and decodes its inline
+    /// Reads an image value for a template field/draw and decodes its inline
     /// content.  pdfium's XFA_LoadImageData (cxfa_node.cpp:474-517) accepts
     /// href/usehref or inline content with a transfer encoding; the layout
     /// only decodes inline base64 (default) and stores href for an optional
     /// provider.  Every `aspect` mode is carried; the shared
     /// [crate::image::image_placement] geometry turns it into a rectangle, so
     /// an unknown value is the only one that skips the image.
+    ///
+    /// A form packet `<value><image>` with a matching field name wins over
+    /// the template placeholder.  pdfium's `CXFA_ImageLayoutData::LoadImageData`
+    /// reads the *form* node's value (`GetFormValueIfExists`,
+    /// cxfa_node.cpp:891-906) and only `ResetData` falls back to the template
+    /// default (cxfa_node.cpp:3246-3257).  The form packet is parsed lazily
+    /// (only when an image field is laid out) and a bad form image warns and
+    /// falls back to the template.
     fn image_value(&mut self, node: &El) -> Option<XfaImage> {
         let name = node.attr("name").unwrap_or("");
-        let image = node.child("value")?.child("image")?;
+        // The template image carries the geometry defaults (aspect and the
+        // containing para's alignment); a form image may override both.
+        let template = node.child("value")?.child("image")?;
+        let para = node.child("para");
+        self.ensure_form_images();
+        if let Some(form) = self.find_form_image(name).cloned() {
+            if let Some(image) = self.build_image(name, &form, para) {
+                return Some(image);
+            }
+            self.warn(format!(
+                "{name}: form image could not be decoded; using template image"
+            ));
+        }
+        self.build_image(name, template, para)
+    }
+
+    /// Parses the form packet once, on the first image leaf.  A document
+    /// without any image field never reads the form packet at all.
+    fn ensure_form_images(&mut self) {
+        if self.form_images.is_some() {
+            return;
+        }
+        let entries = self
+            .form
+            .packet("form")
+            .and_then(|xml| parse_xml(xml).ok())
+            .map(|root| {
+                let mut out = Vec::new();
+                collect_form_images(&root, &mut Vec::new(), &mut out);
+                out
+            })
+            .unwrap_or_default();
+        self.form_images = Some(entries);
+    }
+
+    /// Exact path first, then the shortest suffix path, mirroring
+    /// [`Self::dataset_value`]'s name matching.
+    fn find_form_image(&self, name: &str) -> Option<&El> {
+        let name = name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        let entries = self.form_images.as_ref()?;
+        let suffix = format!(".{name}");
+        entries
+            .iter()
+            .find(|entry| entry.path == name || entry.path.ends_with(&suffix))
+            .map(|entry| &entry.image)
+    }
+
+    /// Builds one XfaImage from a `<image>` element (template or form),
+    /// reusing the existing base64 filter, href handling and format detect.
+    fn build_image(&mut self, name: &str, image: &El, para: Option<&El>) -> Option<XfaImage> {
         let aspect = match image.attr("aspect") {
             None => XfaImageAspect::Fit,
             Some(value) => match value.to_ascii_lowercase().as_str() {
@@ -3686,7 +3786,6 @@ impl<'a> Builder<'a> {
         // XFA 3.3 puts alignment on the containing draw/field's <para>; some
         // producers also write it on <image>.  Prefer the image attribute so
         // an explicit anchor wins, and warn (defaulting) on an unknown name.
-        let para = node.child("para");
         let h_align = match image
             .attr("hAlign")
             .or_else(|| para.and_then(|para| para.attr("hAlign")))
@@ -3736,7 +3835,9 @@ impl<'a> Builder<'a> {
         }
         let data = decode_base64(&image.all_text());
         if data.is_empty() {
-            self.warn(format!("{name}: image has no base64 payload; image skipped"));
+            self.warn(format!(
+                "{name}: image has no base64 payload; image skipped"
+            ));
             return None;
         }
         let format = image_format(&data);
@@ -7700,6 +7801,103 @@ mod tests {
         assert_eq!(
             image.source,
             XfaImageSource::Href("patient.png".to_string())
+        );
+    }
+
+    fn form_with_image_packet(template: &str, form_xml: &str) -> XfaForm {
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+        });
+        let acroform_id = document.add_object(dictionary! {
+            "Fields" => Vec::<Object>::new(),
+            "XFA" => Object::Array(vec![
+                Object::string_literal(b"template".to_vec()),
+                Object::Stream(Stream::new(dictionary! {}, template.as_bytes().to_vec())),
+                Object::string_literal(b"form".to_vec()),
+                Object::Stream(Stream::new(dictionary! {}, form_xml.as_bytes().to_vec())),
+            ]),
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+            "AcroForm" => Object::Reference(acroform_id),
+        });
+        document.trailer.set("Root", catalog_id);
+        XfaForm::from_document(&document).unwrap().unwrap()
+    }
+
+    fn image_form_packet(field: &str, encoding: &str, content: &str) -> String {
+        format!(
+            r#"<form xmlns="http://www.xfa.org/schema/xfa-form/2.6/">
+      <form1>
+        <{field}>
+          <value><image contentType="image/jpg" transferEncoding="{encoding}">{content}</image></value>
+        </{field}>
+      </form1>
+    </form>"#
+        )
+    }
+
+    fn item_bytes(page: &XfaLayoutPage) -> Vec<u8> {
+        match &page
+            .items
+            .iter()
+            .find_map(|item| item.image.as_ref())
+            .expect("image item")
+            .source
+        {
+            XfaImageSource::Inline(data) => data.as_slice().to_vec(),
+            other => panic!("expected inline bytes, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn form_image_overrides_the_template_placeholder() {
+        let template = image_template("fit", "base64", "aGVsbG8="); // "hello"
+        let form_xml = image_form_packet("ImageField1", "base64", "d29ybGQ="); // "world"
+        let page = layout(&form_with_image_packet(&template, &form_xml)).unwrap();
+        assert_eq!(item_bytes(&page), b"world");
+        let payload = page
+            .items
+            .iter()
+            .find_map(|item| item.image.as_ref())
+            .unwrap();
+        assert_eq!(payload.content_type, "image/jpg");
+        assert_eq!(payload.aspect, XfaImageAspect::Fit);
+        assert!(page.warnings.is_empty(), "{:?}", page.warnings);
+    }
+
+    #[test]
+    fn form_image_name_mismatch_falls_back_to_the_template() {
+        let template = image_template("fit", "base64", "aGVsbG8=");
+        let form_xml = image_form_packet("AnotherField", "base64", "d29ybGQ=");
+        let page = layout(&form_with_image_packet(&template, &form_xml)).unwrap();
+        assert_eq!(item_bytes(&page), b"hello");
+    }
+
+    #[test]
+    fn bad_form_image_warns_and_falls_back_to_the_template() {
+        let template = image_template("fit", "base64", "aGVsbG8=");
+        let form_xml = image_form_packet("ImageField1", "hex", "deadbeef");
+        let page = layout(&form_with_image_packet(&template, &form_xml)).unwrap();
+        assert_eq!(item_bytes(&page), b"hello");
+        assert!(
+            page.warnings
+                .iter()
+                .any(|warning| warning.contains("form image could not be decoded")),
+            "{:?}",
+            page.warnings
         );
     }
 }

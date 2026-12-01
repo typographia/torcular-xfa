@@ -40,12 +40,18 @@ pub const MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 
 /// Top-level XDP packet names (XFA 3.3 §4.2 plus the `data` alias seen in
 /// Acrobat-produced files).
+///
+/// `form` is included so a single XDP stream's runtime form packet is split
+/// out and reachable through [`XfaForm::packet`]; the layout reads its
+/// `<value><image>` to override a template's placeholder image (see
+/// `layout::image_value`).
 const PACKET_NAMES: &[&str] = &[
     "preamble",
     "config",
     "template",
     "datasets",
     "data",
+    "form",
     "localeSet",
     "connectionSet",
     "xdc",
@@ -1655,6 +1661,26 @@ mod tests {
                 value: "42".to_string()
             }]
         );
+    }
+
+    #[test]
+    fn splits_a_form_packet_from_a_single_xdp_stream() {
+        let xdp = r#"<?xml version="1.0" encoding="UTF-8"?>
+<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/">
+  <template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+    <subform name="form1"/>
+  </template>
+  <form xmlns="http://www.xfa.org/schema/xfa-form/2.6/">
+    <form1><photo><value><image contentType="image/jpeg">aGk=</image></value></photo></form1>
+  </form>
+</xdp:xdp>"#;
+        let document = xfa_document(packet_stream(xdp));
+        let form = XfaForm::from_document(&document).unwrap().unwrap();
+        assert_eq!(
+            form.packet_names().collect::<Vec<_>>(),
+            ["template", "form"]
+        );
+        assert!(form.packet("form").unwrap().contains("<photo>"));
     }
 
     #[test]
