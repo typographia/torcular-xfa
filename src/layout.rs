@@ -17,6 +17,8 @@
 //! exposes PDF user space (bottom-left, y up, points), so a painter can push
 //! the boxes straight into a display list.
 
+use std::sync::Arc;
+
 use quick_xml::events::Event;
 use quick_xml::reader::Reader;
 use quick_xml::XmlVersion;
@@ -86,6 +88,50 @@ pub struct XfaBarcode {
     /// `moduleWidth` / `moduleHeight` converted to points.
     pub module_width: Option<f64>,
     pub module_height: Option<f64>,
+}
+
+/// The template `<image aspect>` fit mode.  Only [XfaImageAspect::Fit] is
+/// painted by the first writer slice; the other modes are carried so a later
+/// painter can implement them without a layout change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XfaImageAspect {
+    Fit,
+    Height,
+    Width,
+    None,
+    Actual,
+}
+
+/// Where an XFA image's bytes come from.  The template packet carries either
+/// inline content (base64 by default) or an `href`/`usehref`; layout only
+/// decodes inline content and never fetches anything.
+#[derive(Clone, Debug, PartialEq)]
+pub enum XfaImageSource {
+    /// Bytes already decoded from the template's transfer encoding.
+    Inline(Arc<Vec<u8>>),
+    /// `href`/`usehref`: resolved at paint/write time by an optional image
+    /// provider (a named XFA image, a linked file, or an opt-in network
+    /// fetch).  Layout stores the reference and leaves resolution alone.
+    Href(String),
+}
+
+/// Container format inferred from the image's magic bytes, separate from the
+/// source so a provider can hand back bytes of any supported format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XfaImageFormat {
+    Jpeg,
+    Png,
+    Unknown,
+}
+
+/// One image carried by an [XfaItemKind::Image] item.
+#[derive(Clone, Debug, PartialEq)]
+pub struct XfaImage {
+    pub source: XfaImageSource,
+    pub format: XfaImageFormat,
+    /// Raw `contentType` attribute; empty when the template omits it.
+    pub content_type: String,
+    pub aspect: XfaImageAspect,
 }
 
 /// Symbology of an [XfaBarcode], normalised from the raw XFA `type` name.
@@ -217,6 +263,8 @@ pub struct XfaItem {
     pub text: Option<XfaTextRun>,
     /// Barcode spec for `XfaItemKind::Barcode`; `None` for every other item.
     pub barcode: Option<XfaBarcode>,
+    /// Image payload for `XfaItemKind::Image`; `None` for every other item.
+    pub image: Option<XfaImage>,
 }
 
 impl XfaItem {
@@ -232,6 +280,7 @@ impl XfaItem {
             bind: None,
             text: None,
             barcode: None,
+            image: None,
         }
     }
 }
@@ -2952,8 +3001,31 @@ impl<'a> Builder<'a> {
                     module_width: spec.and_then(|b| measure_attr(b, "moduleWidth")),
                     module_height: spec.and_then(|b| measure_attr(b, "moduleHeight")),
                 }),
+                image: None,
             };
             self.items.push(item);
+            return;
+        }
+
+        // A template <value><image> is carried for the painter/writer; it is
+        // not text, so it bypasses every value/caption path below.
+        if let Some(image) = self.image_value(node) {
+            self.items.push(XfaItem {
+                kind: XfaItemKind::Image,
+                name: name.clone(),
+                rect: to_pdf(content_box, self.page_height),
+                fill: None,
+                edge: None,
+                edge_thickness: 0.0,
+                ui: ui.clone(),
+                bind: node
+                    .child("bind")
+                    .and_then(|b| b.attr("match"))
+                    .map(str::to_string),
+                text: None,
+                barcode: None,
+                image: Some(image),
+            });
             return;
         }
 
@@ -3525,8 +3597,77 @@ impl<'a> Builder<'a> {
                 bind: bind.clone(),
                 text: Some(run),
                 barcode: None,
+                image: None,
             });
         }
+    }
+
+    /// Reads the template packet's `<value><image>` and decodes its inline
+    /// content.  pdfium's XFA_LoadImageData (cxfa_node.cpp:474-517) accepts
+    /// href/usehref or inline content with a transfer encoding; the layout
+    /// only decodes inline base64 (default) and stores href for an optional
+    /// provider.  Only `aspect="fit"` is emitted: the writer's first slice
+    /// scales the image to the frame, and the other modes warn and skip
+    /// rather than paint the wrong rectangle.
+    fn image_value(&mut self, node: &El) -> Option<XfaImage> {
+        let name = node.attr("name").unwrap_or("");
+        let image = node.child("value")?.child("image")?;
+        let aspect = match image.attr("aspect") {
+            None => XfaImageAspect::Fit,
+            Some(value) => match value.to_ascii_lowercase().as_str() {
+                "fit" => XfaImageAspect::Fit,
+                "height" => XfaImageAspect::Height,
+                "width" => XfaImageAspect::Width,
+                "none" => XfaImageAspect::None,
+                "actual" => XfaImageAspect::Actual,
+                other => {
+                    self.warn(format!(
+                        "{name}: image aspect \"{other}\" is not implemented; image skipped"
+                    ));
+                    return None;
+                }
+            },
+        };
+        if aspect != XfaImageAspect::Fit {
+            self.warn(format!(
+                "{name}: image aspect \"{}\" is not implemented; image skipped",
+                image.attr("aspect").unwrap_or("")
+            ));
+            return None;
+        }
+        let content_type = image.attr("contentType").unwrap_or("").to_string();
+        if let Some(href) = image
+            .attr("href")
+            .or_else(|| image.attr("usehref"))
+            .map(str::trim)
+            .filter(|href| !href.is_empty())
+        {
+            return Some(XfaImage {
+                source: XfaImageSource::Href(href.to_string()),
+                format: XfaImageFormat::Unknown,
+                content_type,
+                aspect,
+            });
+        }
+        let encoding = image.attr("transferEncoding").unwrap_or("base64");
+        if !encoding.eq_ignore_ascii_case("base64") {
+            self.warn(format!(
+                "{name}: image transferEncoding \"{encoding}\" is not base64; image skipped"
+            ));
+            return None;
+        }
+        let data = decode_base64(&image.all_text());
+        if data.is_empty() {
+            self.warn(format!("{name}: image has no base64 payload; image skipped"));
+            return None;
+        }
+        let format = image_format(&data);
+        Some(XfaImage {
+            source: XfaImageSource::Inline(Arc::new(data)),
+            format,
+            content_type,
+            aspect,
+        })
     }
 
     /// Value text as the widget displays it: date/time values use the
@@ -3847,6 +3988,7 @@ impl<'a> Builder<'a> {
                     .map(str::to_string),
                 text: Some(run),
                 barcode: None,
+                image: None,
             });
             top += line_height;
         }
@@ -4326,6 +4468,72 @@ fn font_from(font: Option<&El>) -> XfaFont {
         bold,
         italic,
         color,
+    }
+}
+
+/// Inverse base64 digit table, 255 for anything that is not a digit
+/// (XFA_Base64Decode's kInvBase64).
+fn base64_digit(byte: u8) -> u8 {
+    match byte {
+        b'A'..=b'Z' => byte - b'A',
+        b'a'..=b'z' => byte - b'a' + 26,
+        b'0'..=b'9' => byte - b'0' + 52,
+        b'+' => 62,
+        b'/' => 63,
+        _ => 255,
+    }
+}
+
+/// XFA base64 decoding: drop every byte that is not a base64 digit or '='
+/// (this also strips whitespace), then decode 4-byte limbs and stop at the
+/// first '=' in the first two positions.  This is a direct port of
+/// XFA_RemoveBase64Whitespace + XFA_Base64Decode (cxfa_node.cpp:396-446).
+fn decode_base64(text: &str) -> Vec<u8> {
+    let buffer: Vec<u8> = text
+        .bytes()
+        .filter(|byte| base64_digit(*byte) != 255 || *byte == b'=')
+        .collect();
+    let mut result = Vec::with_capacity(3 * (buffer.len() / 4));
+    for limb in buffer.chunks_exact(4) {
+        if limb.iter().any(|byte| *byte == b'=') {
+            if limb[0] == b'=' || limb[1] == b'=' {
+                break;
+            }
+            if limb[2] == b'=' {
+                let value = (u32::from(base64_digit(limb[0])) << 6)
+                    | u32::from(base64_digit(limb[1]));
+                result.push((value >> 4) as u8);
+            } else {
+                let value = (u32::from(base64_digit(limb[0])) << 12)
+                    | (u32::from(base64_digit(limb[1])) << 6)
+                    | u32::from(base64_digit(limb[2]));
+                result.push((value >> 10) as u8);
+                result.push((value >> 2) as u8);
+            }
+        } else {
+            let value = (u32::from(base64_digit(limb[0])) << 18)
+                | (u32::from(base64_digit(limb[1])) << 12)
+                | (u32::from(base64_digit(limb[2])) << 6)
+                | u32::from(base64_digit(limb[3]));
+            result.push((value >> 16) as u8);
+            result.push((value >> 8) as u8);
+            result.push(value as u8);
+        }
+    }
+    result
+}
+
+/// Container format by magic bytes; the template's contentType is only a
+/// hint (pdfium's XFA_GetImageType maps it, but the bytes decide what a
+/// writer can actually embed).  JPEG and PNG are the two a provider may
+/// return today.
+pub fn image_format(data: &[u8]) -> XfaImageFormat {
+    if data.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        XfaImageFormat::Jpeg
+    } else if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        XfaImageFormat::Png
+    } else {
+        XfaImageFormat::Unknown
     }
 }
 
@@ -7283,5 +7491,68 @@ mod tests {
         let texts = item_texts(&page2);
         assert!(texts.contains(&"Any"), "{texts:?}");
         assert!(!texts.contains(&"Body"), "{texts:?}");
+    }
+
+    fn image_template(aspect: &str, encoding: &str, content: &str) -> String {
+        format!(
+            r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+      <subform name="form1" layout="tb">
+        <pageSet>
+          <pageArea name="Page1"><contentArea x="18pt" y="18pt" w="576pt" h="756pt"/><medium short="612pt" long="792pt"/></pageArea>
+        </pageSet>
+        <subform w="576pt" h="756pt">
+          <field name="ImageField1" x="0pt" y="0pt" w="425pt" h="80pt">
+            <ui><imageEdit data="embed"/></ui>
+            <value><image contentType="image/jpg" aspect="{aspect}" transferEncoding="{encoding}">{content}</image></value>
+          </field>
+        </subform>
+      </subform>
+    </template>"#
+        )
+    }
+
+    #[test]
+    fn inline_base64_image_is_carried_as_a_fit_item() {
+        let page = layout(&form(&image_template("fit", "base64", "aGVsbG8="))).unwrap();
+        let image = page
+            .items
+            .iter()
+            .find(|item| item.kind == XfaItemKind::Image)
+            .expect("image item");
+        let payload = image.image.as_ref().expect("payload");
+        assert_eq!(payload.aspect, XfaImageAspect::Fit);
+        match &payload.source {
+            XfaImageSource::Inline(data) => assert_eq!(data.as_slice(), b"hello"),
+            other => panic!("expected inline bytes, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn non_fit_image_aspects_warn_and_are_skipped() {
+        let page = layout(&form(&image_template("height", "base64", "aGVsbG8="))).unwrap();
+        assert!(!page.items.iter().any(|item| item.kind == XfaItemKind::Image));
+        assert!(
+            page.warnings.iter().any(|warning| warning.contains("aspect")),
+            "{:?}",
+            page.warnings
+        );
+    }
+
+    #[test]
+    fn image_href_is_kept_for_a_provider_without_fetching() {
+        let template = image_template("fit", "base64", "").replace(
+            "<image contentType=\"image/jpg\" aspect=\"fit\" transferEncoding=\"base64\">",
+            "<image contentType=\"image/jpg\" aspect=\"fit\" href=\"patient.png\">",
+        );
+        let page = layout(&form(&template)).unwrap();
+        let image = page
+            .items
+            .iter()
+            .find_map(|item| item.image.as_ref())
+            .expect("image item");
+        assert_eq!(
+            image.source,
+            XfaImageSource::Href("patient.png".to_string())
+        );
     }
 }
