@@ -90,9 +90,9 @@ pub struct XfaBarcode {
     pub module_height: Option<f64>,
 }
 
-/// The template `<image aspect>` fit mode.  Only [XfaImageAspect::Fit] is
-/// painted by the first writer slice; the other modes are carried so a later
-/// painter can implement them without a layout change.
+/// The template `<image aspect>` fit mode, resolved by the shared
+/// [crate::image::image_placement] geometry so the painter and the writer
+/// scale every mode identically.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum XfaImageAspect {
     Fit,
@@ -100,6 +100,57 @@ pub enum XfaImageAspect {
     Width,
     None,
     Actual,
+}
+
+/// Horizontal anchor of an image inside its frame.  Read from the `hAlign`
+/// attribute of the `<image>` (when a producer puts it there) or from the
+/// containing draw/field's `<para hAlign>`; the XFA default is left.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum XfaHAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+/// Vertical anchor of an image inside its frame, from `vAlign` / `<para
+/// vAlign>`; the XFA default is top.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum XfaVAlign {
+    #[default]
+    Top,
+    Middle,
+    Bottom,
+}
+
+impl XfaHAlign {
+    /// Parses an XFA alignment name; `None` for a value no painter implements.
+    pub fn from_name(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("left") {
+            Some(Self::Left)
+        } else if name.eq_ignore_ascii_case("center") {
+            Some(Self::Center)
+        } else if name.eq_ignore_ascii_case("right") {
+            Some(Self::Right)
+        } else {
+            None
+        }
+    }
+}
+
+impl XfaVAlign {
+    /// Parses an XFA vertical alignment name; `None` for an unknown value.
+    pub fn from_name(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("top") {
+            Some(Self::Top)
+        } else if name.eq_ignore_ascii_case("middle") {
+            Some(Self::Middle)
+        } else if name.eq_ignore_ascii_case("bottom") {
+            Some(Self::Bottom)
+        } else {
+            None
+        }
+    }
 }
 
 /// Where an XFA image's bytes come from.  The template packet carries either
@@ -132,6 +183,10 @@ pub struct XfaImage {
     /// Raw `contentType` attribute; empty when the template omits it.
     pub content_type: String,
     pub aspect: XfaImageAspect,
+    /// Horizontal anchor inside the layout frame.
+    pub h_align: XfaHAlign,
+    /// Vertical anchor inside the layout frame.
+    pub v_align: XfaVAlign,
 }
 
 /// Symbology of an [XfaBarcode], normalised from the raw XFA `type` name.
@@ -3606,9 +3661,9 @@ impl<'a> Builder<'a> {
     /// content.  pdfium's XFA_LoadImageData (cxfa_node.cpp:474-517) accepts
     /// href/usehref or inline content with a transfer encoding; the layout
     /// only decodes inline base64 (default) and stores href for an optional
-    /// provider.  Only `aspect="fit"` is emitted: the writer's first slice
-    /// scales the image to the frame, and the other modes warn and skip
-    /// rather than paint the wrong rectangle.
+    /// provider.  Every `aspect` mode is carried; the shared
+    /// [crate::image::image_placement] geometry turns it into a rectangle, so
+    /// an unknown value is the only one that skips the image.
     fn image_value(&mut self, node: &El) -> Option<XfaImage> {
         let name = node.attr("name").unwrap_or("");
         let image = node.child("value")?.child("image")?;
@@ -3628,13 +3683,34 @@ impl<'a> Builder<'a> {
                 }
             },
         };
-        if aspect != XfaImageAspect::Fit {
-            self.warn(format!(
-                "{name}: image aspect \"{}\" is not implemented; image skipped",
-                image.attr("aspect").unwrap_or("")
-            ));
-            return None;
-        }
+        // XFA 3.3 puts alignment on the containing draw/field's <para>; some
+        // producers also write it on <image>.  Prefer the image attribute so
+        // an explicit anchor wins, and warn (defaulting) on an unknown name.
+        let para = node.child("para");
+        let h_align = match image
+            .attr("hAlign")
+            .or_else(|| para.and_then(|para| para.attr("hAlign")))
+        {
+            None => XfaHAlign::Left,
+            Some(raw) => XfaHAlign::from_name(raw).unwrap_or_else(|| {
+                self.warn(format!(
+                    "{name}: image hAlign \"{raw}\" is not implemented; using left"
+                ));
+                XfaHAlign::Left
+            }),
+        };
+        let v_align = match image
+            .attr("vAlign")
+            .or_else(|| para.and_then(|para| para.attr("vAlign")))
+        {
+            None => XfaVAlign::Top,
+            Some(raw) => XfaVAlign::from_name(raw).unwrap_or_else(|| {
+                self.warn(format!(
+                    "{name}: image vAlign \"{raw}\" is not implemented; using top"
+                ));
+                XfaVAlign::Top
+            }),
+        };
         let content_type = image.attr("contentType").unwrap_or("").to_string();
         if let Some(href) = image
             .attr("href")
@@ -3647,6 +3723,8 @@ impl<'a> Builder<'a> {
                 format: XfaImageFormat::Unknown,
                 content_type,
                 aspect,
+                h_align,
+                v_align,
             });
         }
         let encoding = image.attr("transferEncoding").unwrap_or("base64");
@@ -3667,6 +3745,8 @@ impl<'a> Builder<'a> {
             format,
             content_type,
             aspect,
+            h_align,
+            v_align,
         })
     }
 
@@ -7528,11 +7608,78 @@ mod tests {
     }
 
     #[test]
-    fn non_fit_image_aspects_warn_and_are_skipped() {
-        let page = layout(&form(&image_template("height", "base64", "aGVsbG8="))).unwrap();
-        assert!(!page.items.iter().any(|item| item.kind == XfaItemKind::Image));
+    fn every_image_aspect_is_carried_for_the_shared_geometry() {
+        for (name, aspect) in [
+            ("height", XfaImageAspect::Height),
+            ("width", XfaImageAspect::Width),
+            ("none", XfaImageAspect::None),
+            ("actual", XfaImageAspect::Actual),
+        ] {
+            let page = layout(&form(&image_template(name, "base64", "aGVsbG8="))).unwrap();
+            let payload = page
+                .items
+                .iter()
+                .find_map(|item| item.image.as_ref())
+                .unwrap_or_else(|| panic!("{name} image item"));
+            assert_eq!(payload.aspect, aspect);
+            // The default anchor is the paragraph default left/top.
+            assert_eq!(payload.h_align, XfaHAlign::Left);
+            assert_eq!(payload.v_align, XfaVAlign::Top);
+            assert!(page.warnings.is_empty(), "{:?}", page.warnings);
+        }
+    }
+
+    #[test]
+    fn image_alignment_comes_from_the_image_or_the_container_para() {
+        let template = image_template("fit", "base64", "aGVsbG8=").replace(
+            r#"aspect="fit""#,
+            r#"aspect="fit" hAlign="center" vAlign="middle""#,
+        );
+        let page = layout(&form(&template)).unwrap();
+        let payload = page
+            .items
+            .iter()
+            .find_map(|item| item.image.as_ref())
+            .expect("image item");
+        assert_eq!(payload.h_align, XfaHAlign::Center);
+        assert_eq!(payload.v_align, XfaVAlign::Middle);
+
+        // Without image attributes the containing field's <para> decides.
+        let template = image_template("fit", "base64", "aGVsbG8=").replace(
+            r#"<ui><imageEdit data="embed"/></ui>"#,
+            r#"<ui><imageEdit data="embed"/></ui><para hAlign="right" vAlign="bottom"/>"#,
+        );
+        let page = layout(&form(&template)).unwrap();
+        let payload = page
+            .items
+            .iter()
+            .find_map(|item| item.image.as_ref())
+            .expect("image item");
+        assert_eq!(payload.h_align, XfaHAlign::Right);
+        assert_eq!(payload.v_align, XfaVAlign::Bottom);
+    }
+
+    #[test]
+    fn unknown_image_alignment_warns_and_uses_the_default() {
+        let template = image_template("fit", "base64", "aGVsbG8=").replace(
+            r#"aspect="fit""#,
+            r#"aspect="fit" hAlign="diagonal" vAlign="upside""#,
+        );
+        let page = layout(&form(&template)).unwrap();
+        let payload = page
+            .items
+            .iter()
+            .find_map(|item| item.image.as_ref())
+            .expect("image item");
+        assert_eq!(payload.h_align, XfaHAlign::Left);
+        assert_eq!(payload.v_align, XfaVAlign::Top);
         assert!(
-            page.warnings.iter().any(|warning| warning.contains("aspect")),
+            page.warnings.iter().any(|warning| warning.contains("hAlign")),
+            "{:?}",
+            page.warnings
+        );
+        assert!(
+            page.warnings.iter().any(|warning| warning.contains("vAlign")),
             "{:?}",
             page.warnings
         );

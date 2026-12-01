@@ -24,6 +24,7 @@
 
 use std::fmt;
 
+pub mod image;
 pub mod layout;
 
 use quick_xml::events::Event;
