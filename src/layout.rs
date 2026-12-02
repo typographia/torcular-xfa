@@ -520,7 +520,8 @@ pub fn layout_page_with_options(
     let template = form
         .packet("template")
         .ok_or_else(|| XfaError::Malformed("no template packet".to_string()))?;
-    let root = parse_xml(template)?;
+    let mut root = parse_xml(template)?;
+    inherit_fonts(&mut root, &XfaFont::default());
     let locale_set = form.packet("localeSet").map(parse_xml).transpose()?;
     let mut builder = new_builder(
         form,
@@ -568,7 +569,8 @@ pub fn layout_pages_with_options(
     let template = form
         .packet("template")
         .ok_or_else(|| XfaError::Malformed("no template packet".to_string()))?;
-    let root = parse_xml(template)?;
+    let mut root = parse_xml(template)?;
+    inherit_fonts(&mut root, &XfaFont::default());
     let locale_set = form.packet("localeSet").map(parse_xml).transpose()?;
     let mut builder = new_builder(
         form,
@@ -635,6 +637,10 @@ struct El {
     attrs: Vec<(String, String)>,
     text: String,
     children: Vec<El>,
+    /// Font resolved from this node's own <font> plus its ancestors; filled by
+    /// [inherit_fonts] before layout so inheritable XFA font properties reach
+    /// every leaf.
+    font: XfaFont,
 }
 
 impl El {
@@ -709,6 +715,7 @@ fn parse_xml(xml: &str) -> Result<El, XfaError> {
                 attrs: element_attrs(&event),
                 text: String::new(),
                 children: Vec::new(),
+                font: XfaFont::default(),
             }),
             Ok(Event::Empty(event)) => {
                 let el = El {
@@ -716,6 +723,7 @@ fn parse_xml(xml: &str) -> Result<El, XfaError> {
                     attrs: element_attrs(&event),
                     text: String::new(),
                     children: Vec::new(),
+                    font: XfaFont::default(),
                 };
                 if let Some(parent) = stack.last_mut() {
                     parent.children.push(el);
@@ -1691,12 +1699,7 @@ impl<'a> Builder<'a> {
             // box plus its top/bottom margin insets.  A leaf with h keeps
             // the declared height.
             let leaf_h = explicit_h.unwrap_or_else(|| self.leaf_content_height(child, w));
-            let pos = Tr {
-                x,
-                y,
-                w,
-                h: leaf_h,
-            };
+            let pos = Tr { x, y, w, h: leaf_h };
             self.layout_leaf(child, pos);
             bottom = y + leaf_h;
             if explicit_y.is_none() {
@@ -1712,11 +1715,7 @@ impl<'a> Builder<'a> {
         // (Corpus templates do not use subform margins, so this only moves
         // a container that declares one.)
         let margin = container.child("margin");
-        let inset = |side: &str| {
-            margin
-                .and_then(|m| measure_attr(m, side))
-                .unwrap_or(0.0)
-        };
+        let inset = |side: &str| margin.and_then(|m| measure_attr(m, side)).unwrap_or(0.0);
         let inset_top = inset("topInset");
         let inset_bottom = inset("bottomInset");
         let area = area.deflate(
@@ -1817,9 +1816,7 @@ impl<'a> Builder<'a> {
                         tokens.len()
                     ));
                 } else {
-                    self.warn(
-                        "columnWidths has an invalid value; equal columns used".to_string(),
-                    );
+                    self.warn("columnWidths has an invalid value; equal columns used".to_string());
                 }
                 equal_columns(available, count)
             }
@@ -3436,8 +3433,7 @@ impl<'a> Builder<'a> {
         // The 0.2 em line-break tolerance is kept: pdfium lets a line exceed
         // the box by that much without breaking, so those runs stay unclipped.
         let clipped = clip
-            && origin_x + measured
-                > rect.x + available + font.size * LINE_BREAK_TOLERANCE + 1e-6;
+            && origin_x + measured > rect.x + available + font.size * LINE_BREAK_TOLERANCE + 1e-6;
         let baseline_top = top + font.size * ASCENT_FACTOR;
         let text_rect = Tr {
             x: rect.x,
@@ -3786,7 +3782,11 @@ impl<'a> Builder<'a> {
             BarcodeTextLocation::Above | BarcodeTextLocation::AboveEmbedded => {
                 (field.top - strip_height, field.top, field.top - font.size)
             }
-            _ => (field.bottom, field.bottom + strip_height, field.bottom + 1.0),
+            _ => (
+                field.bottom,
+                field.bottom + strip_height,
+                field.bottom + 1.0,
+            ),
         };
         let strip = XfaBox {
             left,
@@ -4154,8 +4154,9 @@ impl<'a> Builder<'a> {
                     abbr_months.as_deref(),
                 )
             }),
-            "time" => parse_time_value(raw)
-                .and_then(|(h, mi, s)| format_time_pattern(&pattern, h, mi, s)),
+            "time" => {
+                parse_time_value(raw).and_then(|(h, mi, s)| format_time_pattern(&pattern, h, mi, s))
+            }
             _ => parse_date_value(raw).zip(parse_time_value(raw)).and_then(
                 |((y, m, d), (h, mi, s))| {
                     format_date_time_pattern(
@@ -4223,9 +4224,7 @@ impl<'a> Builder<'a> {
                 .and_then(|symbols| {
                     symbols.kids("monthNames").find(|names| {
                         let is_abbr = match names.attr("abbr") {
-                            Some(flag) => {
-                                flag != "0" && !flag.eq_ignore_ascii_case("false")
-                            }
+                            Some(flag) => flag != "0" && !flag.eq_ignore_ascii_case("false"),
                             None => false,
                         };
                         is_abbr == abbreviated
@@ -4628,23 +4627,53 @@ fn format_date_time_pattern(
 /// localeSet packet carries no entry for the locale (the packet wins).
 fn builtin_month_names(locale: &str, abbreviated: bool) -> Option<Vec<String>> {
     const EN_FULL: [&str; 12] = [
-        "January", "February", "March", "April", "May", "June", "July", "August", "September",
-        "October", "November", "December",
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
     ];
     const EN_ABBR: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
     const FR_FULL: [&str; 12] = [
-        "janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre",
-        "octobre", "novembre", "décembre",
+        "janvier",
+        "février",
+        "mars",
+        "avril",
+        "mai",
+        "juin",
+        "juillet",
+        "août",
+        "septembre",
+        "octobre",
+        "novembre",
+        "décembre",
     ];
     const FR_ABBR: [&str; 12] = [
-        "janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.",
-        "nov.", "déc.",
+        "janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.",
+        "déc.",
     ];
     const NL_FULL: [&str; 12] = [
-        "januari", "februari", "maart", "april", "mei", "juni", "juli", "augustus", "september",
-        "oktober", "november", "december",
+        "januari",
+        "februari",
+        "maart",
+        "april",
+        "mei",
+        "juni",
+        "juli",
+        "augustus",
+        "september",
+        "oktober",
+        "november",
+        "december",
     ];
     const NL_ABBR: [&str; 12] = [
         "jan", "feb", "mrt", "apr", "mei", "jun", "jul", "aug", "sep", "okt", "nov", "dec",
@@ -4897,10 +4926,7 @@ fn barcode_encodable(symbology: XfaBarcodeKind, value: &str) -> bool {
     let digits = || value.chars().all(|ch| ch.is_ascii_digit());
     match symbology {
         XfaBarcodeKind::Code128 => {
-            (1..=80).contains(&count)
-                && value
-                    .chars()
-                    .all(|ch| (32..=126).contains(&(ch as u32)))
+            (1..=80).contains(&count) && value.chars().all(|ch| (32..=126).contains(&(ch as u32)))
         }
         XfaBarcodeKind::Code128C => (1..=80).contains(&count) && digits(),
         XfaBarcodeKind::Code39 => {
@@ -4925,15 +4951,30 @@ fn barcode_encodable(symbology: XfaBarcodeKind, value: &str) -> bool {
 }
 
 fn node_font(node: &El) -> XfaFont {
-    font_from(node.child("font"))
+    node.font.clone()
+}
+
+/// Resolves inheritable font properties down the template tree.  XFA keeps
+/// font on the nearest subform/field/draw/exclGroup ancestor; a nested <font>
+/// overrides only the attributes it carries.
+fn inherit_fonts(node: &mut El, inherited: &XfaFont) {
+    let font = match node.name.as_str() {
+        "subform" | "field" | "draw" | "exclGroup" => {
+            let own = node.child("font").cloned();
+            merge_font(inherited, own.as_ref())
+        }
+        _ => inherited.clone(),
+    };
+    node.font = font.clone();
+    for child in &mut node.children {
+        inherit_fonts(child, &font);
+    }
 }
 
 fn caption_font(caption: Option<&El>, node: &El) -> XfaFont {
-    let from_caption = caption
-        .and_then(|c| c.child("font"))
-        .map(|f| font_from(Some(f)));
-    let mut font = from_caption.unwrap_or_else(|| node_font(node));
+    let mut font = node_font(node);
     if let Some(caption) = caption {
+        font = merge_font(&font, caption.child("font"));
         apply_rich_text(&mut font, caption);
     }
     font
@@ -4955,32 +4996,35 @@ fn apply_rich_text(font: &mut XfaFont, node: &El) -> bool {
 }
 
 fn font_from(font: Option<&El>) -> XfaFont {
+    merge_font(&XfaFont::default(), font)
+}
+
+fn merge_font(base: &XfaFont, font: Option<&El>) -> XfaFont {
     let Some(font) = font else {
-        return XfaFont::default();
+        return base.clone();
     };
-    let family = font
-        .attr("typeface")
-        .map(str::to_string)
-        .unwrap_or_default();
-    let size = measure_attr(font, "size").unwrap_or(DEFAULT_FONT_SIZE);
-    let bold = matches!(
-        font.attr("weight"),
-        Some("bold") | Some("700") | Some("800") | Some("900")
-    );
-    let italic = matches!(font.attr("posture"), Some("italic") | Some("oblique"));
-    let color = font
+    let mut resolved = base.clone();
+    if let Some(typeface) = font.attr("typeface") {
+        resolved.family = typeface.to_string();
+    }
+    if let Some(size) = measure_attr(font, "size") {
+        resolved.size = size;
+    }
+    if let Some(weight) = font.attr("weight") {
+        resolved.bold = matches!(weight, "bold" | "700" | "800" | "900");
+    }
+    if let Some(posture) = font.attr("posture") {
+        resolved.italic = matches!(posture, "italic" | "oblique");
+    }
+    if let Some(color) = font
         .child("fill")
         .and_then(|fill| fill.child("color"))
         .and_then(|color| color.attr("value"))
         .and_then(parse_color)
-        .unwrap_or([0, 0, 0, 0xFF]);
-    XfaFont {
-        family,
-        size,
-        bold,
-        italic,
-        color,
+    {
+        resolved.color = color;
     }
+    resolved
 }
 
 /// Inverse base64 digit table, 255 for anything that is not a digit
@@ -5012,8 +5056,8 @@ fn decode_base64(text: &str) -> Vec<u8> {
                 break;
             }
             if limb[2] == b'=' {
-                let value = (u32::from(base64_digit(limb[0])) << 6)
-                    | u32::from(base64_digit(limb[1]));
+                let value =
+                    (u32::from(base64_digit(limb[0])) << 6) | u32::from(base64_digit(limb[1]));
                 result.push((value >> 4) as u8);
             } else {
                 let value = (u32::from(base64_digit(limb[0])) << 12)
@@ -5085,7 +5129,12 @@ fn resolve_value(node: &El) -> Option<String> {
 fn row_cells(row: &El) -> Vec<&El> {
     row.children
         .iter()
-        .filter(|child| matches!(child.name.as_str(), "field" | "draw" | "subform" | "exclGroup"))
+        .filter(|child| {
+            matches!(
+                child.name.as_str(),
+                "field" | "draw" | "subform" | "exclGroup"
+            )
+        })
         .collect()
 }
 
@@ -5611,7 +5660,8 @@ impl RichCollector {
     fn walk(&mut self, el: &El, inherited: &RichStyle) {
         let style = over_style(inherited, &element_style(el));
         let text = &el.text;
-        let formatting_only = text.trim().is_empty() && (text.contains('\n') || text.contains('\t'));
+        let formatting_only =
+            text.trim().is_empty() && (text.contains('\n') || text.contains('\t'));
         if !text.is_empty() && !formatting_only {
             if self.has_text {
                 self.style = merge_styles(&self.style, &style, &mut self.mixed);
@@ -6127,7 +6177,10 @@ mod tests {
         let page = layout(&form).unwrap();
         let value = page.items[2].text.as_ref().unwrap();
         assert_eq!(value.role, "value");
-        assert_eq!(value.text, "abcdefg", "the default layout keeps the template value");
+        assert_eq!(
+            value.text, "abcdefg",
+            "the default layout keeps the template value"
+        );
 
         let page = layout_page_with_datasets(&form, 1, 1, &ApproxMeasure, true).unwrap();
         let value = page.items[2].text.as_ref().unwrap();
@@ -6493,9 +6546,10 @@ mod tests {
         let boxes = repeat_boxes(&pages[0]);
         assert_eq!(boxes.len(), 1);
         assert!((boxes[0].height() - 120.0).abs() < 0.01);
-        assert!(pages[0].warnings.iter().any(|warning| {
-            warning.contains("Items") && warning.contains("taller than")
-        }));
+        assert!(pages[0]
+            .warnings
+            .iter()
+            .any(|warning| { warning.contains("Items") && warning.contains("taller than") }));
     }
 
     #[test]
@@ -7016,12 +7070,7 @@ mod tests {
     #[test]
     fn right_tab_stop_anchors_the_segment_end() {
         // "B" is 10pt at 20pt, so a right stop at 72 puts its left edge at 62.
-        let body = tabbed_draw(
-            "Tab",
-            "20pt",
-            r#"<para tabStops="right 72pt"/>"#,
-            "A\tB",
-        );
+        let body = tabbed_draw("Tab", "20pt", r#"<para tabStops="right 72pt"/>"#, "A\tB");
         let page = layout(&form(&page_template(&body))).unwrap();
         let run = text_item(&page, "Tab");
         assert!((run.tabs[1].0 - 62.0).abs() < 1e-9, "{:?}", run.tabs);
@@ -7030,12 +7079,7 @@ mod tests {
     #[test]
     fn center_tab_stop_centres_the_segment() {
         // "B" is 10pt wide: half of it sits left of the 72pt stop.
-        let body = tabbed_draw(
-            "Tab",
-            "20pt",
-            r#"<para tabStops="center 72pt"/>"#,
-            "A\tB",
-        );
+        let body = tabbed_draw("Tab", "20pt", r#"<para tabStops="center 72pt"/>"#, "A\tB");
         let page = layout(&form(&page_template(&body))).unwrap();
         let run = text_item(&page, "Tab");
         assert!((run.tabs[1].0 - 67.0).abs() < 1e-9, "{:?}", run.tabs);
@@ -7043,12 +7087,7 @@ mod tests {
 
     #[test]
     fn left_tab_stop_starts_the_segment_on_the_stop() {
-        let body = tabbed_draw(
-            "Tab",
-            "20pt",
-            r#"<para tabStops="left 72pt"/>"#,
-            "A\tB",
-        );
+        let body = tabbed_draw("Tab", "20pt", r#"<para tabStops="left 72pt"/>"#, "A\tB");
         let page = layout(&form(&page_template(&body))).unwrap();
         let run = text_item(&page, "Tab");
         assert!((run.tabs[1].0 - 72.0).abs() < 1e-9, "{:?}", run.tabs);
@@ -7076,12 +7115,7 @@ mod tests {
     #[test]
     fn decimal_tab_stop_without_a_dot_right_aligns() {
         // No '.' in the segment: the stop behaves like a right stop.
-        let body = tabbed_draw(
-            "Tab",
-            "20pt",
-            r#"<para tabStops="decimal 72pt"/>"#,
-            "A\tB",
-        );
+        let body = tabbed_draw("Tab", "20pt", r#"<para tabStops="decimal 72pt"/>"#, "A\tB");
         let page = layout(&form(&page_template(&body))).unwrap();
         let run = text_item(&page, "Tab");
         assert!((run.tabs[1].0 - 62.0).abs() < 1e-9, "{:?}", run.tabs);
@@ -7091,12 +7125,7 @@ mod tests {
     fn trailing_letter_tab_stops_select_the_alignment() {
         // The one-letter suffix form (36l / 36r / 36c / 36d) must resolve like
         // the full alignment word.
-        for (stops, expected) in [
-            ("72l", 72.0),
-            ("72r", 62.0),
-            ("72c", 67.0),
-            ("100d", 90.0),
-        ] {
+        for (stops, expected) in [("72l", 72.0), ("72r", 62.0), ("72c", 67.0), ("100d", 90.0)] {
             let para = format!(r#"<para tabStops="{stops}"/>"#);
             let body = tabbed_draw("Tab", "20pt", &para, "A\tB");
             let page = layout(&form(&page_template(&body))).unwrap();
@@ -7257,7 +7286,8 @@ mod tests {
         // two lines that fit and drops the third instead of growing the box.
         let body = format!("{}{}", fixed_draw("Fixed", "26pt"), after_draw());
         let form = form(&page_template(&body));
-        let page = layout_page_with_options(&form, 1, 1, &ApproxMeasure, false, true, true).unwrap();
+        let page =
+            layout_page_with_options(&form, 1, 1, &ApproxMeasure, false, true, true).unwrap();
         let runs = name_runs(&page, "Fixed");
         assert_eq!(runs.len(), 2, "{runs:?}");
         assert_eq!(
@@ -7296,7 +7326,8 @@ mod tests {
                </field>"#
         ));
         let form = form(&template);
-        let page = layout_page_with_options(&form, 1, 1, &ApproxMeasure, false, true, true).unwrap();
+        let page =
+            layout_page_with_options(&form, 1, 1, &ApproxMeasure, false, true, true).unwrap();
         let runs = name_runs(&page, "One");
         assert_eq!(runs.len(), 1, "{runs:?}");
     }
@@ -7353,7 +7384,9 @@ mod tests {
         assert_eq!(runs.len(), 6, "{runs:?}");
         assert!(runs.iter().all(|run| run.clip), "{runs:?}");
         let tops: Vec<f64> = runs.iter().map(|run| run.rect.top).collect();
-        assert!(tops.windows(2).all(|pair| (pair[0] - pair[1] - 12.0).abs() < 0.01));
+        assert!(tops
+            .windows(2)
+            .all(|pair| (pair[0] - pair[1] - 12.0).abs() < 0.01));
     }
 
     #[test]
@@ -7480,7 +7513,9 @@ mod tests {
             .expect("barcode spec");
         assert!(spec.value.is_empty());
         assert!(
-            page.warnings.iter().any(|warning| warning.contains("has no value")),
+            page.warnings
+                .iter()
+                .any(|warning| warning.contains("has no value")),
             "warnings: {:?}",
             page.warnings
         );
@@ -7505,9 +7540,10 @@ mod tests {
         // The painter owns the encoder; layout only reports missing values and
         // out-of-range levels.  PDF417's level 5 is valid for that symbology,
         // so neither the QR 0..3 check nor the old marker warning may fire.
-        assert!(!page.warnings.iter().any(|warning| {
-            warning.contains("not implemented") || warning.contains("0..3")
-        }));
+        assert!(!page
+            .warnings
+            .iter()
+            .any(|warning| { warning.contains("not implemented") || warning.contains("0..3") }));
     }
 
     #[test]
@@ -7529,9 +7565,13 @@ mod tests {
         assert_eq!(spec.value, "12345");
         // Data Matrix ECC 200 derives the correction level from the symbol
         // size, so even a nonsense errorCorrectionLevel must not warn.
-        assert!(!page.warnings.iter().any(|warning| {
-            warning.contains("not implemented") || warning.contains("errorCorrectionLevel")
-        }), "warnings: {:?}", page.warnings);
+        assert!(
+            !page.warnings.iter().any(|warning| {
+                warning.contains("not implemented") || warning.contains("errorCorrectionLevel")
+            }),
+            "warnings: {:?}",
+            page.warnings
+        );
     }
 
     #[test]
@@ -7553,9 +7593,13 @@ mod tests {
         assert_eq!(spec.value, "123456");
         // Code 128 has no error-correction level, so the attribute is not
         // read: no range warning, and the type is no longer a marker.
-        assert!(!page.warnings.iter().any(|warning| {
-            warning.contains("not implemented") || warning.contains("errorCorrectionLevel")
-        }), "warnings: {:?}", page.warnings);
+        assert!(
+            !page.warnings.iter().any(|warning| {
+                warning.contains("not implemented") || warning.contains("errorCorrectionLevel")
+            }),
+            "warnings: {:?}",
+            page.warnings
+        );
     }
 
     #[test]
@@ -7580,8 +7624,14 @@ mod tests {
         );
         // XFA spells Code 39 as "code3Of9"; the bare "code39" is not in
         // pdfium's table and stays unimplemented.
-        assert_eq!(XfaBarcodeKind::from_name("code3Of9"), XfaBarcodeKind::Code39);
-        assert_eq!(XfaBarcodeKind::from_name("CODE3OF9"), XfaBarcodeKind::Code39);
+        assert_eq!(
+            XfaBarcodeKind::from_name("code3Of9"),
+            XfaBarcodeKind::Code39
+        );
+        assert_eq!(
+            XfaBarcodeKind::from_name("CODE3OF9"),
+            XfaBarcodeKind::Code39
+        );
         assert_eq!(XfaBarcodeKind::from_name("code39"), XfaBarcodeKind::Other);
         assert_eq!(XfaBarcodeKind::from_name("ean13"), XfaBarcodeKind::Ean13);
         assert_eq!(XfaBarcodeKind::from_name("EAN13"), XfaBarcodeKind::Ean13);
@@ -7672,10 +7722,7 @@ mod tests {
         let page = barcode_page(r#"type="code128B" textLocation="none""#, "123456");
         assert!(barcode_label(&page).is_none());
 
-        let page = barcode_page(
-            r#"type="code128B" textLocation="aboveEmbedded""#,
-            "123456",
-        );
+        let page = barcode_page(r#"type="code128B" textLocation="aboveEmbedded""#, "123456");
         let field = page
             .items
             .iter()
@@ -7727,7 +7774,11 @@ mod tests {
             ("upcA", "12345678901", "123456789012"),
         ] {
             let page = barcode_page(&format!(r#"type="{}""#, kind), value);
-            assert_eq!(barcode_label(&page).expect(kind).text, expected, "{kind} {value}");
+            assert_eq!(
+                barcode_label(&page).expect(kind).text,
+                expected,
+                "{kind} {value}"
+            );
         }
     }
 
@@ -7735,12 +7786,13 @@ mod tests {
     fn code39_checksum_appends_the_check_character_to_the_label() {
         let page = barcode_page(r#"type="code3Of9" checksum="auto""#, "123");
         assert_eq!(barcode_label(&page).expect("label").text, "1236");
-        assert!(page
-            .items
-            .iter()
-            .find_map(|item| item.barcode.as_ref())
-            .expect("spec")
-            .checksum);
+        assert!(
+            page.items
+                .iter()
+                .find_map(|item| item.barcode.as_ref())
+                .expect("spec")
+                .checksum
+        );
 
         // XFA forces printCheckDigit on for Code 39, so an explicit false
         // does not hide the check character.
@@ -7752,12 +7804,14 @@ mod tests {
 
         let page = barcode_page(r#"type="code3Of9" checksum="none""#, "123");
         assert_eq!(barcode_label(&page).expect("label").text, "123");
-        assert!(!page
-            .items
-            .iter()
-            .find_map(|item| item.barcode.as_ref())
-            .expect("spec")
-            .checksum);
+        assert!(
+            !page
+                .items
+                .iter()
+                .find_map(|item| item.barcode.as_ref())
+                .expect("spec")
+                .checksum
+        );
     }
 
     #[test]
@@ -7841,6 +7895,42 @@ mod tests {
     }
 
     #[test]
+    fn child_font_inherits_from_the_parent_subform() {
+        let template = page_template(
+            r#"<font typeface="Courier" size="14pt"/>
+               <draw name="Inherit" x="20pt" y="20pt" w="200pt" h="20pt">
+                 <value><text>Hi</text></value>
+               </draw>
+               <draw name="Partial" x="20pt" y="60pt" w="200pt" h="20pt">
+                 <font size="9pt"/>
+                 <value><text>Hi</text></value>
+               </draw>
+               <draw name="Own" x="20pt" y="100pt" w="200pt" h="20pt">
+                 <font typeface="Times" size="11pt"/>
+                 <value><text>Hi</text></value>
+               </draw>"#,
+        );
+        let page = layout(&form(&template)).unwrap();
+        let font = |name: &str| {
+            page.items
+                .iter()
+                .find(|item| item.name == name)
+                .and_then(|item| item.text.as_ref())
+                .map(|run| run.font.clone())
+                .unwrap_or_else(|| panic!("no text run for {name}"))
+        };
+        let inherited = font("Inherit");
+        assert_eq!(inherited.family, "Courier");
+        assert_eq!(inherited.size, 14.0);
+        let partial = font("Partial");
+        assert_eq!(partial.family, "Courier");
+        assert_eq!(partial.size, 9.0);
+        let own = font("Own");
+        assert_eq!(own.family, "Times");
+        assert_eq!(own.size, 11.0);
+    }
+
+    #[test]
     fn pdf417_out_of_range_level_warns() {
         let template = page_template(
             r#"<field name="PDF" x="20mm" y="20mm" w="60mm" h="20mm">
@@ -7849,9 +7939,10 @@ mod tests {
                </field>"#,
         );
         let page = layout(&form(&template)).unwrap();
-        assert!(page.warnings.iter().any(|warning| {
-            warning.contains("pdf417") && warning.contains("0..8")
-        }));
+        assert!(page
+            .warnings
+            .iter()
+            .any(|warning| { warning.contains("pdf417") && warning.contains("0..8") }));
     }
 
     fn item_texts(page: &XfaLayoutPage) -> Vec<&str> {
@@ -8033,10 +8124,7 @@ mod tests {
         let pages = layout_pages(&form).unwrap();
         assert_eq!(pages.len(), 2, "10 x 20pt in a 100pt area is 2 pages");
         assert_eq!(item_texts(&pages[0]), vec!["L1", "L2", "L3", "L4", "L5"]);
-        assert_eq!(
-            item_texts(&pages[1]),
-            vec!["L6", "L7", "L8", "L9", "L10"]
-        );
+        assert_eq!(item_texts(&pages[1]), vec!["L6", "L7", "L8", "L9", "L10"]);
         assert!(pages
             .iter()
             .all(|page| page.page_count == 2 && page.page_area == "Page1"));
@@ -8061,9 +8149,10 @@ mod tests {
         assert_eq!(pages.len(), 2);
         assert_eq!(item_texts(&pages[0]), vec!["Tall"]);
         assert_eq!(item_texts(&pages[1]), vec!["L1", "L2", "L3"]);
-        assert!(pages[0].warnings.iter().any(|warning| {
-            warning.contains("Tall") && warning.contains("taller than")
-        }));
+        assert!(pages[0]
+            .warnings
+            .iter()
+            .any(|warning| { warning.contains("Tall") && warning.contains("taller than") }));
     }
 
     #[test]
@@ -8079,7 +8168,11 @@ mod tests {
         let form = form(&paginated_template(100.0, &areas, &draw_body(15), breaks));
         assert_eq!(page_count(&form).unwrap(), 2);
         let pages = layout_pages(&form).unwrap();
-        assert_eq!(pages.len(), 3, "body overflow adds a page past the template");
+        assert_eq!(
+            pages.len(),
+            3,
+            "body overflow adds a page past the template"
+        );
         let names: Vec<&str> = pages.iter().map(|page| page.page_area.as_str()).collect();
         assert_eq!(names, vec!["FirstArea", "AnyArea", "RestArea"]);
         assert!(pages[2]
@@ -8149,8 +8242,16 @@ mod tests {
         let top = |run: &XfaTextRun| pages[0].height - run.rect.top;
         for (index, name) in ["D1", "D2", "D3", "D4", "D5"].iter().enumerate() {
             let run = text_item(&pages[0], name);
-            assert!((run.rect.left - 0.0).abs() < 1e-6, "{name} x {}", run.rect.left);
-            assert!((run.rect.width() - 100.0).abs() < 1e-6, "{name} w {}", run.rect.width());
+            assert!(
+                (run.rect.left - 0.0).abs() < 1e-6,
+                "{name} x {}",
+                run.rect.left
+            );
+            assert!(
+                (run.rect.width() - 100.0).abs() < 1e-6,
+                "{name} w {}",
+                run.rect.width()
+            );
             assert!(
                 (top(run) - index as f64 * 20.0).abs() < 1e-6,
                 "{name} y {}",
@@ -8164,7 +8265,11 @@ mod tests {
                 "{name} x {} (column 2 starts at 100)",
                 run.rect.left
             );
-            assert!((run.rect.width() - 100.0).abs() < 1e-6, "{name} w {}", run.rect.width());
+            assert!(
+                (run.rect.width() - 100.0).abs() < 1e-6,
+                "{name} w {}",
+                run.rect.width()
+            );
             assert!(
                 (top(run) - index as f64 * 20.0).abs() < 1e-6,
                 "{name} y {}",
@@ -8179,7 +8284,8 @@ mod tests {
         // 3 columns of 60pt with 10pt gaps (200pt total), 100pt tall: five
         // items per column, so fifteen fit page 1 and the last three start
         // page 2 at column 1.
-        let template = column_template(200.0, 100.0, 3, "60pt 60pt 60pt", "10pt", &column_items(18));
+        let template =
+            column_template(200.0, 100.0, 3, "60pt 60pt 60pt", "10pt", &column_items(18));
         let form = form(&template);
         let pages = layout_pages(&form).unwrap();
         assert_eq!(pages.len(), 2);
@@ -8197,14 +8303,22 @@ mod tests {
             .collect();
         assert_eq!(page2, vec!["L16", "L17", "L18"]);
         let last = text_item(&pages[0], "D15");
-        assert!((last.rect.left - 140.0).abs() < 1e-6, "D15 x {}", last.rect.left);
+        assert!(
+            (last.rect.left - 140.0).abs() < 1e-6,
+            "D15 x {}",
+            last.rect.left
+        );
         assert!(
             (pages[0].height - last.rect.top - 80.0).abs() < 1e-6,
             "D15 y {}",
             pages[0].height - last.rect.top
         );
         let first = text_item(&pages[1], "D16");
-        assert!((first.rect.left - 0.0).abs() < 1e-6, "D16 x {}", first.rect.left);
+        assert!(
+            (first.rect.left - 0.0).abs() < 1e-6,
+            "D16 x {}",
+            first.rect.left
+        );
         assert!(
             (pages[1].height - first.rect.top - 0.0).abs() < 1e-6,
             "D16 y {}",
@@ -8254,7 +8368,8 @@ mod tests {
     fn page_area_furniture_is_painted_only_when_requested() {
         let form = form(&page_position_template());
         // Slice 1's page-1 render output: body flow only, no furniture.
-        let page1 = layout_page_with_options(&form, 1, 5, &ApproxMeasure, false, false, false).unwrap();
+        let page1 =
+            layout_page_with_options(&form, 1, 5, &ApproxMeasure, false, false, false).unwrap();
         let texts = item_texts(&page1);
         assert!(texts.contains(&"Body"), "{texts:?}");
         assert!(
@@ -8263,13 +8378,15 @@ mod tests {
         );
 
         // The same page with furniture carries both the body and FirstArea's draw.
-        let page1 = layout_page_with_options(&form, 1, 5, &ApproxMeasure, false, true, false).unwrap();
+        let page1 =
+            layout_page_with_options(&form, 1, 5, &ApproxMeasure, false, true, false).unwrap();
         let texts = item_texts(&page1);
         assert!(texts.contains(&"Body"), "{texts:?}");
         assert!(texts.contains(&"First"), "{texts:?}");
 
         // A later logical page has only its selected pageArea's furniture.
-        let page2 = layout_page_with_options(&form, 2, 5, &ApproxMeasure, false, true, false).unwrap();
+        let page2 =
+            layout_page_with_options(&form, 2, 5, &ApproxMeasure, false, true, false).unwrap();
         let texts = item_texts(&page2);
         assert!(texts.contains(&"Any"), "{texts:?}");
         assert!(!texts.contains(&"Body"), "{texts:?}");
@@ -8376,12 +8493,16 @@ mod tests {
         assert_eq!(payload.h_align, XfaHAlign::Left);
         assert_eq!(payload.v_align, XfaVAlign::Top);
         assert!(
-            page.warnings.iter().any(|warning| warning.contains("hAlign")),
+            page.warnings
+                .iter()
+                .any(|warning| warning.contains("hAlign")),
             "{:?}",
             page.warnings
         );
         assert!(
-            page.warnings.iter().any(|warning| warning.contains("vAlign")),
+            page.warnings
+                .iter()
+                .any(|warning| warning.contains("vAlign")),
             "{:?}",
             page.warnings
         );
@@ -8408,12 +8529,7 @@ mod tests {
     /// A minimal XFA document whose catalog carries /Names /XFAImages.
     /// `nested` puts the name array under a /Kids node so the tree walker
     /// visits more than one level.
-    fn form_with_named_image(
-        template: &str,
-        name: &str,
-        bytes: &[u8],
-        nested: bool,
-    ) -> XfaForm {
+    fn form_with_named_image(template: &str, name: &str, bytes: &[u8], nested: bool) -> XfaForm {
         let mut document = Document::new();
         let pages_id = document.new_object_id();
         let page_id = document.add_object(dictionary! {
@@ -8503,14 +8619,11 @@ mod tests {
     #[test]
     fn missing_named_image_stays_an_href_for_a_provider() {
         let template = href_image_template("other");
-        let page = layout(&form_with_named_image(
-            &template,
-            "logo",
-            &PNG_MAGIC,
-            false,
-        ))
-        .unwrap();
-        assert_eq!(image_source(&page), &XfaImageSource::Href("other".to_string()));
+        let page = layout(&form_with_named_image(&template, "logo", &PNG_MAGIC, false)).unwrap();
+        assert_eq!(
+            image_source(&page),
+            &XfaImageSource::Href("other".to_string())
+        );
     }
 
     #[test]
