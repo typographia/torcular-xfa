@@ -183,6 +183,9 @@ pub enum XfaImageSource {
 pub enum XfaImageFormat {
     Jpeg,
     Png,
+    Bmp,
+    Gif,
+    Tiff,
     Unknown,
 }
 
@@ -5041,6 +5044,16 @@ pub fn image_format(data: &[u8]) -> XfaImageFormat {
         XfaImageFormat::Jpeg
     } else if data.starts_with(b"\x89PNG\r\n\x1a\n") {
         XfaImageFormat::Png
+    } else if data.starts_with(b"BM") {
+        XfaImageFormat::Bmp
+    } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        XfaImageFormat::Gif
+    } else if data.starts_with(b"II\x2A\x00")
+        || data.starts_with(b"MM\x00\x2A")
+        || data.starts_with(b"II\x2B\x00")
+        || data.starts_with(b"MM\x00\x2B")
+    {
+        XfaImageFormat::Tiff
     } else {
         XfaImageFormat::Unknown
     }
