@@ -88,6 +88,8 @@ pub struct XfaBarcode {
     /// `moduleWidth` / `moduleHeight` converted to points.
     pub module_width: Option<f64>,
     pub module_height: Option<f64>,
+    /// `wideNarrowRatio` for Code 39; only 2 and 3 are accepted.
+    pub wide_narrow_ratio: Option<i8>,
 }
 
 /// The template `<image aspect>` fit mode, resolved by the shared
@@ -198,6 +200,8 @@ pub enum XfaBarcodeKind {
     DataMatrix,
     /// Code 128, Code Set B.
     Code128,
+    /// Code 39 (XFA `"code3Of9"`), wide/narrow ratio 2 or 3.
+    Code39,
     /// A type no painter implements yet.
     Other,
 }
@@ -207,7 +211,8 @@ impl XfaBarcodeKind {
     /// (FX_HashCode_GetLoweredW, xfa/fxfa/cxfa_ffbarcode.cpp:129-137), so the
     /// match is case-insensitive.  `"code128"` and `"code128B"` both select
     /// a Code Set B writer (fxbarcode/cfx_barcode.cpp:35-39); `"code128C"`
-    /// is a different code set and stays unimplemented.
+    /// is a different code set and stays unimplemented.  Code 39 is spelled
+    /// `"code3Of9"` in XFA (xfa/fxfa/cxfa_ffbarcode.cpp:94).
     pub fn from_name(name: &str) -> Self {
         if name.eq_ignore_ascii_case("QRCode") {
             Self::QrCode
@@ -217,6 +222,8 @@ impl XfaBarcodeKind {
             Self::DataMatrix
         } else if name.eq_ignore_ascii_case("code128") || name.eq_ignore_ascii_case("code128B") {
             Self::Code128
+        } else if name.eq_ignore_ascii_case("code3Of9") {
+            Self::Code39
         } else {
             Self::Other
         }
@@ -3069,7 +3076,7 @@ impl<'a> Builder<'a> {
                 // error-correction level at all (iso/iec 15417), so XFA's
                 // errorCorrectionLevel is ignored for both.  Their empty
                 // values are reported by the painter, where the encoder runs.
-                XfaBarcodeKind::DataMatrix | XfaBarcodeKind::Code128 => {}
+                XfaBarcodeKind::DataMatrix | XfaBarcodeKind::Code128 | XfaBarcodeKind::Code39 => {}
                 XfaBarcodeKind::Other => {
                     self.warn(format!(
                         "{name}: barcode type {kind:?} is not implemented; marker emitted"
@@ -3095,6 +3102,9 @@ impl<'a> Builder<'a> {
                     error_correction,
                     module_width: spec.and_then(|b| measure_attr(b, "moduleWidth")),
                     module_height: spec.and_then(|b| measure_attr(b, "moduleHeight")),
+                    wide_narrow_ratio: spec
+                        .and_then(|b| b.attr("wideNarrowRatio"))
+                        .and_then(|raw| raw.trim().parse().ok()),
                 }),
                 image: None,
             };
@@ -7230,12 +7240,43 @@ mod tests {
         }
         // Code Set C is a different encoding and stays unimplemented.
         assert_eq!(XfaBarcodeKind::from_name("code128C"), XfaBarcodeKind::Other);
+        // XFA spells Code 39 as "code3Of9"; the bare "code39" is not in
+        // pdfium's table and stays unimplemented.
+        assert_eq!(XfaBarcodeKind::from_name("code3Of9"), XfaBarcodeKind::Code39);
+        assert_eq!(XfaBarcodeKind::from_name("CODE3OF9"), XfaBarcodeKind::Code39);
         assert_eq!(XfaBarcodeKind::from_name("code39"), XfaBarcodeKind::Other);
         assert_eq!(XfaBarcodeKind::from_name("QRCode"), XfaBarcodeKind::QrCode);
         assert_eq!(XfaBarcodeKind::from_name("pdf417"), XfaBarcodeKind::Pdf417);
         assert_eq!(
             XfaBarcodeKind::from_name("dataMatrix"),
             XfaBarcodeKind::DataMatrix
+        );
+    }
+
+    #[test]
+    fn code39_reads_the_wide_narrow_ratio() {
+        let template = page_template(
+            r#"<field name="C39" x="20mm" y="20mm" w="80mm" h="20mm">
+                 <ui><barcode type="code3Of9" wideNarrowRatio="2"/></ui>
+                 <value><text>abc-123</text></value>
+               </field>"#,
+        );
+        let page = layout(&form(&template)).unwrap();
+        let spec = page
+            .items
+            .iter()
+            .find_map(|item| item.barcode.as_ref())
+            .expect("barcode spec");
+        assert_eq!(spec.kind, "code3Of9");
+        assert_eq!(spec.symbology(), XfaBarcodeKind::Code39);
+        assert_eq!(spec.wide_narrow_ratio, Some(2));
+        assert!(
+            !page
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("not implemented")),
+            "warnings: {:?}",
+            page.warnings
         );
     }
 
