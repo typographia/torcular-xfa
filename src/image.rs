@@ -178,6 +178,44 @@ pub fn jpeg_dpi(data: &[u8]) -> Option<f64> {
     None
 }
 
+/// The pHYs pixel density of a PNG stream in dots per inch, when it declares
+/// one.  pHYs stores pixels per metre; unit 0 means the values are only an
+/// aspect ratio, so it returns `None` and the caller keeps its 96 dpi
+/// default.  Only chunks before the first IDAT are considered.
+pub fn png_dpi(data: &[u8]) -> Option<f64> {
+    const SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if data.len() < 8 || &data[..8] != SIGNATURE {
+        return None;
+    }
+    let mut i = 8;
+    while i + 12 <= data.len() {
+        let length = u32::from_be_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]) as usize;
+        let chunk = &data[i + 4..i + 8];
+        if chunk == b"IDAT" || chunk == b"IEND" {
+            return None;
+        }
+        if i + 12 + length > data.len() {
+            return None;
+        }
+        if chunk == b"pHYs" && length == 9 {
+            let x = u32::from_be_bytes([
+                data[i + 8],
+                data[i + 9],
+                data[i + 10],
+                data[i + 11],
+            ]);
+            let unit = data[i + 16];
+            if x == 0 || unit != 1 {
+                return None;
+            }
+            // Pixels per metre -> pixels per inch.
+            return Some(f64::from(x) * 0.0254);
+        }
+        i += 12 + length;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -377,5 +415,26 @@ mod tests {
         assert_eq!(jpeg_dpi(&jpeg(2, 100)), Some(254.0));
         assert_eq!(jpeg_dpi(&jpeg(0, 1)), None, "units 0 is aspect ratio only");
         assert_eq!(jpeg_dpi(&[0xFF, 0xD8, 0xFF, 0xD9]), None);
+    }
+
+    #[test]
+    fn png_phys_density_is_read_in_pixels_per_metre() {
+        // Signature + a pHYs chunk (9 bytes: x, y, unit) + IEND.
+        let png = |x: u32, y: u32, unit: u8| {
+            let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+            data.extend_from_slice(&9u32.to_be_bytes());
+            data.extend_from_slice(b"pHYs");
+            data.extend_from_slice(&x.to_be_bytes());
+            data.extend_from_slice(&y.to_be_bytes());
+            data.push(unit);
+            data.extend_from_slice(&[0, 0, 0, 0]); // CRC
+            data.extend_from_slice(&[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0, 0, 0, 0]);
+            data
+        };
+        let dpi = png_dpi(&png(11811, 11811, 1)).expect("pHYs density");
+        assert!((dpi - 300.0).abs() < 0.01, "dpi {dpi}");
+        assert_eq!(png_dpi(&png(1, 1, 0)), None, "unit 0 is aspect ratio only");
+        assert_eq!(png_dpi(&png(0, 0, 1)), None, "zero density is unusable");
+        assert_eq!(png_dpi(b"\x89PNG\r\n\x1a\n"), None);
     }
 }
