@@ -228,6 +228,8 @@ pub enum XfaBarcodeKind {
     Interleaved2Of5,
     /// Code 93 (XFA `"code93"`), basic alphabet plus extended ASCII.
     Code93,
+    /// Code 11 (XFA `"code11"`), digits and dash with mod-11 checks.
+    Code11,
     /// UPC-A (XFA `"upcA"`), 12 digits including the check digit.
     UpcA,
     /// A type no painter implements yet.
@@ -269,6 +271,8 @@ impl XfaBarcodeKind {
             Self::Interleaved2Of5
         } else if name.eq_ignore_ascii_case("code93") {
             Self::Code93
+        } else if name.eq_ignore_ascii_case("code11") {
+            Self::Code11
         } else {
             Self::Other
         }
@@ -3134,7 +3138,8 @@ impl<'a> Builder<'a> {
                 | XfaBarcodeKind::UpcA
                 | XfaBarcodeKind::Codabar
                 | XfaBarcodeKind::Interleaved2Of5
-                | XfaBarcodeKind::Code93 => {}
+                | XfaBarcodeKind::Code93
+                | XfaBarcodeKind::Code11 => {}
                 XfaBarcodeKind::Other => {
                     self.warn(format!(
                         "{name}: barcode type {kind:?} is not implemented; marker emitted"
@@ -4966,6 +4971,9 @@ fn barcode_encodable(symbology: XfaBarcodeKind, value: &str) -> bool {
         XfaBarcodeKind::Interleaved2Of5 => (1..=8192).contains(&count) && digits(),
         XfaBarcodeKind::Code93 => {
             (1..=80).contains(&count) && value.chars().all(|ch| (ch as u32) <= 127)
+        }
+        XfaBarcodeKind::Code11 => {
+            (1..=80).contains(&count) && value.chars().all(|ch| ch.is_ascii_digit() || ch == '-')
         }
         // Any non-empty digit string: short values gain zeros and a check
         // digit, long ones are truncated to the family length.
@@ -7873,6 +7881,29 @@ mod tests {
             "warnings: {:?}",
             page.warnings
         );
+    }
+
+    #[test]
+    fn code11_field_maps_and_labels_its_value() {
+        let template = page_template(
+            r#"<field name="C11" x="20mm" y="20mm" w="80mm" h="20mm">
+                 <ui><barcode type="code11"/></ui>
+                 <value><text>123-45</text></value>
+               </field>"#,
+        );
+        let page = layout(&form(&template)).unwrap();
+        let spec = page
+            .items
+            .iter()
+            .find_map(|item| item.barcode.as_ref())
+            .expect("barcode spec");
+        assert_eq!(spec.symbology(), XfaBarcodeKind::Code11);
+        let label = page
+            .items
+            .iter()
+            .find_map(|item| item.text.as_ref())
+            .expect("Code11 label");
+        assert_eq!(label.text, "123-45");
     }
 
     #[test]
