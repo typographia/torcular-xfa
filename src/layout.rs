@@ -170,9 +170,10 @@ impl XfaVAlign {
 pub enum XfaImageSource {
     /// Bytes already decoded from the template's transfer encoding.
     Inline(Arc<Vec<u8>>),
-    /// `href`/`usehref`: resolved at paint/write time by an optional image
-    /// provider (a named XFA image, a linked file, or an opt-in network
-    /// fetch).  Layout stores the reference and leaves resolution alone.
+    /// `href`/`usehref` that is not in `/Names /XFAImages`: resolved at
+    /// paint/write time by an optional image provider (a linked file or an
+    /// opt-in network fetch).  Layout stores the reference and leaves
+    /// resolution alone; a name-tree hit becomes Inline instead.
     Href(String),
 }
 
@@ -3952,6 +3953,24 @@ impl<'a> Builder<'a> {
             .map(str::trim)
             .filter(|href| !href.is_empty())
         {
+            // pdfium looks a non-http/ftp href up in /Names /XFAImages before
+            // opening a linked file (XFA_LoadImageData, cxfa_node.cpp:492-509).
+            let named = if href.starts_with("http://") || href.starts_with("ftp://") {
+                None
+            } else {
+                self.form.named_image(href)
+            };
+            if let Some(data) = named {
+                let format = image_format(&data);
+                return Some(XfaImage {
+                    source: XfaImageSource::Inline(data),
+                    format,
+                    content_type,
+                    aspect,
+                    h_align,
+                    v_align,
+                });
+            }
             return Some(XfaImage {
                 source: XfaImageSource::Href(href.to_string()),
                 format: XfaImageFormat::Unknown,
@@ -8355,6 +8374,130 @@ mod tests {
             image.source,
             XfaImageSource::Href("patient.png".to_string())
         );
+    }
+
+    /// A minimal XFA document whose catalog carries /Names /XFAImages.
+    /// `nested` puts the name array under a /Kids node so the tree walker
+    /// visits more than one level.
+    fn form_with_named_image(
+        template: &str,
+        name: &str,
+        bytes: &[u8],
+        nested: bool,
+    ) -> XfaForm {
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+        });
+        let image_id = document.add_object(Stream::new(dictionary! {}, bytes.to_vec()));
+        let leaf_id = document.add_object(dictionary! {
+            "Names" => vec![Object::string_literal(name), Object::Reference(image_id)],
+        });
+        let tree_id = if nested {
+            document.add_object(dictionary! {
+                "Kids" => vec![Object::Reference(leaf_id)],
+            })
+        } else {
+            leaf_id
+        };
+        let names_id = document.add_object(dictionary! {
+            "XFAImages" => Object::Reference(tree_id),
+        });
+        let acroform_id = document.add_object(dictionary! {
+            "Fields" => Vec::<Object>::new(),
+            "XFA" => Object::Array(vec![
+                Object::string_literal(b"template".to_vec()),
+                Object::Stream(Stream::new(dictionary! {}, template.as_bytes().to_vec())),
+            ]),
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+            "AcroForm" => Object::Reference(acroform_id),
+            "Names" => Object::Reference(names_id),
+        });
+        document.trailer.set("Root", catalog_id);
+        XfaForm::from_document(&document).unwrap().unwrap()
+    }
+
+    fn href_image_template(href: &str) -> String {
+        page_template(&format!(
+            r#"<field name="Logo" x="20mm" y="20mm" w="40mm" h="40mm">
+                 <value><image contentType="image/png" href="{}"/></value>
+               </field>"#,
+            href
+        ))
+    }
+
+    /// PNG signature; layout only sniffs the format, it does not decode.
+    const PNG_MAGIC: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+
+    fn image_source(page: &XfaLayoutPage) -> &XfaImageSource {
+        &page
+            .items
+            .iter()
+            .find_map(|item| item.image.as_ref())
+            .expect("image item")
+            .source
+    }
+
+    #[test]
+    fn named_xfa_image_resolves_to_inline_bytes() {
+        let template = href_image_template("logo");
+        let bytes: &[u8] = &PNG_MAGIC;
+        for nested in [false, true] {
+            let page = layout(&form_with_named_image(&template, "logo", bytes, nested)).unwrap();
+            match image_source(&page) {
+                XfaImageSource::Inline(data) => assert_eq!(data.as_slice(), bytes),
+                other => panic!("expected inline bytes, got {other:?}"),
+            }
+            let image = page
+                .items
+                .iter()
+                .find_map(|item| item.image.as_ref())
+                .expect("image");
+            assert_eq!(image.format, XfaImageFormat::Png);
+            assert!(page.warnings.is_empty(), "{:?}", page.warnings);
+        }
+    }
+
+    #[test]
+    fn missing_named_image_stays_an_href_for_a_provider() {
+        let template = href_image_template("other");
+        let page = layout(&form_with_named_image(
+            &template,
+            "logo",
+            &PNG_MAGIC,
+            false,
+        ))
+        .unwrap();
+        assert_eq!(image_source(&page), &XfaImageSource::Href("other".to_string()));
+    }
+
+    #[test]
+    fn http_href_skips_the_named_image_tree() {
+        let template = href_image_template("http://example.invalid/logo.png");
+        let page = layout(&form_with_named_image(
+            &template,
+            "http://example.invalid/logo.png",
+            &PNG_MAGIC,
+            false,
+        ))
+        .unwrap();
+        assert!(matches!(
+            image_source(&page),
+            XfaImageSource::Href(href) if href.starts_with("http://")
+        ));
     }
 
     fn form_with_image_packet(template: &str, form_xml: &str) -> XfaForm {

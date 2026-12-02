@@ -22,7 +22,9 @@
 //! XDP splitting, `datasets`/XFDF value extraction, `dynamicRender`
 //! classification, and absolute-position template layout.
 
+use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 
 pub mod image;
 pub mod layout;
@@ -190,6 +192,10 @@ pub enum XfaKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct XfaForm {
     packets: Vec<XfaPacket>,
+    /// Decoded stream bytes from the PDF `/Names /XFAImages` name tree.
+    /// pdfium resolves `image href` against this tree before opening a linked
+    /// file (CXFA_FFDoc::GetPDFNamedImage, cxfa_ffdoc.cpp:291-330).
+    named_images: BTreeMap<String, Arc<Vec<u8>>>,
 }
 
 impl XfaForm {
@@ -232,7 +238,20 @@ impl XfaForm {
                 )))
             }
         };
-        Ok(Some(Self { packets }))
+        let named_images = read_named_images(document);
+        Ok(Some(Self {
+            packets,
+            named_images,
+        }))
+    }
+
+    /// Decoded bytes of a `/Names /XFAImages` entry, by exact name.
+    ///
+    /// pdfium looks the raw `href` up in that name tree whenever it is not
+    /// an http/ftp URL (cxfa_node.cpp:492-509); the bytes are the image
+    /// container (JPEG/PNG in this port), not raw pixels.
+    pub fn named_image(&self, name: &str) -> Option<Arc<Vec<u8>>> {
+        self.named_images.get(name).cloned()
     }
 
     pub fn packet_names(&self) -> impl Iterator<Item = &str> {
@@ -463,6 +482,80 @@ fn packet_pairs(document: &Document, items: &[Object]) -> Result<Vec<XfaPacket>,
         packets.push(XfaPacket { name, data });
     }
     Ok(packets)
+}
+
+/// Largest number of named images kept from one document.
+const MAX_NAMED_IMAGES: usize = 64;
+/// Largest decoded size of one named image stream.
+const MAX_NAMED_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+/// Largest accumulated named image bytes kept from one document.
+const MAX_NAMED_IMAGE_TOTAL: usize = 64 * 1024 * 1024;
+
+/// Walks `/Names /XFAImages` into name -> container bytes.
+///
+/// A missing tree or a malformed entry is ignored: images are optional and
+/// the template may still carry inline content or a provider-resolvable
+/// href.  Filters are applied here so the painter and writer see the same
+/// JPEG/PNG bytes they would read from an inline value.
+fn read_named_images(document: &Document) -> BTreeMap<String, Arc<Vec<u8>>> {
+    let mut out = BTreeMap::new();
+    let Ok(catalog) = document.catalog() else {
+        return out;
+    };
+    let Ok(Object::Dictionary(names)) = catalog.get_deref(b"Names", document) else {
+        return out;
+    };
+    let Ok(tree) = names.get_deref(b"XFAImages", document) else {
+        return out;
+    };
+    let mut total = 0usize;
+    collect_named_images(document, tree, &mut out, &mut total, 0);
+    out
+}
+
+fn collect_named_images(
+    document: &Document,
+    node: &Object,
+    out: &mut BTreeMap<String, Arc<Vec<u8>>>,
+    total: &mut usize,
+    depth: usize,
+) {
+    if depth > 8 || out.len() >= MAX_NAMED_IMAGES || *total >= MAX_NAMED_IMAGE_TOTAL {
+        return;
+    }
+    let Some(Object::Dictionary(dict)) = resolve(document, node) else {
+        return;
+    };
+    if let Ok(Object::Array(pairs)) = dict.get_deref(b"Names", document) {
+        for pair in pairs.chunks(2) {
+            if out.len() >= MAX_NAMED_IMAGES || *total >= MAX_NAMED_IMAGE_TOTAL {
+                break;
+            }
+            let [key, value] = pair else {
+                continue;
+            };
+            let Some(Object::String(bytes, _)) = resolve(document, key) else {
+                continue;
+            };
+            let name = String::from_utf8_lossy(bytes).into_owned();
+            let Some(Object::Stream(stream)) = resolve(document, value) else {
+                continue;
+            };
+            let Ok(data) = stream.decompressed_content_with_limit(MAX_NAMED_IMAGE_BYTES) else {
+                continue;
+            };
+            if data.is_empty() {
+                continue;
+            }
+            *total += data.len();
+            out.insert(name, Arc::new(data));
+        }
+    }
+    if let Ok(Object::Array(kids)) = dict.get_deref(b"Kids", document) {
+        for kid in kids {
+            collect_named_images(document, kid, out, total, depth + 1);
+        }
+    }
 }
 
 fn decode_stream(stream: &Stream, name: &str) -> Result<String, XfaError> {
