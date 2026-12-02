@@ -214,6 +214,8 @@ pub enum XfaBarcodeKind {
     Code128,
     /// Code 128, Code Set C (XFA `"code128C"`), digit pairs.
     Code128C,
+    /// Code 128, Code Set A (XFA `"code128A"`), ASCII 0..=95.
+    Code128A,
     /// Code 39 (XFA `"code3Of9"`), wide/narrow ratio 2 or 3.
     Code39,
     /// EAN-13 (XFA `"ean13"`), 13 digits including the check digit.
@@ -251,6 +253,8 @@ impl XfaBarcodeKind {
             Self::Code128
         } else if name.eq_ignore_ascii_case("code128C") {
             Self::Code128C
+        } else if name.eq_ignore_ascii_case("code128A") {
+            Self::Code128A
         } else if name.eq_ignore_ascii_case("code3Of9") {
             Self::Code39
         } else if name.eq_ignore_ascii_case("ean13") {
@@ -3123,6 +3127,7 @@ impl<'a> Builder<'a> {
                 XfaBarcodeKind::DataMatrix
                 | XfaBarcodeKind::Code128
                 | XfaBarcodeKind::Code128C
+                | XfaBarcodeKind::Code128A
                 | XfaBarcodeKind::Code39
                 | XfaBarcodeKind::Ean13
                 | XfaBarcodeKind::Ean8
@@ -4841,6 +4846,7 @@ fn barcode_label_text(symbology: XfaBarcodeKind, value: &str, checksum: bool) ->
             text = ean_label_digits(symbology, value)?;
         }
         XfaBarcodeKind::Code128C if value.chars().count() % 2 == 1 => text.push('0'),
+        XfaBarcodeKind::Code128A if value.chars().any(|ch| (ch as u32) < 32) => text.clear(),
         XfaBarcodeKind::Interleaved2Of5 if value.chars().count() % 2 == 1 => {
             text.insert(0, '0');
         }
@@ -4942,6 +4948,9 @@ fn barcode_encodable(symbology: XfaBarcodeKind, value: &str) -> bool {
             (1..=80).contains(&count) && value.chars().all(|ch| (32..=126).contains(&(ch as u32)))
         }
         XfaBarcodeKind::Code128C => (1..=80).contains(&count) && digits(),
+        XfaBarcodeKind::Code128A => {
+            (1..=80).contains(&count) && value.chars().all(|ch| (ch as u32) <= 95)
+        }
         XfaBarcodeKind::Code39 => {
             (1..=80).contains(&count)
                 && value
@@ -7864,6 +7873,29 @@ mod tests {
             "warnings: {:?}",
             page.warnings
         );
+    }
+
+    #[test]
+    fn code128a_field_maps_and_labels_its_value() {
+        let template = page_template(
+            r#"<field name="C128A" x="20mm" y="20mm" w="80mm" h="20mm">
+                 <ui><barcode type="code128A"/></ui>
+                 <value><text>ABC-123</text></value>
+               </field>"#,
+        );
+        let page = layout(&form(&template)).unwrap();
+        let spec = page
+            .items
+            .iter()
+            .find_map(|item| item.barcode.as_ref())
+            .expect("barcode spec");
+        assert_eq!(spec.symbology(), XfaBarcodeKind::Code128A);
+        let label = page
+            .items
+            .iter()
+            .find_map(|item| item.text.as_ref())
+            .expect("Code128A label");
+        assert_eq!(label.text, "ABC-123");
     }
 
     #[test]
