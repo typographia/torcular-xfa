@@ -3070,7 +3070,8 @@ impl<'a> Builder<'a> {
             let error_correction = spec
                 .and_then(|b| b.attr("errorCorrectionLevel"))
                 .and_then(|level| level.trim().parse::<i32>().ok());
-            match XfaBarcodeKind::from_name(&kind) {
+            let symbology = XfaBarcodeKind::from_name(&kind);
+            match symbology {
                 XfaBarcodeKind::QrCode => {
                     if value.is_empty() {
                         self.warn(format!("{name}: QRCode barcode has no value"));
@@ -3115,6 +3116,9 @@ impl<'a> Builder<'a> {
                     ));
                 }
             }
+            // pdfium paints a 1D value as human-readable text by default
+            // (textLocation below), on a white strip inside the widget.
+            let label = self.barcode_label(symbology, &value, node, spec, content_box);
             let item = XfaItem {
                 kind: XfaItemKind::Barcode,
                 name: name.clone(),
@@ -3127,7 +3131,7 @@ impl<'a> Builder<'a> {
                     .child("bind")
                     .and_then(|b| b.attr("match"))
                     .map(str::to_string),
-                text: None,
+                text: label,
                 barcode: Some(XfaBarcode {
                     kind,
                     value,
@@ -3721,6 +3725,78 @@ impl<'a> Builder<'a> {
     }
 
     /// Emits one text item per wrapped line, in top-to-bottom order.
+    /// Human-readable text for a 1D barcode, following pdfium
+    /// CBC_OneDimWriter::RenderDeviceResult (BC_OneDimWriter.cpp:174-289):
+    /// a strip font_size+1 high sits at the widget bottom (textLocation
+    /// below, the default) or top (above), the text is centred horizontally
+    /// and the baseline is 1 pt above the widget bottom (below) or font_size
+    /// below the top (above).  Only 1D symbols have text; 2D writers never
+    /// call ShowChars.  pdfium draws no text when the value contains a space
+    /// or the measured width is under 1 pt.
+    fn barcode_label(
+        &self,
+        symbology: XfaBarcodeKind,
+        value: &str,
+        node: &El,
+        spec: Option<&El>,
+        content_box: Tr,
+    ) -> Option<XfaTextRun> {
+        let location = barcode_text_location(spec);
+        if location == BarcodeTextLocation::None {
+            return None;
+        }
+        let text = barcode_label_text(symbology, value)?;
+        let mut font = node_font(node);
+        font.size = font.size.abs().floor();
+        if font.size < 1.0 {
+            return None;
+        }
+        let text_width = self.measure.width(&text, &font);
+        if text_width < 1.0 {
+            return None;
+        }
+        let field = to_pdf(content_box, self.page_height);
+        let strip_height = font.size + 1.0;
+        let embedded = matches!(
+            location,
+            BarcodeTextLocation::AboveEmbedded | BarcodeTextLocation::BelowEmbedded
+        );
+        let (left, right) = if embedded {
+            let center = (field.left + field.right) / 2.0;
+            (center - text_width / 2.0, center + text_width / 2.0)
+        } else {
+            (field.left, field.right)
+        };
+        let (bottom, top, baseline) = match location {
+            BarcodeTextLocation::Above | BarcodeTextLocation::AboveEmbedded => {
+                (field.top - strip_height, field.top, field.top - font.size)
+            }
+            _ => (field.bottom, field.bottom + strip_height, field.bottom + 1.0),
+        };
+        let strip = XfaBox {
+            left,
+            bottom,
+            right,
+            top,
+        };
+        let origin_x = (field.left + field.right) / 2.0 - text_width / 2.0;
+        let run = XfaTextRun {
+            role: "barcode",
+            text,
+            rect: strip,
+            origin_x,
+            baseline,
+            font: font.clone(),
+            align: XfaTextAlign::Left,
+            valign: XfaVerticalAlign::Top,
+            line_height: font.size * 1.2,
+            word_spacing: 0.0,
+            tabs: Vec::new(),
+            clip: false,
+        };
+        Some(run)
+    }
+
     fn push_text_items(
         &mut self,
         name: &str,
@@ -4639,6 +4715,104 @@ fn is_break_char(ch: char) -> bool {
             | 0xFF00..=0xFF60
             | 0xFFE0..=0xFFE6
             | 0x20000..=0x3FFFF)
+}
+
+/// Where a 1D barcode label sits, from XFA textLocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BarcodeTextLocation {
+    None,
+    Above,
+    AboveEmbedded,
+    Below,
+    BelowEmbedded,
+}
+
+/// Characters a Code 39 symbol can carry (the encoding alphabet in
+/// torcular-content::xfa_code39, including the * delimiter and space).
+const CODE39_TEXT_ALPHABET: &str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-. *$/+%";
+/// Codabar data characters; the A-D delimiters are not part of the value.
+const CODABAR_TEXT_ALPHABET: &str = "0123456789-$:/.+";
+
+/// XFA textLocation, case-insensitive; the XFA default is below.  An
+/// unknown value keeps that default, like TextLocFromAttribute returning
+/// nullopt for an enum outside its switch.
+fn barcode_text_location(spec: Option<&El>) -> BarcodeTextLocation {
+    let Some(raw) = spec.and_then(|b| b.attr("textLocation")) else {
+        return BarcodeTextLocation::Below;
+    };
+    let value = raw.trim();
+    if value.eq_ignore_ascii_case("none") {
+        BarcodeTextLocation::None
+    } else if value.eq_ignore_ascii_case("above") {
+        BarcodeTextLocation::Above
+    } else if value.eq_ignore_ascii_case("aboveEmbedded") {
+        BarcodeTextLocation::AboveEmbedded
+    } else if value.eq_ignore_ascii_case("belowEmbedded") {
+        BarcodeTextLocation::BelowEmbedded
+    } else {
+        BarcodeTextLocation::Below
+    }
+}
+
+/// The display string for a 1D barcode, or None when the value cannot be
+/// encoded, is empty, or contains a space (pdfium skips ShowChars for a
+/// space).  Code 128C pads an odd digit count with 0 (CBC_Code128::Encode),
+/// and Code 39 drops a leading/trailing * while keeping the input case
+/// (BC_OnedCode39Writer::RenderTextContents).
+fn barcode_label_text(symbology: XfaBarcodeKind, value: &str) -> Option<String> {
+    if !barcode_encodable(symbology, value) {
+        return None;
+    }
+    let mut text = value.to_string();
+    match symbology {
+        XfaBarcodeKind::Code128C if value.chars().count() % 2 == 1 => text.push('0'),
+        XfaBarcodeKind::Code39 => {
+            if let Some(rest) = text.strip_prefix('*') {
+                text = rest.to_string();
+            }
+            if let Some(rest) = text.strip_suffix('*') {
+                text = rest.to_string();
+            }
+        }
+        _ => {}
+    }
+    if text.is_empty() || text.contains(' ') {
+        return None;
+    }
+    Some(text)
+}
+
+/// Whether the encoder in torcular-content can turn this value into a
+/// symbol.  Layout cannot depend on that crate, so the preconditions live
+/// here too; they mirror xfa_code128, xfa_code39, xfa_codabar and xfa_ean.
+fn barcode_encodable(symbology: XfaBarcodeKind, value: &str) -> bool {
+    let count = value.chars().count();
+    let digits = || value.chars().all(|ch| ch.is_ascii_digit());
+    match symbology {
+        XfaBarcodeKind::Code128 => {
+            (1..=80).contains(&count)
+                && value
+                    .chars()
+                    .all(|ch| (32..=126).contains(&(ch as u32)))
+        }
+        XfaBarcodeKind::Code128C => (1..=80).contains(&count) && digits(),
+        XfaBarcodeKind::Code39 => {
+            (1..=80).contains(&count)
+                && value
+                    .chars()
+                    .all(|ch| CODE39_TEXT_ALPHABET.contains(ch.to_ascii_uppercase()))
+        }
+        XfaBarcodeKind::Codabar => {
+            (1..=80).contains(&count)
+                && value
+                    .chars()
+                    .all(|ch| CODABAR_TEXT_ALPHABET.contains(ch.to_ascii_uppercase()))
+        }
+        XfaBarcodeKind::Ean13 => count == 13 && digits(),
+        XfaBarcodeKind::Ean8 => count == 8 && digits(),
+        XfaBarcodeKind::UpcA => count == 12 && digits(),
+        _ => false,
+    }
 }
 
 fn node_font(node: &El) -> XfaFont {
@@ -7330,6 +7504,103 @@ mod tests {
             "warnings: {:?}",
             page.warnings
         );
+    }
+
+    fn barcode_page(barcode: &str, value: &str) -> XfaLayoutPage {
+        let template = page_template(&format!(
+            r#"<field name="B" x="20mm" y="20mm" w="80mm" h="20mm">
+                 <ui><barcode {}/></ui>
+                 <value><text>{}</text></value>
+               </field>"#,
+            barcode, value
+        ));
+        layout(&form(&template)).unwrap()
+    }
+
+    fn barcode_label(page: &XfaLayoutPage) -> Option<&XfaTextRun> {
+        page.items
+            .iter()
+            .find_map(|item| item.text.as_ref().filter(|run| run.role == "barcode"))
+    }
+
+    #[test]
+    fn barcode_label_defaults_to_below_inside_the_widget() {
+        let page = barcode_page(r#"type="code128B""#, "123456");
+        let field = page
+            .items
+            .iter()
+            .find(|item| item.kind == XfaItemKind::Barcode)
+            .expect("barcode item")
+            .rect;
+        let run = barcode_label(&page).expect("label");
+        assert_eq!(run.text, "123456");
+        assert_eq!(run.font.size, 10.0);
+        // textLocation defaults to below: an 11 pt strip at the widget
+        // bottom, spanning the whole widget because it is not embedded.
+        assert!((run.rect.bottom - field.bottom).abs() < 1e-9);
+        assert!((run.rect.top - (field.bottom + 11.0)).abs() < 1e-9);
+        assert!((run.rect.left - field.left).abs() < 1e-9);
+        assert!((run.rect.right - field.right).abs() < 1e-9);
+        // Baseline 1 pt above the widget bottom; the emboldened text is
+        // centred with the 0.5 em ApproxMeasure (6 * 10 * 0.5 = 30 pt).
+        assert!((run.baseline - (field.bottom + 1.0)).abs() < 1e-9);
+        let center = (field.left + field.right) / 2.0;
+        assert!((run.origin_x - (center - 15.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn barcode_text_location_none_and_above_embedded() {
+        let page = barcode_page(r#"type="code128B" textLocation="none""#, "123456");
+        assert!(barcode_label(&page).is_none());
+
+        let page = barcode_page(
+            r#"type="code128B" textLocation="aboveEmbedded""#,
+            "123456",
+        );
+        let field = page
+            .items
+            .iter()
+            .find(|item| item.kind == XfaItemKind::Barcode)
+            .expect("barcode item")
+            .rect;
+        let run = barcode_label(&page).expect("label");
+        assert!((run.rect.top - field.top).abs() < 1e-9);
+        assert!((run.rect.bottom - (field.top - 11.0)).abs() < 1e-9);
+        assert!((run.baseline - (field.top - 10.0)).abs() < 1e-9);
+        let center = (field.left + field.right) / 2.0;
+        assert!((run.rect.left - (center - 15.0)).abs() < 1e-9);
+        assert!((run.rect.right - (center + 15.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn barcode_label_text_mirrors_the_encoders() {
+        // Code 128C pads an odd digit count with 0, like the encoder.
+        let page = barcode_page(r#"type="code128C""#, "123");
+        assert_eq!(barcode_label(&page).expect("label").text, "1230");
+
+        // Code 39 drops the start/stop stars but keeps the input case.
+        let page = barcode_page(r#"type="code3Of9""#, "*abc*");
+        assert_eq!(barcode_label(&page).expect("label").text, "abc");
+
+        // pdfium skips the human-readable text when the value has a space.
+        let page = barcode_page(r#"type="code128B""#, "12 34");
+        assert!(barcode_label(&page).is_none());
+        assert!(page
+            .items
+            .iter()
+            .any(|item| item.kind == XfaItemKind::Barcode));
+
+        // A value the encoder rejects gets no label either.
+        let page = barcode_page(r#"type="ean13""#, "123456789012");
+        assert!(barcode_label(&page).is_none());
+    }
+
+    #[test]
+    fn two_dimensional_barcodes_have_no_label() {
+        for kind in ["QRCode", "pdf417", "dataMatrix"] {
+            let page = barcode_page(&format!(r#"type="{}""#, kind), "123456");
+            assert!(barcode_label(&page).is_none(), "{kind}");
+        }
     }
 
     #[test]
