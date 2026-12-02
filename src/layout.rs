@@ -88,8 +88,12 @@ pub struct XfaBarcode {
     /// `moduleWidth` / `moduleHeight` converted to points.
     pub module_width: Option<f64>,
     pub module_height: Option<f64>,
-    /// `wideNarrowRatio` for Code 39; only 2 and 3 are accepted.
+    /// `wideNarrowRatio` for Code 39 and Codabar; only 2 and 3 are accepted.
     pub wide_narrow_ratio: Option<i8>,
+    /// `startChar` for Codabar (first character of the CData value).
+    pub start_char: Option<char>,
+    /// `endChar` for Codabar.
+    pub end_char: Option<char>,
 }
 
 /// The template `<image aspect>` fit mode, resolved by the shared
@@ -206,6 +210,8 @@ pub enum XfaBarcodeKind {
     Ean13,
     /// EAN-8 (XFA `"ean8"`), 8 digits including the check digit.
     Ean8,
+    /// Codabar (XFA `"codabar"`), start/end delimiters A-D.
+    Codabar,
     /// UPC-A (XFA `"upcA"`), 12 digits including the check digit.
     UpcA,
     /// A type no painter implements yet.
@@ -236,6 +242,8 @@ impl XfaBarcodeKind {
             Self::Ean8
         } else if name.eq_ignore_ascii_case("upcA") {
             Self::UpcA
+        } else if name.eq_ignore_ascii_case("codabar") {
+            Self::Codabar
         } else {
             Self::Other
         }
@@ -3093,7 +3101,8 @@ impl<'a> Builder<'a> {
                 | XfaBarcodeKind::Code39
                 | XfaBarcodeKind::Ean13
                 | XfaBarcodeKind::Ean8
-                | XfaBarcodeKind::UpcA => {}
+                | XfaBarcodeKind::UpcA
+                | XfaBarcodeKind::Codabar => {}
                 XfaBarcodeKind::Other => {
                     self.warn(format!(
                         "{name}: barcode type {kind:?} is not implemented; marker emitted"
@@ -3122,6 +3131,12 @@ impl<'a> Builder<'a> {
                     wide_narrow_ratio: spec
                         .and_then(|b| b.attr("wideNarrowRatio"))
                         .and_then(|raw| raw.trim().parse().ok()),
+                    start_char: spec
+                        .and_then(|b| b.attr("startChar"))
+                        .and_then(|raw| raw.chars().next()),
+                    end_char: spec
+                        .and_then(|b| b.attr("endChar"))
+                        .and_then(|raw| raw.chars().next()),
                 }),
                 image: None,
             };
@@ -7267,6 +7282,10 @@ mod tests {
         assert_eq!(XfaBarcodeKind::from_name("ean8"), XfaBarcodeKind::Ean8);
         assert_eq!(XfaBarcodeKind::from_name("upcA"), XfaBarcodeKind::UpcA);
         assert_eq!(XfaBarcodeKind::from_name("upca"), XfaBarcodeKind::UpcA);
+        assert_eq!(
+            XfaBarcodeKind::from_name("codabar"),
+            XfaBarcodeKind::Codabar
+        );
         assert_eq!(XfaBarcodeKind::from_name("QRCode"), XfaBarcodeKind::QrCode);
         assert_eq!(XfaBarcodeKind::from_name("pdf417"), XfaBarcodeKind::Pdf417);
         assert_eq!(
@@ -7292,6 +7311,35 @@ mod tests {
         assert_eq!(spec.kind, "code3Of9");
         assert_eq!(spec.symbology(), XfaBarcodeKind::Code39);
         assert_eq!(spec.wide_narrow_ratio, Some(2));
+        assert!(
+            !page
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("not implemented")),
+            "warnings: {:?}",
+            page.warnings
+        );
+    }
+
+    #[test]
+    fn codabar_reads_delimiters_and_ratio() {
+        let template = page_template(
+            r#"<field name="CB" x="20mm" y="20mm" w="80mm" h="20mm">
+                 <ui><barcode type="codabar" startChar="N" endChar="*"
+                              wideNarrowRatio="3"/></ui>
+                 <value><text>987</text></value>
+               </field>"#,
+        );
+        let page = layout(&form(&template)).unwrap();
+        let spec = page
+            .items
+            .iter()
+            .find_map(|item| item.barcode.as_ref())
+            .expect("barcode spec");
+        assert_eq!(spec.symbology(), XfaBarcodeKind::Codabar);
+        assert_eq!(spec.start_char, Some('N'));
+        assert_eq!(spec.end_char, Some('*'));
+        assert_eq!(spec.wide_narrow_ratio, Some(3));
         assert!(
             !page
                 .warnings
