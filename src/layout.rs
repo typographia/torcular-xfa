@@ -204,6 +204,8 @@ pub enum XfaBarcodeKind {
     DataMatrix,
     /// Code 128, Code Set B.
     Code128,
+    /// Code 128, Code Set C (XFA `"code128C"`), digit pairs.
+    Code128C,
     /// Code 39 (XFA `"code3Of9"`), wide/narrow ratio 2 or 3.
     Code39,
     /// EAN-13 (XFA `"ean13"`), 13 digits including the check digit.
@@ -222,8 +224,9 @@ impl XfaBarcodeKind {
     /// pdfium looks the XFA `type` string up by its lowercase hash
     /// (FX_HashCode_GetLoweredW, xfa/fxfa/cxfa_ffbarcode.cpp:129-137), so the
     /// match is case-insensitive.  `"code128"` and `"code128B"` both select
-    /// a Code Set B writer (fxbarcode/cfx_barcode.cpp:35-39); `"code128C"`
-    /// is a different code set and stays unimplemented.  Code 39 is spelled
+    /// a Code Set B writer (fxbarcode/cfx_barcode.cpp:35-39), while
+    /// `"code128C"` selects the Code Set C writer (cfx_barcode.cpp:36-37).
+    /// Code 39 is spelled
     /// `"code3Of9"` in XFA (xfa/fxfa/cxfa_ffbarcode.cpp:94).
     pub fn from_name(name: &str) -> Self {
         if name.eq_ignore_ascii_case("QRCode") {
@@ -234,6 +237,8 @@ impl XfaBarcodeKind {
             Self::DataMatrix
         } else if name.eq_ignore_ascii_case("code128") || name.eq_ignore_ascii_case("code128B") {
             Self::Code128
+        } else if name.eq_ignore_ascii_case("code128C") {
+            Self::Code128C
         } else if name.eq_ignore_ascii_case("code3Of9") {
             Self::Code39
         } else if name.eq_ignore_ascii_case("ean13") {
@@ -3098,6 +3103,7 @@ impl<'a> Builder<'a> {
                 // values are reported by the painter, where the encoder runs.
                 XfaBarcodeKind::DataMatrix
                 | XfaBarcodeKind::Code128
+                | XfaBarcodeKind::Code128C
                 | XfaBarcodeKind::Code39
                 | XfaBarcodeKind::Ean13
                 | XfaBarcodeKind::Ean8
@@ -7270,8 +7276,15 @@ mod tests {
                 "{name}"
             );
         }
-        // Code Set C is a different encoding and stays unimplemented.
-        assert_eq!(XfaBarcodeKind::from_name("code128C"), XfaBarcodeKind::Other);
+        // Code 128 also has a Code Set C writer (cfx_barcode.cpp:36-37).
+        assert_eq!(
+            XfaBarcodeKind::from_name("code128C"),
+            XfaBarcodeKind::Code128C
+        );
+        assert_eq!(
+            XfaBarcodeKind::from_name("CODE128C"),
+            XfaBarcodeKind::Code128C
+        );
         // XFA spells Code 39 as "code3Of9"; the bare "code39" is not in
         // pdfium's table and stays unimplemented.
         assert_eq!(XfaBarcodeKind::from_name("code3Of9"), XfaBarcodeKind::Code39);
@@ -7291,6 +7304,31 @@ mod tests {
         assert_eq!(
             XfaBarcodeKind::from_name("dataMatrix"),
             XfaBarcodeKind::DataMatrix
+        );
+    }
+
+    #[test]
+    fn code128c_resolves_to_its_own_symbology() {
+        let template = page_template(
+            r#"<field name="C128C" x="20mm" y="20mm" w="80mm" h="20mm">
+                 <ui><barcode type="code128C"/></ui>
+                 <value><text>123456</text></value>
+               </field>"#,
+        );
+        let page = layout(&form(&template)).unwrap();
+        let spec = page
+            .items
+            .iter()
+            .find_map(|item| item.barcode.as_ref())
+            .expect("barcode spec");
+        assert_eq!(spec.symbology(), XfaBarcodeKind::Code128C);
+        assert!(
+            !page
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("not implemented")),
+            "warnings: {:?}",
+            page.warnings
         );
     }
 
