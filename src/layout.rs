@@ -94,6 +94,10 @@ pub struct XfaBarcode {
     pub start_char: Option<char>,
     /// `endChar` for Codabar.
     pub end_char: Option<char>,
+    /// XFA `checksum="auto"`: Code 39 appends its mod-43 check character to
+    /// the symbol and the label.  Other symbologies ignore it, as their
+    /// writers never read calc_checksum_.
+    pub checksum: bool,
 }
 
 /// The template `<image aspect>` fit mode, resolved by the shared
@@ -3070,6 +3074,11 @@ impl<'a> Builder<'a> {
             let error_correction = spec
                 .and_then(|b| b.attr("errorCorrectionLevel"))
                 .and_then(|level| level.trim().parse::<i32>().ok());
+            // CXFA_Barcode::GetChecksum maps "auto" to true; every other
+            // value returns nullopt and leaves calc_checksum_ alone.
+            let checksum = spec
+                .and_then(|b| b.attr("checksum"))
+                .is_some_and(|raw| raw.trim().eq_ignore_ascii_case("auto"));
             let symbology = XfaBarcodeKind::from_name(&kind);
             match symbology {
                 XfaBarcodeKind::QrCode => {
@@ -3118,7 +3127,7 @@ impl<'a> Builder<'a> {
             }
             // pdfium paints a 1D value as human-readable text by default
             // (textLocation below), on a white strip inside the widget.
-            let label = self.barcode_label(symbology, &value, node, spec, content_box);
+            let label = self.barcode_label(symbology, &value, checksum, node, spec, content_box);
             let item = XfaItem {
                 kind: XfaItemKind::Barcode,
                 name: name.clone(),
@@ -3147,6 +3156,7 @@ impl<'a> Builder<'a> {
                     end_char: spec
                         .and_then(|b| b.attr("endChar"))
                         .and_then(|raw| raw.chars().next()),
+                    checksum,
                 }),
                 image: None,
             };
@@ -3737,6 +3747,7 @@ impl<'a> Builder<'a> {
         &self,
         symbology: XfaBarcodeKind,
         value: &str,
+        checksum: bool,
         node: &El,
         spec: Option<&El>,
         content_box: Tr,
@@ -3745,7 +3756,7 @@ impl<'a> Builder<'a> {
         if location == BarcodeTextLocation::None {
             return None;
         }
-        let text = barcode_label_text(symbology, value)?;
+        let text = barcode_label_text(symbology, value, checksum)?;
         let mut font = node_font(node);
         font.size = font.size.abs().floor();
         if font.size < 1.0 {
@@ -4759,7 +4770,7 @@ fn barcode_text_location(spec: Option<&El>) -> BarcodeTextLocation {
 /// space).  Code 128C pads an odd digit count with 0 (CBC_Code128::Encode),
 /// and Code 39 drops a leading/trailing * while keeping the input case
 /// (BC_OnedCode39Writer::RenderTextContents).
-fn barcode_label_text(symbology: XfaBarcodeKind, value: &str) -> Option<String> {
+fn barcode_label_text(symbology: XfaBarcodeKind, value: &str, checksum: bool) -> Option<String> {
     if !barcode_encodable(symbology, value) {
         return None;
     }
@@ -4773,6 +4784,13 @@ fn barcode_label_text(symbology: XfaBarcodeKind, value: &str) -> Option<String> 
             if let Some(rest) = text.strip_suffix('*') {
                 text = rest.to_string();
             }
+            // The XFA widget forces printCheckDigit on for Code 39, so the
+            // check character appears in the text whenever it is computed.
+            if checksum && !text.is_empty() {
+                if let Some(check) = code39_check_character(&text) {
+                    text.push(check);
+                }
+            }
         }
         _ => {}
     }
@@ -4780,6 +4798,30 @@ fn barcode_label_text(symbology: XfaBarcodeKind, value: &str) -> Option<String> 
         return None;
     }
     Some(text)
+}
+
+/// Mod-43 check character for Code 39, mirroring pdfium CalcCheckSum
+/// (BC_OnedCode39Writer.cpp:63-84).  The label needs it before the painter
+/// encodes the symbol, and layout cannot depend on torcular-content, so the
+/// small table and sum live here too.
+fn code39_check_character(value: &str) -> Option<char> {
+    const CHECKSUM: &str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-. $/+%";
+    let mut chars: Vec<char> = value.chars().collect();
+    if chars.first() == Some(&'*') {
+        chars.remove(0);
+    }
+    if chars.last() == Some(&'*') {
+        chars.pop();
+    }
+    let mut sum = 0usize;
+    for ch in chars {
+        let upper = ch.to_ascii_uppercase();
+        let index = CODE39_TEXT_ALPHABET.find(upper)?;
+        if upper != '*' {
+            sum += index;
+        }
+    }
+    CHECKSUM.chars().nth(sum % CHECKSUM.chars().count())
 }
 
 /// Whether the encoder in torcular-content can turn this value into a
@@ -7593,6 +7635,35 @@ mod tests {
         // A value the encoder rejects gets no label either.
         let page = barcode_page(r#"type="ean13""#, "123456789012");
         assert!(barcode_label(&page).is_none());
+    }
+
+    #[test]
+    fn code39_checksum_appends_the_check_character_to_the_label() {
+        let page = barcode_page(r#"type="code3Of9" checksum="auto""#, "123");
+        assert_eq!(barcode_label(&page).expect("label").text, "1236");
+        assert!(page
+            .items
+            .iter()
+            .find_map(|item| item.barcode.as_ref())
+            .expect("spec")
+            .checksum);
+
+        // XFA forces printCheckDigit on for Code 39, so an explicit false
+        // does not hide the check character.
+        let page = barcode_page(
+            r#"type="code3Of9" checksum="auto" printCheckDigit="false""#,
+            "123",
+        );
+        assert_eq!(barcode_label(&page).expect("label").text, "1236");
+
+        let page = barcode_page(r#"type="code3Of9" checksum="none""#, "123");
+        assert_eq!(barcode_label(&page).expect("label").text, "123");
+        assert!(!page
+            .items
+            .iter()
+            .find_map(|item| item.barcode.as_ref())
+            .expect("spec")
+            .checksum);
     }
 
     #[test]
