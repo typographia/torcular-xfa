@@ -4910,7 +4910,7 @@ fn barcode_encodable(symbology: XfaBarcodeKind, value: &str) -> bool {
                     .all(|ch| CODE39_TEXT_ALPHABET.contains(ch.to_ascii_uppercase()))
         }
         XfaBarcodeKind::Codabar => {
-            (1..=80).contains(&count)
+            (1..=8192).contains(&count)
                 && value
                     .chars()
                     .all(|ch| CODABAR_TEXT_ALPHABET.contains(ch.to_ascii_uppercase()))
@@ -7821,6 +7821,22 @@ mod tests {
                 .any(|warning| warning.contains("not implemented")),
             "warnings: {:?}",
             page.warnings
+        );
+    }
+
+    #[test]
+    fn codabar_accepts_a_value_longer_than_eighty_characters() {
+        let value = "1".repeat(100);
+        let template = page_template(&format!(
+            r#"<field name="CB" x="20mm" y="20mm" w="80mm" h="20mm">
+                 <ui><barcode type="codabar"/></ui>
+                 <value><text>{value}</text></value>
+               </field>"#
+        ));
+        let page = layout(&form(&template)).unwrap();
+        assert!(
+            page.items.iter().any(|item| item.text.is_some()),
+            "a 100-character Codabar must still produce its label"
         );
     }
 
