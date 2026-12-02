@@ -4776,6 +4776,9 @@ fn barcode_label_text(symbology: XfaBarcodeKind, value: &str, checksum: bool) ->
     }
     let mut text = value.to_string();
     match symbology {
+        XfaBarcodeKind::Ean13 | XfaBarcodeKind::Ean8 | XfaBarcodeKind::UpcA => {
+            text = ean_label_digits(symbology, value)?;
+        }
         XfaBarcodeKind::Code128C if value.chars().count() % 2 == 1 => text.push('0'),
         XfaBarcodeKind::Code39 => {
             if let Some(rest) = text.strip_prefix('*') {
@@ -4824,6 +4827,46 @@ fn code39_check_character(value: &str) -> Option<char> {
     CHECKSUM.chars().nth(sum % CHECKSUM.chars().count())
 }
 
+/// EAN/UPC display digits after CBC_EANCode::Preprocess: a value of at most
+/// the family data length is left-padded with zeros and gains the EAN check
+/// digit; a longer value keeps its first full length (13/8/12) and its
+/// supplied check digit.
+fn ean_label_digits(symbology: XfaBarcodeKind, value: &str) -> Option<String> {
+    let max_data = match symbology {
+        XfaBarcodeKind::Ean13 => 12,
+        XfaBarcodeKind::Ean8 => 7,
+        XfaBarcodeKind::UpcA => 11,
+        _ => return None,
+    };
+    if value.is_empty() || !value.chars().all(|ch| ch.is_ascii_digit()) {
+        return None;
+    }
+    let digits: Vec<u8> = value.chars().map(|ch| ch as u8 - b'0').collect();
+    if digits.len() <= max_data {
+        let mut padded = vec![0u8; max_data - digits.len()];
+        padded.extend_from_slice(&digits);
+        let check = ean_check_digit(&padded);
+        padded.push(check);
+        Some(padded.iter().map(|digit| (b'0' + digit) as char).collect())
+    } else {
+        Some(value.chars().take(max_data + 1).collect())
+    }
+}
+
+/// EANCalcChecksum (BC_OnedEANChecksum.cpp:9-22) over data digits.
+fn ean_check_digit(data: &[u8]) -> u8 {
+    let mut odd = 0u32;
+    let mut even = 0u32;
+    for (position, digit) in data.iter().rev().enumerate() {
+        if position % 2 == 0 {
+            odd += u32::from(*digit);
+        } else {
+            even += u32::from(*digit);
+        }
+    }
+    ((10 - (odd * 3 + even) % 10) % 10) as u8
+}
+
 /// Whether the encoder in torcular-content can turn this value into a
 /// symbol.  Layout cannot depend on that crate, so the preconditions live
 /// here too; they mirror xfa_code128, xfa_code39, xfa_codabar and xfa_ean.
@@ -4850,9 +4893,11 @@ fn barcode_encodable(symbology: XfaBarcodeKind, value: &str) -> bool {
                     .chars()
                     .all(|ch| CODABAR_TEXT_ALPHABET.contains(ch.to_ascii_uppercase()))
         }
-        XfaBarcodeKind::Ean13 => count == 13 && digits(),
-        XfaBarcodeKind::Ean8 => count == 8 && digits(),
-        XfaBarcodeKind::UpcA => count == 12 && digits(),
+        // Any non-empty digit string: short values gain zeros and a check
+        // digit, long ones are truncated to the family length.
+        XfaBarcodeKind::Ean13 | XfaBarcodeKind::Ean8 | XfaBarcodeKind::UpcA => {
+            count > 0 && digits()
+        }
         _ => false,
     }
 }
@@ -7632,9 +7677,26 @@ mod tests {
             .iter()
             .any(|item| item.kind == XfaItemKind::Barcode));
 
-        // A value the encoder rejects gets no label either.
-        let page = barcode_page(r#"type="ean13""#, "123456789012");
+        // EAN short values gain zeros and the check digit in the label.
+        let page = barcode_page(r#"type="ean13""#, "123");
+        assert_eq!("0000000001236", barcode_label(&page).expect("label").text);
+        // A non-digit value is rejected by the encoder and has no label.
+        let page = barcode_page(r#"type="ean13""#, "12a");
         assert!(barcode_label(&page).is_none());
+    }
+
+    #[test]
+    fn ean_short_values_gain_padding_and_a_check_digit() {
+        for (kind, value, expected) in [
+            ("ean13", "123", "0000000001236"),
+            ("ean13", "123456789012", "1234567890128"),
+            ("ean13", "12345678901234", "1234567890123"),
+            ("ean8", "1234567", "12345670"),
+            ("upcA", "12345678901", "123456789012"),
+        ] {
+            let page = barcode_page(&format!(r#"type="{}""#, kind), value);
+            assert_eq!(barcode_label(&page).expect(kind).text, expected, "{kind} {value}");
+        }
     }
 
     #[test]
