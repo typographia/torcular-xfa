@@ -222,6 +222,8 @@ pub enum XfaBarcodeKind {
     Ean8,
     /// Codabar (XFA `"codabar"`), start/end delimiters A-D.
     Codabar,
+    /// Interleaved 2 of 5 (XFA `"code2Of5Interleaved"`), digit pairs.
+    Interleaved2Of5,
     /// UPC-A (XFA `"upcA"`), 12 digits including the check digit.
     UpcA,
     /// A type no painter implements yet.
@@ -257,6 +259,8 @@ impl XfaBarcodeKind {
             Self::UpcA
         } else if name.eq_ignore_ascii_case("codabar") {
             Self::Codabar
+        } else if name.eq_ignore_ascii_case("code2Of5Interleaved") {
+            Self::Interleaved2Of5
         } else {
             Self::Other
         }
@@ -3119,7 +3123,8 @@ impl<'a> Builder<'a> {
                 | XfaBarcodeKind::Ean13
                 | XfaBarcodeKind::Ean8
                 | XfaBarcodeKind::UpcA
-                | XfaBarcodeKind::Codabar => {}
+                | XfaBarcodeKind::Codabar
+                | XfaBarcodeKind::Interleaved2Of5 => {}
                 XfaBarcodeKind::Other => {
                     self.warn(format!(
                         "{name}: barcode type {kind:?} is not implemented; marker emitted"
@@ -4831,6 +4836,9 @@ fn barcode_label_text(symbology: XfaBarcodeKind, value: &str, checksum: bool) ->
             text = ean_label_digits(symbology, value)?;
         }
         XfaBarcodeKind::Code128C if value.chars().count() % 2 == 1 => text.push('0'),
+        XfaBarcodeKind::Interleaved2Of5 if value.chars().count() % 2 == 1 => {
+            text.insert(0, '0');
+        }
         XfaBarcodeKind::Code39 => {
             if let Some(rest) = text.strip_prefix('*') {
                 text = rest.to_string();
@@ -4941,6 +4949,7 @@ fn barcode_encodable(symbology: XfaBarcodeKind, value: &str) -> bool {
                     .chars()
                     .all(|ch| CODABAR_TEXT_ALPHABET.contains(ch.to_ascii_uppercase()))
         }
+        XfaBarcodeKind::Interleaved2Of5 => (1..=8192).contains(&count) && digits(),
         // Any non-empty digit string: short values gain zeros and a check
         // digit, long ones are truncated to the family length.
         XfaBarcodeKind::Ean13 | XfaBarcodeKind::Ean8 | XfaBarcodeKind::UpcA => {
@@ -7847,6 +7856,29 @@ mod tests {
             "warnings: {:?}",
             page.warnings
         );
+    }
+
+    #[test]
+    fn interleaved_2of5_pads_an_odd_value_and_labels_it() {
+        let template = page_template(
+            r#"<field name="ITF" x="20mm" y="20mm" w="80mm" h="20mm">
+                 <ui><barcode type="code2Of5Interleaved"/></ui>
+                 <value><text>123</text></value>
+               </field>"#,
+        );
+        let page = layout(&form(&template)).unwrap();
+        let spec = page
+            .items
+            .iter()
+            .find_map(|item| item.barcode.as_ref())
+            .expect("barcode spec");
+        assert_eq!(spec.symbology(), XfaBarcodeKind::Interleaved2Of5);
+        let label = page
+            .items
+            .iter()
+            .find_map(|item| item.text.as_ref())
+            .expect("ITF label");
+        assert_eq!(label.text, "0123");
     }
 
     #[test]
