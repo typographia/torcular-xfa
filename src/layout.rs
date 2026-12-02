@@ -218,6 +218,8 @@ pub enum XfaBarcodeKind {
     Code128A,
     /// Code 39 (XFA `"code3Of9"`), wide/narrow ratio 2 or 3.
     Code39,
+    /// Extended Code 39 (XFA `"code3Of9extended"`), full ASCII via shifts.
+    Code39Extended,
     /// EAN-13 (XFA `"ean13"`), 13 digits including the check digit.
     Ean13,
     /// EAN-8 (XFA `"ean8"`), 8 digits including the check digit.
@@ -259,6 +261,8 @@ impl XfaBarcodeKind {
             Self::Code128A
         } else if name.eq_ignore_ascii_case("code3Of9") {
             Self::Code39
+        } else if name.eq_ignore_ascii_case("code3Of9extended") {
+            Self::Code39Extended
         } else if name.eq_ignore_ascii_case("ean13") {
             Self::Ean13
         } else if name.eq_ignore_ascii_case("ean8") {
@@ -3133,6 +3137,7 @@ impl<'a> Builder<'a> {
                 | XfaBarcodeKind::Code128C
                 | XfaBarcodeKind::Code128A
                 | XfaBarcodeKind::Code39
+                | XfaBarcodeKind::Code39Extended
                 | XfaBarcodeKind::Ean13
                 | XfaBarcodeKind::Ean8
                 | XfaBarcodeKind::UpcA
@@ -4961,6 +4966,9 @@ fn barcode_encodable(symbology: XfaBarcodeKind, value: &str) -> bool {
                 && value
                     .chars()
                     .all(|ch| CODE39_TEXT_ALPHABET.contains(ch.to_ascii_uppercase()))
+        }
+        XfaBarcodeKind::Code39Extended => {
+            (1..=80).contains(&count) && value.chars().all(|ch| (ch as u32) <= 127)
         }
         XfaBarcodeKind::Codabar => {
             (1..=8192).contains(&count)
@@ -7881,6 +7889,29 @@ mod tests {
             "warnings: {:?}",
             page.warnings
         );
+    }
+
+    #[test]
+    fn extended_code39_field_maps_and_labels_the_original_value() {
+        let template = page_template(
+            r#"<field name="C39E" x="20mm" y="20mm" w="80mm" h="20mm">
+                 <ui><barcode type="code3Of9extended"/></ui>
+                 <value><text>abc</text></value>
+               </field>"#,
+        );
+        let page = layout(&form(&template)).unwrap();
+        let spec = page
+            .items
+            .iter()
+            .find_map(|item| item.barcode.as_ref())
+            .expect("barcode spec");
+        assert_eq!(spec.symbology(), XfaBarcodeKind::Code39Extended);
+        let label = page
+            .items
+            .iter()
+            .find_map(|item| item.text.as_ref())
+            .expect("extended Code39 label");
+        assert_eq!(label.text, "abc");
     }
 
     #[test]
