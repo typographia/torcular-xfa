@@ -202,6 +202,8 @@ pub enum XfaBarcodeKind {
     Code128,
     /// Code 39 (XFA `"code3Of9"`), wide/narrow ratio 2 or 3.
     Code39,
+    /// EAN-13 (XFA `"ean13"`), 13 digits including the check digit.
+    Ean13,
     /// A type no painter implements yet.
     Other,
 }
@@ -224,6 +226,8 @@ impl XfaBarcodeKind {
             Self::Code128
         } else if name.eq_ignore_ascii_case("code3Of9") {
             Self::Code39
+        } else if name.eq_ignore_ascii_case("ean13") {
+            Self::Ean13
         } else {
             Self::Other
         }
@@ -3076,7 +3080,10 @@ impl<'a> Builder<'a> {
                 // error-correction level at all (iso/iec 15417), so XFA's
                 // errorCorrectionLevel is ignored for both.  Their empty
                 // values are reported by the painter, where the encoder runs.
-                XfaBarcodeKind::DataMatrix | XfaBarcodeKind::Code128 | XfaBarcodeKind::Code39 => {}
+                XfaBarcodeKind::DataMatrix
+                | XfaBarcodeKind::Code128
+                | XfaBarcodeKind::Code39
+                | XfaBarcodeKind::Ean13 => {}
                 XfaBarcodeKind::Other => {
                     self.warn(format!(
                         "{name}: barcode type {kind:?} is not implemented; marker emitted"
@@ -7245,6 +7252,8 @@ mod tests {
         assert_eq!(XfaBarcodeKind::from_name("code3Of9"), XfaBarcodeKind::Code39);
         assert_eq!(XfaBarcodeKind::from_name("CODE3OF9"), XfaBarcodeKind::Code39);
         assert_eq!(XfaBarcodeKind::from_name("code39"), XfaBarcodeKind::Other);
+        assert_eq!(XfaBarcodeKind::from_name("ean13"), XfaBarcodeKind::Ean13);
+        assert_eq!(XfaBarcodeKind::from_name("EAN13"), XfaBarcodeKind::Ean13);
         assert_eq!(XfaBarcodeKind::from_name("QRCode"), XfaBarcodeKind::QrCode);
         assert_eq!(XfaBarcodeKind::from_name("pdf417"), XfaBarcodeKind::Pdf417);
         assert_eq!(
