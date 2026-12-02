@@ -232,6 +232,8 @@ pub enum XfaBarcodeKind {
     Code93,
     /// Code 11 (XFA `"code11"`), digits and dash with mod-11 checks.
     Code11,
+    /// Code 49 (XFA `"code49"`), stacked ANSI/AIM BC6 rows.
+    Code49,
     /// UPC-A (XFA `"upcA"`), 12 digits including the check digit.
     UpcA,
     /// A type no painter implements yet.
@@ -277,6 +279,8 @@ impl XfaBarcodeKind {
             Self::Code93
         } else if name.eq_ignore_ascii_case("code11") {
             Self::Code11
+        } else if name.eq_ignore_ascii_case("code49") {
+            Self::Code49
         } else {
             Self::Other
         }
@@ -3144,7 +3148,8 @@ impl<'a> Builder<'a> {
                 | XfaBarcodeKind::Codabar
                 | XfaBarcodeKind::Interleaved2Of5
                 | XfaBarcodeKind::Code93
-                | XfaBarcodeKind::Code11 => {}
+                | XfaBarcodeKind::Code11
+                | XfaBarcodeKind::Code49 => {}
                 XfaBarcodeKind::Other => {
                     self.warn(format!(
                         "{name}: barcode type {kind:?} is not implemented; marker emitted"
@@ -7888,6 +7893,27 @@ mod tests {
                 .any(|warning| warning.contains("not implemented")),
             "warnings: {:?}",
             page.warnings
+        );
+    }
+
+    #[test]
+    fn code49_field_maps_without_a_text_label() {
+        let template = page_template(
+            r#"<field name="C49" x="20mm" y="20mm" w="80mm" h="40mm">
+                 <ui><barcode type="code49"/></ui>
+                 <value><text>12345</text></value>
+               </field>"#,
+        );
+        let page = layout(&form(&template)).unwrap();
+        let spec = page
+            .items
+            .iter()
+            .find_map(|item| item.barcode.as_ref())
+            .expect("barcode spec");
+        assert_eq!(spec.symbology(), XfaBarcodeKind::Code49);
+        assert!(
+            page.items.iter().all(|item| item.text.is_none()),
+            "Code 49 is a 2D writer and has no human-readable text"
         );
     }
 
