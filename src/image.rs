@@ -198,12 +198,7 @@ pub fn png_dpi(data: &[u8]) -> Option<f64> {
             return None;
         }
         if chunk == b"pHYs" && length == 9 {
-            let x = u32::from_be_bytes([
-                data[i + 8],
-                data[i + 9],
-                data[i + 10],
-                data[i + 11],
-            ]);
+            let x = u32::from_be_bytes([data[i + 8], data[i + 9], data[i + 10], data[i + 11]]);
             let unit = data[i + 16];
             if x == 0 || unit != 1 {
                 return None;

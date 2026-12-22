@@ -296,10 +296,7 @@ impl XfaForm {
     /// [`Self::field_values`] this never falls back to XFDF, because a
     /// datasets write must not rewrite annotation data.
     pub fn dataset_values(&self) -> Vec<XfaFieldValue> {
-        let Some(xml) = self
-            .packet("datasets")
-            .or_else(|| self.packet("data"))
-        else {
+        let Some(xml) = self.packet("datasets").or_else(|| self.packet("data")) else {
             return Vec::new();
         };
         if xml.contains("<xfdf") {
@@ -318,10 +315,8 @@ impl XfaForm {
     /// The datasets packet XML (`datasets`, or the `data` alias when it is
     /// not XFDF).
     pub fn dataset_packet(&self) -> Option<&str> {
-        self.packet("datasets").or_else(|| {
-            self.packet("data")
-                .filter(|xml| !xml.contains("<xfdf"))
-        })
+        self.packet("datasets")
+            .or_else(|| self.packet("data").filter(|xml| !xml.contains("<xfdf")))
     }
 
     /// `dynamicRender` classification from the config packet.
@@ -998,9 +993,7 @@ pub fn rewrite_dataset_values(xml: &str, edits: &[DatasetEdit]) -> DatasetRewrit
                 let lead = original.len() - original.trim_start().len();
                 let trail = original.len() - original.trim_end().len();
                 let inner = &original[lead..original.len() - trail];
-                let (cdata, text) = if inner.starts_with("<![CDATA[")
-                    && inner.ends_with("]]>")
-                {
+                let (cdata, text) = if inner.starts_with("<![CDATA[") && inner.ends_with("]]>") {
                     (true, &inner["<![CDATA[".len()..inner.len() - "]]>".len()])
                 } else {
                     (false, inner)
@@ -1023,7 +1016,12 @@ pub fn rewrite_dataset_values(xml: &str, edits: &[DatasetEdit]) -> DatasetRewrit
                 local.push((
                     start,
                     end,
-                    format!("{}{}{}", &original[..lead], encoded, &original[original.len() - trail..]),
+                    format!(
+                        "{}{}{}",
+                        &original[..lead],
+                        encoded,
+                        &original[original.len() - trail..]
+                    ),
                 ));
             } else if let Some((tag_start, tag_end, raw_name)) = &leaf.empty_tag {
                 let tag = &xml[*tag_start..*tag_end];
@@ -1128,10 +1126,7 @@ fn rewrite_xdp_datasets(xml: &str, edits: &[DatasetEdit]) -> DatasetRewrite {
     out.push_str(&xml[..start]);
     out.push_str(&packet.xml);
     out.push_str(&xml[end..]);
-    DatasetRewrite {
-        xml: out,
-        ..packet
-    }
+    DatasetRewrite { xml: out, ..packet }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1178,8 +1173,8 @@ fn encode_packet_stream(stream: &Stream, xml: &str) -> Result<Stream, String> {
             xml.as_bytes().to_vec()
         }
         StreamEncoding::Flate => {
-            use flate2::Compression;
             use flate2::write::ZlibEncoder;
+            use flate2::Compression;
             use std::io::Write;
             let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
             encoder
@@ -1237,9 +1232,8 @@ fn dataset_array_entry(
         if !name.eq_ignore_ascii_case("datasets") && !name.eq_ignore_ascii_case("data") {
             continue;
         }
-        let value = resolve(document, &pair[1]).ok_or_else(|| {
-            XfaError::Malformed(format!("packet {name:?} is missing"))
-        })?;
+        let value = resolve(document, &pair[1])
+            .ok_or_else(|| XfaError::Malformed(format!("packet {name:?} is missing")))?;
         match value {
             Object::Stream(_) => {
                 let stream = match &pair[1] {
@@ -1259,7 +1253,10 @@ fn dataset_array_entry(
     Ok(None)
 }
 
-fn locate_packet(document: &Document, acroform_id: torcular_syntax::ObjectId) -> Result<Option<PacketSlot>, XfaError> {
+fn locate_packet(
+    document: &Document,
+    acroform_id: torcular_syntax::ObjectId,
+) -> Result<Option<PacketSlot>, XfaError> {
     let dict = document
         .get_dictionary(acroform_id)
         .map_err(|error| XfaError::Malformed(error.to_string()))?;
@@ -1308,7 +1305,11 @@ fn locate_packet(document: &Document, acroform_id: torcular_syntax::ObjectId) ->
     }
 }
 
-fn packet_stream<'a>(document: &'a Document, slot: &PacketSlot, acroform_id: torcular_syntax::ObjectId) -> Result<&'a Stream, XfaError> {
+fn packet_stream<'a>(
+    document: &'a Document,
+    slot: &PacketSlot,
+    acroform_id: torcular_syntax::ObjectId,
+) -> Result<&'a Stream, XfaError> {
     let object = match slot {
         PacketSlot::XdpObject(id) | PacketSlot::ArrayStream { stream: id } => document
             .get_object(*id)
@@ -1974,7 +1975,8 @@ mod tests {
 
     #[test]
     fn rewrite_expands_an_empty_element() {
-        let xml = "<xfa:datasets><xfa:data><form1><city a=\"1\"/></form1></xfa:data></xfa:datasets>";
+        let xml =
+            "<xfa:datasets><xfa:data><form1><city a=\"1\"/></form1></xfa:data></xfa:datasets>";
         let out = rewrite_dataset_values(
             xml,
             &[DatasetEdit {
@@ -2059,7 +2061,10 @@ mod tests {
             .unwrap();
         let xfa = acroform.get(b"XFA").unwrap().as_array().unwrap();
         let stream = xfa[3].as_stream().unwrap();
-        assert_eq!(stream.dict.get(b"Filter").unwrap().as_name().unwrap(), b"FlateDecode");
+        assert_eq!(
+            stream.dict.get(b"Filter").unwrap().as_name().unwrap(),
+            b"FlateDecode"
+        );
     }
 
     #[test]
@@ -2083,7 +2088,10 @@ mod tests {
         .expect("datasets packet");
         assert_eq!(report.applied.len(), 1);
         let form = XfaForm::from_document(&document).unwrap().unwrap();
-        assert!(form.packet("datasets").unwrap().contains("<city>Berlin</city>"));
+        assert!(form
+            .packet("datasets")
+            .unwrap()
+            .contains("<city>Berlin</city>"));
         assert!(form.packet("template").unwrap().contains("subform"));
         assert_eq!(form.kind(), XfaKind::Static);
     }
@@ -2113,7 +2121,6 @@ mod tests {
         let xfa = acroform.get(b"XFA").unwrap().as_array().unwrap();
         assert!(xfa[3].as_stream().unwrap().dict.get(b"Filter").is_err());
     }
-
 
     #[test]
     fn write_ignores_the_xfdf_data_alias() {
