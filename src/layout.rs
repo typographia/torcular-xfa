@@ -1282,12 +1282,20 @@ struct Builder<'a> {
     excl_values: Vec<Option<String>>,
 }
 
-/// One row kept for a table fragment: the element plus the column widths
-/// resolved for the table, so every fragment uses the same columns.
+/// One planned cell in a table row: its grid column and spans.
+#[derive(Clone, Debug)]
+struct TablePlacedCell {
+    cell: El,
+    column: usize,
+    col_span: usize,
+    row_span: usize,
+}
+
+/// One row kept for a table fragment: the element plus its placed cells.
 #[derive(Clone, Debug)]
 struct TableRowPlan {
     row: El,
-    widths: Vec<f64>,
+    cells: Vec<TablePlacedCell>,
 }
 
 /// The tail of a table that continues on the next page.  The data scope is
@@ -1297,6 +1305,7 @@ struct TableRowPlan {
 struct PendingTable {
     table_name: String,
     rows: Vec<TableRowPlan>,
+    columns: Vec<f64>,
     scope: Option<XfaDatasetNode>,
     path: Vec<PathSegment>,
 }
@@ -2920,10 +2929,9 @@ impl<'a> Builder<'a> {
 
     /// Static table: each row is a subform with layout="row" and the table's
     /// columnWidths gives the column widths (XFA template table layout).
-    /// Every cell in a row gets the column width and the row height, which
-    /// is the tallest cell's explicit h, minH or content line height.
-    /// Only static geometry is handled: colSpan, rowSpan and nested tables
-    /// are reported and laid out as one ordinary cell.
+    /// Cells fill the grid in row order; `colSpan` widens a cell across the
+    /// following columns and `rowSpan` lets it cover the following rows so
+    /// their cells flow into the remaining free columns.
     fn layout_table(&mut self, table: &El, area: Tr, split: bool, at_flow_top: bool) -> f64 {
         let table_name = table.attr("name").unwrap_or("table").to_string();
         let rows: Vec<&El> = table
@@ -2951,19 +2959,7 @@ impl<'a> Builder<'a> {
             self.warn(format!("{table_name}: table has no row subforms; skipped"));
             return 0.0;
         }
-
-        let declared = parse_column_widths(table.attr("columnWidths"), area.w);
-        if declared.is_none() {
-            self.warn(format!(
-                "{table_name}: columnWidths is missing or invalid; columns are equal width"
-            ));
-        }
-
-        // Measure every row before emitting anything.  The single-page path
-        // keeps the original rule: a table that does not fit is skipped
-        // whole.  The paginated body flow instead splits at row boundaries
-        // and carries the tail to the next page.
-        let mut planned: Vec<TableRowPlan> = Vec::with_capacity(rows.len());
+        let mut row_defs: Vec<(&El, Vec<&El>)> = Vec::new();
         for row in &rows {
             let cells = row_cells(row);
             if cells.is_empty() {
@@ -2973,15 +2969,103 @@ impl<'a> Builder<'a> {
                 ));
                 continue;
             }
-            let widths = self.row_widths(&table_name, row, &cells, declared.as_deref(), area.w);
-            planned.push(TableRowPlan {
-                row: (*row).clone(),
-                widths,
-            });
+            row_defs.push((row, cells));
+        }
+        if row_defs.is_empty() {
+            self.warn(format!("{table_name}: table has no cells; skipped"));
+            return 0.0;
         }
 
+        let declared = parse_column_widths(table.attr("columnWidths"), area.w);
+        if declared.is_none() {
+            self.warn(format!(
+                "{table_name}: columnWidths is missing or invalid; columns are equal width"
+            ));
+        }
+        let grid_columns = match declared.as_ref() {
+            Some(widths) if !widths.is_empty() => widths.len(),
+            _ => row_defs
+                .iter()
+                .map(|(_, cells)| {
+                    cells
+                        .iter()
+                        .map(|cell| span_attr(cell, "colSpan"))
+                        .sum::<usize>()
+                })
+                .max()
+                .unwrap_or(1)
+                .max(1),
+        };
+        let columns = match declared {
+            Some(widths) if widths.len() == grid_columns => widths,
+            Some(widths) => {
+                self.warn(format!(
+                    "{table_name}: {} columnWidths for {grid_columns} grid columns; equal columns used",
+                    widths.len()
+                ));
+                equal_columns(area.w, grid_columns)
+            }
+            None => equal_columns(area.w, grid_columns),
+        };
+
+        let mut occupied = vec![vec![false; grid_columns]; row_defs.len()];
+        let mut planned: Vec<TableRowPlan> = Vec::with_capacity(row_defs.len());
+        for (row_index, (row, cells)) in row_defs.iter().enumerate() {
+            let mut column = 0usize;
+            let mut placed_cells = Vec::new();
+            for cell in cells {
+                while column < grid_columns && occupied[row_index][column] {
+                    column += 1;
+                }
+                if column >= grid_columns {
+                    self.warn(format!(
+                        "{table_name}: row \"{}\" has cells beyond {grid_columns} columns; extra cells ignored",
+                        row.attr("name").unwrap_or("")
+                    ));
+                    break;
+                }
+                let mut col_span = span_attr(cell, "colSpan").min(grid_columns - column);
+                let mut row_span = span_attr(cell, "rowSpan").min(row_defs.len() - row_index);
+                while col_span > 1
+                    && (row_index..row_index + row_span).any(|r| {
+                        (column..column + col_span).any(|c| occupied[r][c])
+                    })
+                {
+                    col_span -= 1;
+                }
+                while row_span > 1
+                    && (row_index + row_span - 1 < row_defs.len())
+                    && (column..column + col_span)
+                        .any(|c| occupied[row_index + row_span - 1][c])
+                {
+                    row_span -= 1;
+                }
+                for r in row_index..row_index + row_span {
+                    for c in column..column + col_span {
+                        occupied[r][c] = true;
+                    }
+                }
+                placed_cells.push(TablePlacedCell {
+                    cell: (*cell).clone(),
+                    column,
+                    col_span,
+                    row_span,
+                });
+                column += col_span;
+            }
+            planned.push(TableRowPlan {
+                row: (*row).clone(),
+                cells: placed_cells,
+            });
+        }
+        if planned.is_empty() {
+            self.warn(format!("{table_name}: table has no cells; skipped"));
+            return 0.0;
+        }
+
+        let heights = self.table_row_heights(&table_name, &planned);
+        let total: f64 = heights.iter().sum();
         if !split {
-            let total = self.table_rows_height(&table_name, &planned);
             if total > area.h + 0.001 {
                 self.warn(format!(
                     "{table_name}: {total:.2}pt does not fit the remaining {:.2}pt; table skipped",
@@ -2989,30 +3073,42 @@ impl<'a> Builder<'a> {
                 ));
                 return 0.0;
             }
-            self.place_table_rows(&table_name, &planned, area);
+            self.place_table_row_range(&table_name, &planned, 0, &heights, &columns, area);
             return total;
         }
 
-        let placed = self.place_table_rows(&table_name, &planned, area);
+        let mut placed = 0usize;
+        let mut used = 0.0;
+        while placed < heights.len() && used + heights[placed] <= area.h + 0.001 {
+            used += heights[placed];
+            placed += 1;
+        }
         if placed == planned.len() {
-            return self.table_rows_height(&table_name, &planned[..placed]);
+            self.place_table_row_range(&table_name, &planned, 0, &heights, &columns, area);
+            return used;
         }
         if placed == 0 && at_flow_top {
-            // Not even one row fits the top of a column/page: the row is
-            // taller than the page, so it gets the page to itself instead of
-            // being dropped.  Rows are never split.
-            let height = self.table_row_height(&table_name, &planned[0]);
+            let height = heights[0];
             self.warn(format!(
                 "{table_name}: row \"{}\" is {height:.2}pt tall, taller than the {:.2}pt content area; placed without splitting",
                 planned[0].row.attr("name").unwrap_or(""),
                 area.h
             ));
-            self.place_table_row(&planned[0], area, area.y, height);
-            planned.drain(..1);
-            if !planned.is_empty() {
+            self.place_table_row_range(
+                &table_name,
+                &planned[..1],
+                0,
+                &heights[..1],
+                &columns,
+                area,
+            );
+            let mut pending_rows = planned;
+            pending_rows.drain(..1);
+            if !pending_rows.is_empty() {
                 self.pending_table = Some(PendingTable {
                     table_name,
-                    rows: planned,
+                    rows: pending_rows,
+                    columns,
                     scope: self.data_scope.clone(),
                     path: self.path.clone(),
                 });
@@ -3020,18 +3116,26 @@ impl<'a> Builder<'a> {
             return height;
         }
 
-        // Some rows fit; the rest start the next page.  When none fits the
-        // space left on this page, consume that space so no later child runs
-        // before the table's continuation.
-        let consumed = self.table_rows_height(&table_name, &planned[..placed]);
-        planned.drain(..placed);
-        if !planned.is_empty() {
+        if placed > 0 {
+            self.place_table_row_range(
+                &table_name,
+                &planned[..placed],
+                0,
+                &heights[..placed],
+                &columns,
+                area,
+            );
+        }
+        let mut pending_rows = planned;
+        pending_rows.drain(..placed);
+        if !pending_rows.is_empty() {
             self.warn(format!(
                 "{table_name}: table does not fit the remaining content area; continued on the next page"
             ));
             self.pending_table = Some(PendingTable {
                 table_name,
-                rows: planned,
+                rows: pending_rows,
+                columns,
                 scope: self.data_scope.clone(),
                 path: self.path.clone(),
             });
@@ -3039,57 +3143,107 @@ impl<'a> Builder<'a> {
         if placed == 0 {
             return area.h;
         }
-        consumed
+        used
     }
 
-    /// Row height as measured now.  Fragments recompute it, so a row whose
-    /// content changed between pages would still size itself.
-    fn table_row_height(&mut self, table_name: &str, plan: &TableRowPlan) -> f64 {
-        let cells = row_cells(&plan.row);
-        self.row_height(table_name, &cells)
-    }
-
-    fn table_rows_height(&mut self, table_name: &str, plans: &[TableRowPlan]) -> f64 {
-        plans
+    /// Computes each row height from its single-row cells, then grows the
+    /// last spanned row when a rowSpan cell needs more vertical space.
+    fn table_row_heights(&mut self, table_name: &str, plans: &[TableRowPlan]) -> Vec<f64> {
+        let mut heights: Vec<f64> = plans
             .iter()
-            .map(|plan| self.table_row_height(table_name, plan))
-            .sum()
+            .map(|plan| {
+                plan.cells
+                    .iter()
+                    .filter(|cell| cell.row_span == 1)
+                    .map(|cell| self.cell_height(table_name, &cell.cell))
+                    .fold(0.0, f64::max)
+            })
+            .collect();
+        for (row_index, plan) in plans.iter().enumerate() {
+            for cell in plan.cells.iter().filter(|cell| cell.row_span > 1) {
+                let end = (row_index + cell.row_span).min(plans.len());
+                let span_height: f64 = heights[row_index..end].iter().sum();
+                let needed = self.cell_height(table_name, &cell.cell);
+                if needed > span_height + 0.001 {
+                    heights[end - 1] += needed - span_height;
+                }
+            }
+        }
+        heights
     }
 
-    /// Places the leading rows that fit the area height from the top of
-    /// the area, returning how many were placed.  Column widths come from
-    /// the plan so every fragment of one table keeps the same columns; row
-    /// heights and cell borders are recomputed here.
-    fn place_table_rows(&mut self, table_name: &str, plans: &[TableRowPlan], area: Tr) -> usize {
-        let mut placed = 0usize;
+    /// Places `plans[row_start..]` from the top of `area` using their local
+    /// row heights; a cell's rowSpan height is the sum of the spanned rows.
+    fn place_table_row_range(
+        &mut self,
+        table_name: &str,
+        plans: &[TableRowPlan],
+        row_start: usize,
+        heights: &[f64],
+        columns: &[f64],
+        area: Tr,
+    ) -> usize {
         let mut y = area.y;
-        let mut used = 0.0;
-        for plan in plans {
-            let height = self.table_row_height(table_name, plan);
-            if used + height > area.h + 0.001 {
-                break;
-            }
-            self.place_table_row(plan, area, y, height);
+        let mut placed = 0usize;
+        for (index, plan) in plans.iter().enumerate() {
+            let height = heights.get(index).copied().unwrap_or(0.0);
+            self.place_table_row(
+                table_name,
+                plan,
+                row_start + index,
+                heights,
+                columns,
+                area,
+                y,
+                height,
+            );
             y += height;
-            used += height;
             placed += 1;
         }
         placed
     }
 
-    fn place_table_row(&mut self, plan: &TableRowPlan, area: Tr, y: f64, height: f64) {
+    fn place_table_row(
+        &mut self,
+        _table_name: &str,
+        plan: &TableRowPlan,
+        row_index: usize,
+        heights: &[f64],
+        columns: &[f64],
+        area: Tr,
+        y: f64,
+        height: f64,
+    ) {
         let pushed = self.push_path(plan.row.attr("name").unwrap_or(""));
-        let cells = row_cells(&plan.row);
-        self.place_row(
-            &cells,
-            &plan.widths,
-            Tr {
-                x: area.x,
-                y,
-                w: area.w,
-                h: height,
-            },
-        );
+        for placed_cell in &plan.cells {
+            let mut x = area.x;
+            for width in columns.iter().take(placed_cell.column) {
+                x += *width;
+            }
+            let mut width = 0.0;
+            for offset in 0..placed_cell.col_span {
+                if let Some(column_width) = columns.get(placed_cell.column + offset) {
+                    width += *column_width;
+                }
+            }
+            let end = (row_index + placed_cell.row_span).min(heights.len());
+            let mut span_height: f64 = heights
+                .get(row_index..end)
+                .map(|slice| slice.iter().sum())
+                .unwrap_or(0.0);
+            if span_height < height {
+                span_height = height;
+            }
+            self.layout_cell(
+                &placed_cell.cell,
+                Tr {
+                    x,
+                    y,
+                    w: width,
+                    h: span_height,
+                },
+            );
+        }
         if pushed {
             self.pop_path();
         }
@@ -3106,30 +3260,48 @@ impl<'a> Builder<'a> {
         let saved_path = std::mem::replace(&mut self.path, pending.path.clone());
         let saved_scope = std::mem::replace(&mut self.data_scope, pending.scope.clone());
         let result = (|| {
-            let mut y = area.y;
-            let mut used = 0.0;
+            let heights = self.table_row_heights(&pending.table_name, &pending.rows);
             let mut placed = 0usize;
-            while placed < pending.rows.len() {
-                let height = self.table_row_height(&pending.table_name, &pending.rows[placed]);
-                if used + height > area.h + 0.001 {
-                    break;
-                }
-                self.place_table_row(&pending.rows[placed], area, y, height);
-                y += height;
-                used += height;
+            let mut used = 0.0;
+            while placed < pending.rows.len()
+                && used + heights[placed] <= area.h + 0.001
+            {
+                used += heights[placed];
                 placed += 1;
             }
+            let y;
             if placed == 0 && !pending.rows.is_empty() {
-                let height = self.table_row_height(&pending.table_name, &pending.rows[0]);
+                let height = heights[0];
                 self.warn(format!(
                     "{}: row \"{}\" is {height:.2}pt tall, taller than the {:.2}pt content area; placed without splitting",
                     pending.table_name,
                     pending.rows[0].row.attr("name").unwrap_or(""),
                     area.h
                 ));
-                self.place_table_row(&pending.rows[0], area, area.y, height);
+                self.place_table_row(
+                    &pending.table_name,
+                    &pending.rows[0],
+                    0,
+                    &heights[..1],
+                    &pending.columns,
+                    area,
+                    area.y,
+                    height,
+                );
                 y = area.y + height;
                 placed = 1;
+            } else {
+                if placed > 0 {
+                    self.place_table_row_range(
+                        &pending.table_name,
+                        &pending.rows[..placed],
+                        0,
+                        &heights[..placed],
+                        &pending.columns,
+                        area,
+                    );
+                }
+                y = area.y + used;
             }
             pending.rows.drain(..placed);
             let done = pending.rows.is_empty();
@@ -3270,20 +3442,6 @@ impl<'a> Builder<'a> {
 
     fn layout_cell_inner(&mut self, cell: &El, pos: Tr) {
         let cell_name = cell.attr("name").unwrap_or("");
-        if let Some(span) = cell.attr("colSpan") {
-            if span.trim() != "1" {
-                self.warn(format!(
-                    "cell \"{cell_name}\": colSpan=\"{span}\" is not implemented; one column used"
-                ));
-            }
-        }
-        if let Some(span) = cell.attr("rowSpan") {
-            if span.trim() != "1" {
-                self.warn(format!(
-                    "cell \"{cell_name}\": rowSpan=\"{span}\" is not implemented; one row used"
-                ));
-            }
-        }
         match cell.name.as_str() {
             "field" | "draw" => self.layout_leaf(cell, pos),
             "subform" => {
@@ -5639,6 +5797,13 @@ pub(crate) fn resolve_value(node: &El) -> Option<String> {
 
 /// Cells are the positioned children of a row; a nested subform in a cell
 /// is one cell, not a set of cells.
+fn span_attr(el: &El, name: &str) -> usize {
+    el.attr(name)
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(1)
+}
+
 fn row_cells(row: &El) -> Vec<&El> {
     row.children
         .iter()
@@ -6850,6 +7015,54 @@ mod tests {
             .warnings
             .iter()
             .any(|warning| warning.contains("columnWidths is missing")));
+    }
+
+    #[test]
+    fn table_col_and_row_spans_place_cells_on_the_grid() {
+        let template = page_template(
+            r#"<subform name="Table" layout="table" columnWidths="100pt 100pt 100pt">
+              <subform name="Row1" layout="row">
+                <draw name="A" colSpan="2" h="20pt"><border><edge/></border><value><text>A</text></value></draw>
+                <draw name="B" h="20pt"><border><edge/></border><value><text>B</text></value></draw>
+              </subform>
+              <subform name="Row2" layout="row">
+                <draw name="C" rowSpan="2" h="50pt"><border><edge/></border><value><text>C</text></value></draw>
+                <draw name="D" h="20pt"><border><edge/></border><value><text>D</text></value></draw>
+                <draw name="E" h="20pt"><border><edge/></border><value><text>E</text></value></draw>
+              </subform>
+              <subform name="Row3" layout="row">
+                <draw name="F" h="20pt"><border><edge/></border><value><text>F</text></value></draw>
+                <draw name="G" h="20pt"><border><edge/></border><value><text>G</text></value></draw>
+              </subform>
+            </subform>"#,
+        );
+        let page = layout(&form(&template)).unwrap();
+        let (area_x, area_y) = (18.0, 18.0);
+        let a = cell_box(&page, "A");
+        assert!((a.left - area_x).abs() < 0.01);
+        assert!((a.width() - 200.0).abs() < 0.01);
+        assert!((a.height() - 20.0).abs() < 0.01);
+        let b = cell_box(&page, "B");
+        assert!((b.left - (area_x + 200.0)).abs() < 0.01);
+        assert!((b.width() - 100.0).abs() < 0.01);
+        let c = cell_box(&page, "C");
+        assert!((page.height - c.top - (area_y + 20.0)).abs() < 0.01);
+        assert!((c.height() - 50.0).abs() < 0.01);
+        let d = cell_box(&page, "D");
+        assert!((d.left - (area_x + 100.0)).abs() < 0.01);
+        assert!((page.height - d.top - (area_y + 20.0)).abs() < 0.01);
+        // Row 3 has only F and G: the occupied first column is skipped.
+        let f = cell_box(&page, "F");
+        assert!((f.left - (area_x + 100.0)).abs() < 0.01);
+        assert!((page.height - f.top - (area_y + 40.0)).abs() < 0.01);
+        assert!((f.height() - 30.0).abs() < 0.01, "row 3 grows for the rowSpan cell");
+        let g = cell_box(&page, "G");
+        assert!((g.left - (area_x + 200.0)).abs() < 0.01);
+        assert!((g.height() - 30.0).abs() < 0.01);
+        assert!(page
+            .warnings
+            .iter()
+            .all(|warning| !warning.contains("is not implemented")));
     }
 
     #[test]
