@@ -1338,6 +1338,7 @@ mod tests {
             seen_activities.push(request.activity);
             assert!(request.program.contains("xfa.form"));
             assert!(request.program.contains("rawValue"));
+            assert!(request.program.contains("getLocale: function"));
             match request.activity {
                 XfaScriptActivity::Initialize => {
                     Ok("TJSX1\nreset=0\nu=form1.body.A=from%20init\n".to_string())

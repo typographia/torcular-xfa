@@ -471,13 +471,29 @@ function __xfa_resolve_node(raw, basePath) {
 }
 var xfa = {
   host: {
+    language: "en",
+    version: "4.0",
     resetData: function () {
       __xfa_reset = true;
       __xfa_restore_defaults();
       __xfa_writes = Object.create(null);
     },
-    messageBox: function () {},
-    beep: function () {}
+    messageBox: function () { return 1; },
+    beep: function () {},
+    getLocale: function () { return "en-US"; },
+    setLocale: function (locale) {
+      if (typeof locale === "string" && locale.length > 0) {
+        this.language = locale.split(/[-_]/)[0];
+      }
+    },
+    setFocus: function (target) { if (target) { xfa.event.target = target; } },
+    getFocus: function () { return xfa.event.target; },
+    openList: function () {},
+    closeList: function () {},
+    exportData: function () { return false; },
+    importData: function () { return false; },
+    print: function () { return true; },
+    submitData: function () { return false; }
   },
   event: {
     change: "",
