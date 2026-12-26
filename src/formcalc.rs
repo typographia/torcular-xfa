@@ -324,6 +324,12 @@ fn tokenize(source: &str, tokens_used: &mut usize) -> Result<Vec<Token>, String>
     Ok(tokens)
 }
 
+#[derive(Clone, Debug)]
+struct FunctionDef {
+    params: Vec<String>,
+    body: Vec<Token>,
+}
+
 struct Context<'a, 'h> {
     entries: &'a [PathEntry],
     repeatable_paths: &'a BTreeSet<String>,
@@ -340,6 +346,7 @@ struct Context<'a, 'h> {
     tokens_used: usize,
     eval_depth: usize,
     uuid_counter: u64,
+    functions: BTreeMap<String, FunctionDef>,
 }
 
 impl Context<'_, '_> {
@@ -613,6 +620,8 @@ impl Interpreter<'_, '_, '_> {
             self.parse_for()
         } else if self.peek_keyword("foreach") {
             self.parse_foreach()
+        } else if self.peek_keyword("func") {
+            self.parse_function()
         } else if self.peek_keyword("var") {
             self.parse_var()
         } else if self.peek_keyword("return") {
@@ -1196,6 +1205,103 @@ impl Interpreter<'_, '_, '_> {
         Ok(None)
     }
 
+    fn parse_function(&mut self) -> Result<Option<Value>, String> {
+        self.enter()?;
+        let result = (|| {
+            if !self.bump_keyword("func") {
+                return Err("expected func".to_string());
+            }
+            let Some(Token::Ident(name)) = self.bump() else {
+                return Err("expected function name after func".to_string());
+            };
+            self.bump_symbol("(")?;
+            let mut params = Vec::new();
+            self.skip_expression_newlines();
+            if !self.peek_symbol(")") {
+                loop {
+                    self.skip_expression_newlines();
+                    let Some(Token::Ident(param)) = self.bump() else {
+                        return Err("expected parameter name in function definition".to_string());
+                    };
+                    if params.iter().any(|existing| existing == &param) {
+                        return Err(format!("duplicate function parameter {param:?}"));
+                    }
+                    if params.len() >= MAX_XFA_FORMCALC_LOCALS {
+                        return Err(format!(
+                            "function exceeds {MAX_XFA_FORMCALC_LOCALS} parameters"
+                        ));
+                    }
+                    params.push(param);
+                    self.skip_expression_newlines();
+                    if self.peek_symbol(",") {
+                        self.bump();
+                        self.skip_expression_newlines();
+                        continue;
+                    }
+                    break;
+                }
+            }
+            self.bump_symbol(")")?;
+            self.skip_newlines();
+            if !self.bump_keyword("do") {
+                return Err("expected do after function signature".to_string());
+            }
+            let body_start = self.pos;
+            let mut index = body_start;
+            let mut body_end = None;
+            while index < self.tokens.len() {
+                if matches!(&self.tokens[index], Token::Ident(keyword) if keyword.eq_ignore_ascii_case("endfunc"))
+                {
+                    body_end = Some(index);
+                    break;
+                }
+                index += 1;
+            }
+            let Some(body_end) = body_end else {
+                return Err("expected endfunc".to_string());
+            };
+            let body = self.tokens[body_start..body_end].to_vec();
+            self.pos = body_end + 1;
+            let lower = name.to_ascii_lowercase();
+            if self.ctx.functions.contains_key(&lower) {
+                return Err(format!("duplicate FormCalc function {name:?}"));
+            }
+            self.ctx.functions.insert(lower, FunctionDef { params, body });
+            Ok(None)
+        })();
+        self.leave();
+        result
+    }
+
+    fn call_user_function(&mut self, key: &str, args: Vec<Value>) -> Result<Value, String> {
+        let Some(function) = self.ctx.functions.get(key).cloned() else {
+            return Err(format!("unsupported function {key}"));
+        };
+        if args.len() != function.params.len() {
+            return Err(format!(
+                "function {key} expects {} arguments, got {}",
+                function.params.len(),
+                args.len()
+            ));
+        }
+        let mut locals = BTreeMap::new();
+        for (name, value) in function.params.iter().zip(args) {
+            locals.insert(name.clone(), value);
+        }
+        let depth = self.depth;
+        let ctx = &mut *self.ctx;
+        let mut nested = Interpreter {
+            tokens: function.body,
+            pos: 0,
+            ctx,
+            depth,
+            locals,
+            flow: None,
+        };
+        let last = nested.run()?;
+        Ok(last.unwrap_or(Value::Null))
+    }
+
     fn flatten_foreach_values(values: Vec<Value>) -> Result<Vec<Value>, String> {
         let mut out = Vec::new();
         let mut stack: Vec<Value> = values.into_iter().rev().collect();
@@ -1615,6 +1721,10 @@ impl Interpreter<'_, '_, '_> {
                 let value = self.eval_builtin(args)?;
                 return Ok(value);
             }
+            let lower = name.to_ascii_lowercase();
+            if self.ctx.functions.contains_key(&lower) {
+                return self.call_user_function(&lower, args);
+            }
             let mut host = self.ctx.builtin_host();
             formcalc_builtins::call(name, args, &mut host)
         })();
@@ -1872,6 +1982,7 @@ pub(crate) fn evaluate_with_timezone<'h>(
         tokens_used,
         eval_depth: 0,
         uuid_counter: 0,
+        functions: BTreeMap::new(),
     };
     let mut interpreter = Interpreter {
         tokens,
@@ -2048,6 +2159,56 @@ mod tests {
         assert_eq!(
             run("Format(\"$9,999,999.99\", 1234567.89)", "form1.Total").unwrap(),
             "$1,234,567.89"
+        );
+    }
+
+    #[test]
+    fn user_defined_functions_support_parameters_recursion_and_state_writes() {
+        assert_eq!(
+            run(
+                "func add(a, b) do\n  return a + b\nendfunc\nadd(2, 3)",
+                "form1.Total"
+            )
+            .unwrap(),
+            "5"
+        );
+        assert_eq!(
+            run(
+                "func fact(n) do\n  if (n <= 1) then\n    return 1\n  endif\n  return n * fact(n - 1)\nendfunc\nfact(5)",
+                "form1.Total"
+            )
+            .unwrap(),
+            "120"
+        );
+        assert_eq!(
+            run(
+                "func sum_to(n) do\n  var i\n  var total\n  total = 0\n  for i = 1 upto n do\n    total = total + i\n  endfor\n  return total\nendfunc\nsum_to(10)",
+                "form1.Total"
+            )
+            .unwrap(),
+            "55"
+        );
+        assert_eq!(
+            run(
+                "func set_total(x) do\n  form1.Total = x\n  return x\nendfunc\nset_total(42)",
+                "form1.Total"
+            )
+            .unwrap(),
+            "42"
+        );
+        assert!(run("func add(a, b) do\n  return a + b\nendfunc\nadd(1)", "form1.Total").is_err());
+        assert!(run(
+            "func loop(n) do\n  return loop(n + 1)\nendfunc\nloop(0)",
+            "form1.Total"
+        )
+        .is_err());
+        assert_eq!(
+            run(
+                "func double(x) do\n  return x * 2\nendfunc\nvar r\nr = double(21)\nr",
+                "form1.Total"
+            )
+            .unwrap(),
+            "42"
         );
     }
 
