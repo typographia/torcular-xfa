@@ -1859,6 +1859,7 @@ impl<'a> Builder<'a> {
             Some("row") => return self.layout_row(container, area, None),
             Some("position") => return self.layout_position(container, area),
             Some("lr-tb") => return self.layout_lr_tb(container, area),
+            Some("rl-tb") => return self.layout_rl_tb(container, area),
             Some(other) => {
                 self.warn(format!(
                     "layout=\"{other}\" is not implemented; laid out as tb without wrapping"
@@ -1866,6 +1867,57 @@ impl<'a> Builder<'a> {
             }
         }
         self.walk_tb(container, area)
+    }
+
+    fn layout_rl_tb(&mut self, container: &El, area: Tr) -> f64 {
+        let margin = container.child("margin");
+        let inset = |side: &str| margin.and_then(|m| measure_attr(m, side)).unwrap_or(0.0);
+        let inset_top = inset("topInset");
+        let inset_bottom = inset("bottomInset");
+        let area = area.deflate(
+            inset("leftInset"),
+            inset_top,
+            inset("rightInset"),
+            inset_bottom,
+        );
+        let mut cursor_x = area.x + area.w;
+        let mut cursor_y = area.y;
+        let mut row_height = 0.0f64;
+        for child in &container.children {
+            match child.name.as_str() {
+                "field" | "draw" | "subform" | "exclGroup" => {}
+                _ => continue,
+            }
+            let child_width = measure_attr(child, "w").unwrap_or(area.w).max(0.0);
+            if child_width <= cursor_x - area.x {
+                // fits on the current row
+            } else if cursor_x < area.x + area.w {
+                cursor_x = area.x + area.w;
+                cursor_y += row_height;
+                row_height = 0.0;
+            }
+            let child_area = Tr {
+                x: cursor_x - child_width,
+                y: cursor_y,
+                w: child_width,
+                h: area.h - (cursor_y - area.y),
+            };
+            let (_, bottom) =
+                self.walk_tb_child(child, child_area, cursor_y, false, false, false);
+            let height = (bottom - cursor_y).max(0.0);
+            if height > row_height {
+                row_height = height;
+            }
+            cursor_x -= child_width;
+            if area.x - cursor_x > 1e-6 {
+                self.warn(format!(
+                    "container \"{}\" rl-tb content exceeds width {:.2}pt",
+                    container.attr("name").unwrap_or(""),
+                    area.w
+                ));
+            }
+        }
+        cursor_y + row_height - area.y + inset_top + inset_bottom
     }
 
     /// Lays out one flow child at `cursor_y` and returns the new cursor plus
@@ -3444,15 +3496,17 @@ impl<'a> Builder<'a> {
         let cell_name = cell.attr("name").unwrap_or("");
         match cell.name.as_str() {
             "field" | "draw" => self.layout_leaf(cell, pos),
-            "subform" => {
-                if matches!(cell.attr("layout"), Some("table") | Some("row")) {
-                    self.warn(format!(
-                        "cell \"{cell_name}\": nested {} is laid out as a plain cell",
-                        cell.attr("layout").unwrap_or("")
-                    ));
+            "subform" => match cell.attr("layout") {
+                Some("table") => {
+                    let _ = self.layout_table(cell, pos, false, true);
                 }
-                self.walk_tb(cell, pos);
-            }
+                Some("row") => {
+                    let _ = self.layout_row(cell, pos, None);
+                }
+                _ => {
+                    self.walk_tb(cell, pos);
+                }
+            },
             "exclGroup" => {
                 self.walk_container(cell, pos);
             }
@@ -8979,6 +9033,48 @@ mod tests {
         let (a, b, c) = (item("A"), item("B"), item("C"));
         assert_eq!(a.rect.top, b.rect.top);
         assert!(b.rect.left > a.rect.left);
+        assert!(c.rect.top < a.rect.top);
+        assert!((c.rect.left - a.rect.left).abs() < 0.01);
+    }
+
+    #[test]
+    fn rl_tb_layout_flows_right_to_left_and_wraps() {
+        let form = form(r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+          <subform name="form1" layout="tb">
+            <pageSet>
+              <pageArea name="A">
+                <medium short="300pt" long="300pt"/>
+                <contentArea x="0pt" y="0pt" w="300pt" h="300pt"/>
+              </pageArea>
+            </pageSet>
+            <subform name="form1body" layout="tb">
+            <subform name="row" layout="rl-tb" w="220pt" h="100pt">
+              <draw name="A" w="100pt" h="20pt">
+                <value><text>A</text></value>
+                <font size="12pt"/>
+              </draw>
+              <draw name="B" w="100pt" h="20pt">
+                <value><text>B</text></value>
+                <font size="12pt"/>
+              </draw>
+              <draw name="C" w="100pt" h="20pt">
+                <value><text>C</text></value>
+                <font size="12pt"/>
+              </draw>
+            </subform>
+            </subform>
+          </subform>
+        </template>"#);
+        let page = layout(&form).unwrap();
+        let item = |name: &str| {
+            page.items
+                .iter()
+                .find(|item| item.name == name)
+                .unwrap_or_else(|| panic!("missing {name}"))
+        };
+        let (a, b, c) = (item("A"), item("B"), item("C"));
+        assert_eq!(a.rect.top, b.rect.top);
+        assert!(b.rect.left < a.rect.left);
         assert!(c.rect.top < a.rect.top);
         assert!((c.rect.left - a.rect.left).abs() < 0.01);
     }
