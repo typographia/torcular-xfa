@@ -652,6 +652,7 @@ fn new_builder<'a>(
         pending_repeat: None,
         pending_fragment: None,
         runtime_values: BTreeMap::new(),
+        runtime_instances: BTreeMap::new(),
         repeatable_paths: BTreeSet::new(),
         path: Vec::new(),
         excl_values: Vec::new(),
@@ -738,6 +739,20 @@ fn normalize_runtime_values(
     for (key, value) in raw {
         if let Some(canonical) = canonicalize_path(key, entries, "", repeatable) {
             out.insert(canonical, value.clone());
+        }
+    }
+    out
+}
+
+fn normalize_runtime_instances(
+    raw: &BTreeMap<String, usize>,
+    entries: &[PathEntry],
+    repeatable: &BTreeSet<String>,
+) -> BTreeMap<String, usize> {
+    let mut out = BTreeMap::new();
+    for (key, count) in raw {
+        if let Some(canonical) = canonicalize_path(key, entries, "", repeatable) {
+            out.insert(canonical, (*count).min(256));
         }
     }
     out
@@ -1257,6 +1272,8 @@ struct Builder<'a> {
     pending_fragment: Option<PendingFragment>,
     /// Runtime values normalized to canonical indexed SOM paths.
     runtime_values: BTreeMap<String, String>,
+    /// Runtime repeated-subform instance counts normalized to SOM paths.
+    runtime_instances: BTreeMap<String, usize>,
     /// Canonical paths of template nodes that carry an `<occur>` repeat.
     repeatable_paths: BTreeSet<String>,
     /// SOM path of the node currently being laid out.
@@ -1327,6 +1344,11 @@ impl<'a> Builder<'a> {
         collect_template_paths(template, "", &mut entries, &mut seen, &mut repeatable);
         self.runtime_values =
             normalize_runtime_values(&self.form.runtime_values, &entries, &repeatable);
+        self.runtime_instances = normalize_runtime_instances(
+            &self.form.runtime_instances,
+            &entries,
+            &repeatable,
+        );
         self.repeatable_paths = repeatable;
     }
 
@@ -2813,9 +2835,34 @@ impl<'a> Builder<'a> {
         result
     }
 
-    /// Number of instances to create: the datasets element count wins over
-    /// `initial`, `max` truncates, and `min` pads with empty instances.
+    /// Number of instances to create: runtime `instanceManager` overrides
+    /// win, then the datasets element count over `initial`; `max` truncates
+    /// and `min` pads with empty instances.
     fn repeat_count(&mut self, name: &str, occur: Occur, data_count: usize) -> usize {
+        let path = format_som_path(&self.path);
+        let runtime = self
+            .runtime_instances
+            .get(&path)
+            .copied()
+            .or_else(|| self.runtime_instances.get(&unindexed_path(&path)).copied());
+        if let Some(mut count) = runtime {
+            if let Some(max) = occur.max {
+                if count > max {
+                    self.warn(format!(
+                        "{name}: runtime instance count {count} exceeds occur max=\"{max}\"; {max} laid out"
+                    ));
+                    count = max;
+                }
+            }
+            if count < occur.min {
+                self.warn(format!(
+                    "{name}: runtime instance count {count} is below occur min=\"{}\"; {} laid out",
+                    occur.min, occur.min
+                ));
+                count = occur.min;
+            }
+            return count;
+        }
         let mut count = if data_count > 0 {
             data_count
         } else {

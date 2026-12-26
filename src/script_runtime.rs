@@ -215,6 +215,8 @@ pub(crate) const JS_RUNTIME_PRELUDE: &str = r#"
 var __xfa_state = Object.create(null);
 var __xfa_defaults = Object.create(null);
 var __xfa_writes = Object.create(null);
+var __xfa_instances = Object.create(null);
+var __xfa_instance_writes = Object.create(null);
 var __xfa_reset = false;
 var __xfa_nodes = Object.create(null);
 var __xfa_entries = [];
@@ -295,8 +297,64 @@ function __xfa_attach_som(root, raw, object) {
     }
   }
 }
+function __xfa_instance_unindexed(path) {
+  return String(path).replace(/\[[0-9]+\]/g, "");
+}
+function __xfa_instance_base(path) {
+  return String(path).replace(/\[[0-9]+\]$/, "");
+}
+function __xfa_init_instances(path, count) {
+  __xfa_instances[path] = count;
+}
+function __xfa_instance_count(path) {
+  var base = __xfa_instance_base(path);
+  var value = __xfa_instances[base];
+  if (value === undefined) value = __xfa_instances[__xfa_instance_unindexed(base)];
+  if (value === undefined) value = 1;
+  return (typeof value === "number" && value >= 0) ? value : 1;
+}
+function __xfa_set_instances(path, count) {
+  var base = __xfa_instance_base(path);
+  if (!__xfa_is_repeatable(__xfa_instance_unindexed(base))) return false;
+  var value = Number(count);
+  if (!isFinite(value)) return false;
+  value = Math.floor(value);
+  if (value < 0) value = 0;
+  if (value > 256) value = 256;
+  if (__xfa_instance_count(base) !== value) {
+    __xfa_instances[base] = value;
+    __xfa_instance_writes[base] = value;
+  }
+  return true;
+}
+function __xfa_add_instances(path, count) {
+  var base = __xfa_instance_base(path);
+  if (!__xfa_is_repeatable(__xfa_instance_unindexed(base))) return __xfa_instance_count(base);
+  var delta = Number(count === undefined || count === null ? 1 : count);
+  if (!isFinite(delta) || delta < 0) return __xfa_instance_count(base);
+  var next = Math.min(256, __xfa_instance_count(base) + Math.floor(delta));
+  __xfa_set_instances(base, next);
+  return __xfa_instance_count(base);
+}
+function __xfa_remove_instances(path, count) {
+  var base = __xfa_instance_base(path);
+  if (!__xfa_is_repeatable(__xfa_instance_unindexed(base))) return __xfa_instance_count(base);
+  var delta = Number(count === undefined || count === null ? 1 : count);
+  if (!isFinite(delta) || delta < 0) return __xfa_instance_count(base);
+  var next = Math.max(0, __xfa_instance_count(base) - Math.floor(delta));
+  __xfa_set_instances(base, next);
+  return __xfa_instance_count(base);
+}
 function __xfa_make(path, name, kind, is_field) {
-  var object = { name: name, path: path, somExpression: path, kind: kind, isField: is_field, count: 1 };
+  var object = { name: name, path: path, somExpression: path, kind: kind, isField: is_field };
+  Object.defineProperty(object, "count", {
+    enumerable: true,
+    get: function () { return __xfa_instance_count(path); }
+  });
+  Object.defineProperty(object, "length", {
+    enumerable: true,
+    get: function () { return __xfa_instance_count(path); }
+  });
   Object.defineProperty(object, "rawValue", {
     enumerable: true,
     get: function () { return __xfa_get(path); },
@@ -317,8 +375,18 @@ function __xfa_make(path, name, kind, is_field) {
     get: function () { return __xfa_get(path) === ""; }
   });
   object.resolveNode = function (raw) { return __xfa_resolve_node(raw, path); };
-  object.addInstance = function () {};
-  object.removeInstance = function () { return 0; };
+  var instance_manager = {
+    get count() { return __xfa_instance_count(path); },
+    set count(value) { __xfa_set_instances(path, value); },
+    get length() { return __xfa_instance_count(path); },
+    addInstance: function (count) { return __xfa_add_instances(path, count); },
+    removeInstance: function (count) { return __xfa_remove_instances(path, count); },
+    setInstances: function (count) { return __xfa_set_instances(path, count); }
+  };
+  object.instanceManager = instance_manager;
+  object.addInstance = function (count) { return __xfa_add_instances(path, count); };
+  object.removeInstance = function (count) { return __xfa_remove_instances(path, count); };
+  object.setInstances = function (count) { return __xfa_set_instances(path, count); };
   return object;
 }
 function __xfa_is_repeatable(path) {

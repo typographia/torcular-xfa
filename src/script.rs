@@ -32,7 +32,7 @@ use crate::script_runtime;
 use crate::som::{
     canonicalize_path, canonicalize_path_scoped, parse_som_path, unindexed_path, PathEntry,
 };
-use crate::{XfaFieldValue, XfaForm, XfaFormCalcClock};
+use crate::{XfaFieldValue, XfaForm, XfaFormCalcClock, XfaInstanceUpdate};
 
 /// Longest single XFA script accepted (bytes).
 pub const MAX_XFA_SCRIPT_BYTES: usize = 256 * 1024;
@@ -251,6 +251,8 @@ pub struct XfaScriptSkip {
 pub struct XfaScriptOutcome {
     /// Final field/node updates in SOM-path order.
     pub updates: Vec<XfaFieldValue>,
+    /// Runtime repeated-subform instance count changes in SOM-path order.
+    pub instance_updates: Vec<XfaInstanceUpdate>,
     /// Script evaluations that completed, in execution order.
     pub executed: Vec<XfaScriptExecution>,
     /// Scripts that were not executed (FormCalc, host/runtime errors).
@@ -417,6 +419,17 @@ impl XfaForm {
         host: &mut H,
     ) -> Result<XfaScriptOutcome, XfaScriptError> {
         let (nodes, scripts, entries, repeatable_paths) = self.collect_scripts()?;
+        let mut instances: BTreeMap<String, usize> = BTreeMap::new();
+        for (key, count) in &self.runtime_instances {
+            if let Some(canonical) =
+                canonicalize_path(key, &entries, "", &repeatable_paths)
+            {
+                if repeatable_paths.contains(&unindexed_path(&canonical)) {
+                    instances.insert(canonical, (*count).min(256));
+                }
+            }
+        }
+        let initial_instances = instances.clone();
         let defaults: BTreeMap<String, String> = nodes
             .iter()
             .map(|node| (node.path.clone(), node.default_value.clone()))
@@ -456,6 +469,7 @@ impl XfaForm {
                             &repeatable_paths,
                             &mut state,
                             &mut updates,
+                            &mut instances,
                             &mut outcome,
                             &mut skipped_seen,
                             host,
@@ -484,6 +498,7 @@ impl XfaForm {
                     &repeatable_paths,
                     &mut state,
                     &mut updates,
+                    &mut instances,
                     &mut outcome,
                     &mut skipped_seen,
                     host,
@@ -495,6 +510,11 @@ impl XfaForm {
         outcome.updates = updates
             .into_iter()
             .map(|(path, value)| XfaFieldValue { path, value })
+            .collect();
+        outcome.instance_updates = instances
+            .into_iter()
+            .filter(|(path, count)| initial_instances.get(path) != Some(count))
+            .map(|(path, count)| XfaInstanceUpdate { path, count })
             .collect();
         Ok(outcome)
     }
@@ -917,6 +937,7 @@ fn execute_script<H: XfaScriptHost + ?Sized>(
     repeatable_paths: &BTreeSet<String>,
     state: &mut BTreeMap<String, String>,
     updates: &mut BTreeMap<String, String>,
+    instances: &mut BTreeMap<String, usize>,
     outcome: &mut XfaScriptOutcome,
     skipped_seen: &mut BTreeSet<(String, String, String)>,
     host: &mut H,
@@ -995,6 +1016,7 @@ fn execute_script<H: XfaScriptHost + ?Sized>(
         defaults,
         entries,
         repeatable_paths,
+        instances,
         script,
         capture_result,
     )?;
@@ -1017,7 +1039,7 @@ fn execute_script<H: XfaScriptHost + ?Sized>(
             return Ok(false);
         }
     };
-    let (parsed_updates, reset) = match parse_host_output(&output) {
+    let (parsed_updates, parsed_instances, reset) = match parse_host_output(&output) {
         Ok(parsed) => parsed,
         Err(error) => {
             record_skip(
@@ -1048,6 +1070,29 @@ fn execute_script<H: XfaScriptHost + ?Sized>(
         };
         state.insert(path.clone(), value.clone());
         updates.insert(path, value);
+    }
+    for (raw_path, count) in parsed_instances {
+        let Some(path) =
+            canonicalize_path(&raw_path, entries, &script.target_path, repeatable_paths)
+        else {
+            record_skip(
+                outcome,
+                skipped_seen,
+                script,
+                format!("unresolved instance path {raw_path:?}"),
+            );
+            continue;
+        };
+        if path.ends_with(']') || !repeatable_paths.contains(&unindexed_path(&path)) {
+            record_skip(
+                outcome,
+                skipped_seen,
+                script,
+                format!("instance path {raw_path:?} is not a repeatable subform"),
+            );
+            continue;
+        }
+        instances.insert(path, count.min(256));
     }
     outcome.executed.push(XfaScriptExecution {
         activity: script.activity.as_str().to_string(),
@@ -1088,6 +1133,7 @@ fn build_program(
     defaults: &BTreeMap<String, String>,
     entries: &[PathEntry],
     repeatable_paths: &BTreeSet<String>,
+    runtime_instances: &BTreeMap<String, usize>,
     script: &ScriptSpec,
     capture_result: bool,
 ) -> Result<String, XfaScriptError> {
@@ -1121,15 +1167,26 @@ fn build_program(
         if let Ok(segments) = parse_som_path(&node.path) {
             let mut prefix = String::new();
             for segment in segments {
-                if !prefix.is_empty() {
-                    prefix.push('.');
-                }
-                prefix.push_str(&segment.name);
+                let base = if prefix.is_empty() {
+                    segment.name.clone()
+                } else {
+                    format!("{prefix}.{}", segment.name)
+                };
                 if let Some(index) = segment.index {
-                    let entry = repeat_counts.entry(prefix.clone()).or_default();
-                    *entry = (*entry).max(index.saturating_add(1));
+                    if repeatable_paths.contains(&unindexed_path(&base)) {
+                        let entry = repeat_counts.entry(base.clone()).or_default();
+                        *entry = (*entry).max(index.saturating_add(1));
+                    }
+                    prefix = format!("{base}[{index}]");
+                } else {
+                    prefix = base;
                 }
             }
+        }
+    }
+    for (path, count) in runtime_instances {
+        if !path.ends_with(']') && repeatable_paths.contains(&unindexed_path(path)) {
+            repeat_counts.insert(path.clone(), (*count).min(256));
         }
     }
     for (index, node) in nodes.iter().enumerate() {
@@ -1168,15 +1225,11 @@ fn build_program(
         }
     }
     for (path, count) in repeat_counts {
-        program.push_str("if (__xfa_nodes[");
+        program.push_str("__xfa_init_instances(");
         program.push_str(&js_string_literal(&path));
-        program.push_str("]) { var __xfa_repeat_node = __xfa_nodes[");
-        program.push_str(&js_string_literal(&path));
-        program.push_str("]; __xfa_repeat_node.count = ");
+        program.push_str(", ");
         program.push_str(&count.to_string());
-        program.push_str("; __xfa_repeat_node.length = ");
-        program.push_str(&count.to_string());
-        program.push_str("; }\n");
+        program.push_str(");\n");
     }
 
     program.push_str("var __xfa_source = ");
@@ -1202,6 +1255,11 @@ fn build_program(
 for (var __xfa_path in __xfa_writes) {
   if (Object.prototype.hasOwnProperty.call(__xfa_writes, __xfa_path)) {
     __xfa_lines.push("u=" + encodeURIComponent(__xfa_path) + "=" + encodeURIComponent(__xfa_writes[__xfa_path]));
+  }
+}
+for (var __xfa_ipath in __xfa_instance_writes) {
+  if (Object.prototype.hasOwnProperty.call(__xfa_instance_writes, __xfa_ipath)) {
+    __xfa_lines.push("i=" + encodeURIComponent(__xfa_ipath) + "=" + __xfa_instance_writes[__xfa_ipath]);
   }
 }
 __xfa_lines.join("\n");
@@ -1245,12 +1303,15 @@ fn hex_digit(byte: u8) -> Option<u8> {
     }
 }
 
-fn parse_host_output(output: &str) -> Result<(Vec<(String, String)>, bool), String> {
+fn parse_host_output(
+    output: &str,
+) -> Result<(Vec<(String, String)>, Vec<(String, usize)>, bool), String> {
     let mut lines = output.lines();
     if lines.next().map(str::trim) != Some(RESULT_PREFIX) {
         return Err("missing TJSX1 result header".to_string());
     }
     let mut updates = Vec::new();
+    let mut instances = Vec::new();
     let mut reset = false;
     let mut total = 0usize;
     for line in lines {
@@ -1267,9 +1328,23 @@ fn parse_host_output(output: &str) -> Result<(Vec<(String, String)>, bool), Stri
                 return Err("result value too large".to_string());
             }
             updates.push((path, value));
+        } else if let Some(rest) = line.strip_prefix("i=") {
+            let Some((raw_path, raw_count)) = rest.split_once('=') else {
+                return Err("malformed instance line".to_string());
+            };
+            let path = percent_decode(raw_path);
+            let count = raw_count
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| "malformed instance count".to_string())?;
+            total += path.len();
+            if path.len() > MAX_XFA_VALUE_BYTES || total > MAX_XFA_VALUE_BYTES * 4 {
+                return Err("result value too large".to_string());
+            }
+            instances.push((path, count.min(256)));
         }
     }
-    Ok((updates, reset))
+    Ok((updates, instances, reset))
 }
 
 #[cfg(test)]
@@ -1326,6 +1401,7 @@ mod tests {
             }],
             named_images: BTreeMap::new(),
             runtime_values: BTreeMap::new(),
+            runtime_instances: BTreeMap::new(),
         }
     }
 
@@ -1544,6 +1620,7 @@ xfa.host.resetData()</script>
             }],
             named_images: BTreeMap::new(),
             runtime_values: BTreeMap::new(),
+            runtime_instances: BTreeMap::new(),
         }
     }
 
@@ -1610,6 +1687,7 @@ xfa.host.resetData()</script>
             }],
             named_images: BTreeMap::new(),
             runtime_values: BTreeMap::new(),
+            runtime_instances: BTreeMap::new(),
         };
         let mut host = |_request: &XfaScriptRequest<'_>| -> Result<String, XfaScriptError> {
             panic!("FormCalc must not call the JavaScript host")
@@ -1711,6 +1789,7 @@ xfa.host.resetData()</script>
             }],
             named_images: BTreeMap::new(),
             runtime_values: BTreeMap::new(),
+            runtime_instances: BTreeMap::new(),
         };
         let seen = std::cell::RefCell::new(Vec::new());
         let mut host = |request: &XfaScriptRequest<'_>| {
@@ -1769,6 +1848,7 @@ xfa.host.resetData()</script>
             }],
             named_images: BTreeMap::new(),
             runtime_values: BTreeMap::new(),
+            runtime_instances: BTreeMap::new(),
         };
         let outcome = form.run_load_scripts(&mut ()).unwrap();
         assert_eq!(outcome.value_for("Total"), Some("4"));
@@ -1805,6 +1885,7 @@ xfa.host.resetData()</script>
             }],
             named_images: BTreeMap::new(),
             runtime_values: BTreeMap::new(),
+            runtime_instances: BTreeMap::new(),
         };
         let mut seen = Vec::new();
         let mut host = |request: &XfaScriptRequest<'_>| {
@@ -1849,6 +1930,7 @@ xfa.host.resetData()</script>
             }],
             named_images: BTreeMap::new(),
             runtime_values: BTreeMap::new(),
+            runtime_instances: BTreeMap::new(),
         };
         let mut seen = Vec::new();
         let mut host = |request: &XfaScriptRequest<'_>| {
@@ -1933,6 +2015,7 @@ xfa.host.resetData()</script>
             ],
             named_images: BTreeMap::new(),
             runtime_values: BTreeMap::new(),
+            runtime_instances: BTreeMap::new(),
         };
         let outcome = form.run_load_scripts(&mut ()).unwrap();
         assert!(outcome.skipped.is_empty(), "{:?}", outcome.skipped);
@@ -1989,6 +2072,90 @@ xfa.host.resetData()</script>
     }
 
     #[test]
+    fn instance_manager_updates_repeat_count_and_layout() {
+        const TEMPLATE: &str = r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+          <subform name="form1" layout="tb">
+            <pageSet><pageArea name="Page1"><contentArea x="0" y="0" w="400pt" h="400pt"/><medium short="400pt" long="400pt"/></pageArea></pageSet>
+            <subform name="body" x="0" y="0" w="400pt" h="400pt">
+              <subform name="Items" layout="tb" x="0" y="0" w="400pt">
+                <occur max="-1"/>
+                <field name="V" x="10pt" y="0pt" w="100pt" h="20pt">
+                  <ui><textEdit/></ui><font typeface="Helvetica"/>
+                  <value><text>x</text></value>
+                </field>
+              </subform>
+              <field name="Go" x="10pt" y="60pt" w="100pt" h="20pt">
+                <ui><textEdit/></ui><font typeface="Helvetica"/>
+                <value><text>go</text></value>
+                <event activity="click">
+                  <script contentType="application/x-javascript">this.instanceManager.addInstance(2);</script>
+                </event>
+              </field>
+            </subform>
+          </subform>
+        </template>"#;
+        let form = XfaForm {
+            packets: vec![XfaPacket {
+                name: "template".to_string(),
+                data: TEMPLATE.to_string(),
+            }],
+            named_images: BTreeMap::new(),
+            runtime_values: BTreeMap::new(),
+            runtime_instances: BTreeMap::new(),
+        };
+        let mut seen = Vec::new();
+        let mut host = |request: &XfaScriptRequest<'_>| {
+            seen.push(request.program.to_string());
+            Ok("TJSX1\nreset=0\ni=form1.body.Items=3\n".to_string())
+        };
+        let outcome = form.run_click_scripts("Go", &mut host).unwrap();
+        assert!(outcome.skipped.is_empty(), "{:?}", outcome.skipped);
+        assert_eq!(
+            outcome.instance_updates,
+            vec![XfaInstanceUpdate {
+                path: "form1.body.Items".to_string(),
+                count: 3,
+            }]
+        );
+        let program = &seen[0];
+        assert!(program.contains("instanceManager"), "{program}");
+        assert!(program.contains("__xfa_init_instances(\"form1.body.Items\", 1)"));
+        let repeated_form = form.with_instance_updates(&outcome.instance_updates);
+        let texts = layout_texts(&repeated_form);
+        assert_eq!(texts.iter().filter(|text| *text == "x").count(), 3);
+        assert_eq!(repeated_form.runtime_instances().get("form1.body.Items"), Some(&3));
+        let next = repeated_form.run_click_scripts("Go", &mut |_: &XfaScriptRequest<'_>| {
+            Ok("TJSX1\nreset=0\ni=form1.body.Items=1\n".to_string())
+        }).unwrap();
+        assert_eq!(
+            next.instance_updates,
+            vec![XfaInstanceUpdate {
+                path: "form1.body.Items".to_string(),
+                count: 1,
+            }]
+        );
+        let shrunk = repeated_form.with_instance_updates(&next.instance_updates);
+        assert_eq!(layout_texts(&shrunk).iter().filter(|text| *text == "x").count(), 1);
+    }
+
+    #[test]
+    fn invalid_instance_updates_are_skipped() {
+        let form = form();
+        let mut host = |_request: &XfaScriptRequest<'_>| {
+            Ok("TJSX1\nreset=0\ni=form1.body.A=2\ni=form1.body.Items[0]=2\ni=nope=2\n"
+                .to_string())
+        };
+        let outcome = form
+            .run_scripts(&[XfaScriptActivity::Initialize], &mut host)
+            .unwrap();
+        assert!(outcome.instance_updates.is_empty());
+        assert!(outcome
+            .skipped
+            .iter()
+            .any(|skip| skip.reason.contains("not a repeatable subform")));
+    }
+
+    #[test]
     fn formcalc_clock_and_network_follow_the_script_host_policy() {
         struct PolicyHost {
             clock: XfaFormCalcClock,
@@ -2042,6 +2209,7 @@ xfa.host.resetData()</script>
             }],
             named_images: BTreeMap::new(),
             runtime_values: BTreeMap::new(),
+            runtime_instances: BTreeMap::new(),
         };
         let mut host = PolicyHost {
             clock: XfaFormCalcClock {

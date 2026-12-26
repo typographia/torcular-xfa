@@ -120,6 +120,16 @@ pub struct XfaFieldValue {
     pub value: String,
 }
 
+/// One runtime repeated-subform instance count update produced by scripts
+/// (`subform.instanceManager.addInstance` / `removeInstance` / `setInstances`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct XfaInstanceUpdate {
+    /// Canonical SOM path of the repeated subform container.
+    pub path: String,
+    /// Number of instances requested at runtime.
+    pub count: usize,
+}
+
 /// UTC clock reading exposed to FormCalc `Date()` and `Time()`.
 ///
 /// Hosts can override the reading through
@@ -241,6 +251,8 @@ pub struct XfaForm {
     /// Runtime field values (e.g. updates produced by XFA scripts).  These
     /// override the template value and datasets during layout.
     runtime_values: BTreeMap<String, String>,
+    /// Runtime repeated-subform instance counts produced by scripts.
+    runtime_instances: BTreeMap<String, usize>,
 }
 
 impl XfaForm {
@@ -288,6 +300,7 @@ impl XfaForm {
             packets,
             named_images,
             runtime_values: BTreeMap::new(),
+            runtime_instances: BTreeMap::new(),
         }))
     }
 
@@ -310,6 +323,31 @@ impl XfaForm {
             updates
                 .iter()
                 .map(|update| (update.path.clone(), update.value.clone())),
+        )
+    }
+
+    /// Runtime repeated-subform instance counts produced by scripts.
+    pub fn runtime_instances(&self) -> &BTreeMap<String, usize> {
+        &self.runtime_instances
+    }
+
+    /// Returns a copy of the form with runtime repeated-subform counts set.
+    pub fn with_instance_counts(
+        &self,
+        counts: impl IntoIterator<Item = (String, usize)>,
+    ) -> Self {
+        let mut form = self.clone();
+        form.runtime_instances.extend(counts);
+        form
+    }
+
+    /// Returns a copy of the form with the instance updates from a script
+    /// run applied.
+    pub fn with_instance_updates(&self, updates: &[XfaInstanceUpdate]) -> Self {
+        self.with_instance_counts(
+            updates
+                .iter()
+                .map(|update| (update.path.clone(), update.count)),
         )
     }
 
