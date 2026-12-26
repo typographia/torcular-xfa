@@ -324,7 +324,7 @@ fn tokenize(source: &str, tokens_used: &mut usize) -> Result<Vec<Token>, String>
     Ok(tokens)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct FunctionDef {
     params: Vec<String>,
     body: Vec<Token>,
@@ -585,6 +585,7 @@ impl Interpreter<'_, '_, '_> {
     }
 
     fn run(&mut self) -> Result<Option<Value>, String> {
+        self.pre_register_functions()?;
         let mut last = None;
         self.skip_separators();
         while self.peek().is_some() {
@@ -1205,25 +1206,38 @@ impl Interpreter<'_, '_, '_> {
         Ok(None)
     }
 
-    fn parse_function(&mut self) -> Result<Option<Value>, String> {
-        self.enter()?;
-        let result = (|| {
-            if !self.bump_keyword("func") {
-                return Err("expected func".to_string());
+    fn scan_function(
+        tokens: &[Token],
+        start: usize,
+    ) -> Result<(String, Vec<String>, usize, usize), String> {
+        let Some(Token::Ident(keyword)) = tokens.get(start) else {
+            return Err("expected func".to_string());
+        };
+        if !keyword.eq_ignore_ascii_case("func") {
+            return Err("expected func".to_string());
+        }
+        let mut index = start + 1;
+        let Some(Token::Ident(name)) = tokens.get(index) else {
+            return Err("expected function name after func".to_string());
+        };
+        let name = name.clone();
+        index += 1;
+        match tokens.get(index) {
+            Some(Token::Symbol(symbol)) if symbol == "(" => index += 1,
+            _ => return Err("expected '(' after function name".to_string()),
+        }
+        let mut params = Vec::new();
+        loop {
+            while matches!(tokens.get(index), Some(Token::Newline)) {
+                index += 1;
             }
-            let Some(Token::Ident(name)) = self.bump() else {
-                return Err("expected function name after func".to_string());
-            };
-            self.bump_symbol("(")?;
-            let mut params = Vec::new();
-            self.skip_expression_newlines();
-            if !self.peek_symbol(")") {
-                loop {
-                    self.skip_expression_newlines();
-                    let Some(Token::Ident(param)) = self.bump() else {
-                        return Err("expected parameter name in function definition".to_string());
-                    };
-                    if params.iter().any(|existing| existing == &param) {
+            match tokens.get(index) {
+                Some(Token::Symbol(symbol)) if symbol == ")" => {
+                    index += 1;
+                    break;
+                }
+                Some(Token::Ident(param)) => {
+                    if params.iter().any(|existing| existing == param) {
                         return Err(format!("duplicate function parameter {param:?}"));
                     }
                     if params.len() >= MAX_XFA_FORMCALC_LOCALS {
@@ -1231,42 +1245,103 @@ impl Interpreter<'_, '_, '_> {
                             "function exceeds {MAX_XFA_FORMCALC_LOCALS} parameters"
                         ));
                     }
-                    params.push(param);
-                    self.skip_expression_newlines();
-                    if self.peek_symbol(",") {
-                        self.bump();
-                        self.skip_expression_newlines();
+                    params.push(param.clone());
+                    index += 1;
+                    while matches!(tokens.get(index), Some(Token::Newline)) {
+                        index += 1;
+                    }
+                    if matches!(tokens.get(index), Some(Token::Symbol(symbol)) if symbol == ",")
+                    {
+                        index += 1;
                         continue;
                     }
-                    break;
+                    match tokens.get(index) {
+                        Some(Token::Symbol(symbol)) if symbol == ")" => {
+                            index += 1;
+                            break;
+                        }
+                        _ => {
+                            return Err(
+                                "expected ',' or ')' in function definition".to_string()
+                            );
+                        }
+                    }
+                }
+                _ => {
+                    return Err("expected parameter name in function definition".to_string());
                 }
             }
-            self.bump_symbol(")")?;
-            self.skip_newlines();
-            if !self.bump_keyword("do") {
-                return Err("expected do after function signature".to_string());
+        }
+        while matches!(tokens.get(index), Some(Token::Newline)) {
+            index += 1;
+        }
+        match tokens.get(index) {
+            Some(Token::Ident(word)) if word.eq_ignore_ascii_case("do") => index += 1,
+            _ => return Err("expected do after function signature".to_string()),
+        }
+        let body_start = index;
+        let mut body_end = None;
+        while index < tokens.len() {
+            if matches!(&tokens[index], Token::Ident(keyword) if keyword.eq_ignore_ascii_case("endfunc"))
+            {
+                body_end = Some(index);
+                break;
             }
-            let body_start = self.pos;
-            let mut index = body_start;
-            let mut body_end = None;
-            while index < self.tokens.len() {
-                if matches!(&self.tokens[index], Token::Ident(keyword) if keyword.eq_ignore_ascii_case("endfunc"))
-                {
-                    body_end = Some(index);
-                    break;
-                }
-                index += 1;
+            index += 1;
+        }
+        let Some(body_end) = body_end else {
+            return Err("expected endfunc".to_string());
+        };
+        Ok((name, params, body_start, body_end))
+    }
+
+    fn register_function(
+        &mut self,
+        name: &str,
+        params: Vec<String>,
+        body: Vec<Token>,
+    ) -> Result<(), String> {
+        let lower = name.to_ascii_lowercase();
+        let definition = FunctionDef { params, body };
+        if let Some(existing) = self.ctx.functions.get(&lower) {
+            if existing == &definition {
+                return Ok(());
             }
-            let Some(body_end) = body_end else {
-                return Err("expected endfunc".to_string());
-            };
+            return Err(format!("duplicate FormCalc function {name:?}"));
+        }
+        self.ctx.functions.insert(lower, definition);
+        Ok(())
+    }
+
+    fn pre_register_functions(&mut self) -> Result<(), String> {
+        let tokens = self.tokens.clone();
+        let mut index = 0usize;
+        while index < tokens.len() {
+            let is_function = matches!(&tokens[index], Token::Ident(keyword) if keyword.eq_ignore_ascii_case("func"))
+                && !matches!(
+                    tokens.get(index.wrapping_sub(1)),
+                    Some(Token::Symbol(symbol)) if symbol == "." || symbol == "[" || symbol == "!"
+                );
+            if is_function {
+                let (name, params, body_start, body_end) =
+                    Self::scan_function(&tokens, index)?;
+                self.register_function(&name, params, tokens[body_start..body_end].to_vec())?;
+                index = body_end + 1;
+                continue;
+            }
+            index += 1;
+        }
+        Ok(())
+    }
+
+    fn parse_function(&mut self) -> Result<Option<Value>, String> {
+        self.enter()?;
+        let result = (|| {
+            let (name, params, body_start, body_end) =
+                Self::scan_function(&self.tokens, self.pos)?;
             let body = self.tokens[body_start..body_end].to_vec();
             self.pos = body_end + 1;
-            let lower = name.to_ascii_lowercase();
-            if self.ctx.functions.contains_key(&lower) {
-                return Err(format!("duplicate FormCalc function {name:?}"));
-            }
-            self.ctx.functions.insert(lower, FunctionDef { params, body });
+            self.register_function(&name, params, body)?;
             Ok(None)
         })();
         self.leave();
@@ -2209,6 +2284,22 @@ mod tests {
             )
             .unwrap(),
             "42"
+        );
+        assert_eq!(
+            run(
+                "add(20, 22)\nfunc add(a, b) do\n  return a + b\nendfunc",
+                "form1.Total"
+            )
+            .unwrap(),
+            "42"
+        );
+        assert_eq!(
+            run(
+                "func even(n) do\n  if (n = 0) then return 1 endif\n  return odd(n - 1)\nendfunc\nfunc odd(n) do\n  if (n = 0) then return 0 endif\n  return even(n - 1)\nendfunc\neven(10)",
+                "form1.Total"
+            )
+            .unwrap(),
+            "1"
         );
     }
 
