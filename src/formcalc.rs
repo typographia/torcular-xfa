@@ -2460,6 +2460,22 @@ mod tests {
             run("Num2Date(35139, \"DD-MMM-YYYY\", \"de_DE\")", "form1.Total").unwrap(),
             "16-Mrz-1996"
         );
+        assert_eq!(
+            run("Num2Date(1, \"EEE, MMM D, YYYY\")", "form1.Total").unwrap(),
+            "Mon, Jan 1, 1900"
+        );
+        assert_eq!(
+            run(
+                "Num2Date(IsoDate2Num(\"2002-09-01\"), \"EEEE, MMMM D, YYYY\")",
+                "form1.Total"
+            )
+            .unwrap(),
+            "Sunday, September 1, 2002"
+        );
+        assert_eq!(
+            run("Num2Date(35139, \"EE, DD.MM.YYYY\", \"de_DE\")", "form1.Total").unwrap(),
+            "Sa, 16.03.1996"
+        );
         assert_eq!(run("Num2Date(Date2Num(\"2000-03-01\", \"YYYY-MM-DD\") - Date2Num(\"2000-02-01\", \"YYYY-MM-DD\"))", "form1.Total").unwrap(), "1900-01-29");
         assert_eq!(
             run("Time2Num(\"00:00:01 GMT\", \"HH:MM:SS Z\")", "form1.Total").unwrap(),

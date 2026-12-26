@@ -2467,6 +2467,38 @@ fn matches_month_name(lower: &str, name: &str) -> bool {
     })
 }
 
+fn weekday_names(locale: &str, abbreviated: bool) -> ([&'static str; 7], [&'static str; 7]) {
+    let german = locale.to_ascii_lowercase().starts_with("de");
+    if german {
+        if abbreviated {
+            (
+                ["So", "Mo", "Di", "Mi", "Do", "Fr", "Sa"],
+                ["So", "Mo", "Di", "Mi", "Do", "Fr", "Sa"],
+            )
+        } else {
+            (
+                [
+                    "Sonntag", "Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag",
+                    "Samstag",
+                ],
+                ["So", "Mo", "Di", "Mi", "Do", "Fr", "Sa"],
+            )
+        }
+    } else if abbreviated {
+        (
+            ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"],
+            ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"],
+        )
+    } else {
+        (
+            [
+                "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
+            ],
+            ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"],
+        )
+    }
+}
+
 fn month_from_name(text: &str) -> Option<i64> {
     let lower = text.to_ascii_lowercase();
     let (english, _) = month_names("en_US", false);
@@ -2737,6 +2769,8 @@ fn format_date(
 ) -> Result<String, String> {
     let (full, abbr) = month_names(locale, false);
     let (full_abbr, _) = month_names(locale, true);
+    let (weekday_full, weekday_abbr) = weekday_names(locale, false);
+    let weekday = (((serial_from_ymd(year, month, day) % 7) + 7) % 7).clamp(0, 6) as usize;
     let upper = pattern.to_ascii_uppercase();
     let time_mode = upper.contains('H') || upper.contains('K') && !upper.contains('Y');
     let _ = time_mode;
@@ -2750,6 +2784,8 @@ fn format_date(
         match upper.as_str() {
             "YYYY" | "Y" => out.push_str(&format!("{year:04}")),
             "YY" => out.push_str(&format!("{:02}", year.rem_euclid(100))),
+            "EEEE" => out.push_str(weekday_full[weekday]),
+            "EEE" | "EE" | "E" => out.push_str(weekday_abbr[weekday]),
             "MMMM" => out.push_str(full[(month - 1).clamp(0, 11) as usize]),
             "MMM" => out.push_str(full_abbr[(month - 1).clamp(0, 11) as usize]),
             "MM" => out.push_str(&format!("{month:02}")),
@@ -2777,6 +2813,8 @@ fn format_date(
                 match upper.as_str() {
                     "YYYY" | "Y" => out.push_str(&format!("{year:04}")),
                     "YY" => out.push_str(&format!("{:02}", year.rem_euclid(100))),
+                    "EEEE" => out.push_str(weekday_full[weekday]),
+                    "EEE" | "EE" | "E" => out.push_str(weekday_abbr[weekday]),
                     "MMM" => out.push_str(abbr[(month - 1).clamp(0, 11) as usize]),
                     "MM" => out.push_str(&format!("{month:02}")),
                     "M" => out.push_str(&format!("{month}")),
