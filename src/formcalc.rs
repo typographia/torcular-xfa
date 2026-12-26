@@ -3051,6 +3051,14 @@ mod tests {
             "01:02:03"
         );
         assert_eq!(
+            run(
+                r#"Parse("YYYY-MM-DDTHH:MM:SS", "2002-09-01T12:30:45")"#,
+                "form1.Total"
+            )
+            .unwrap(),
+            "2002-09-01T12:30:45"
+        );
+        assert_eq!(
             run(r#"Parse("num{9.99}", "12.50")"#, "form1.Total").unwrap(),
             "12.5"
         );

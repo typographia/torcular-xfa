@@ -2070,6 +2070,18 @@ fn parse_formatted(pattern: &str, value: &str) -> Result<Value, String> {
             None => Ok(Value::Text(check_string(value.to_string())?)),
         };
     }
+    let datetime_like = pattern.contains('T')
+        && pattern
+            .chars()
+            .any(|ch| matches!(ch, 'Y' | 'D'))
+        && pattern
+            .chars()
+            .any(|ch| matches!(ch, 'H' | 'h' | 'K' | 'k'))
+        && !pattern.contains('9')
+        && !pattern.contains('$');
+    if datetime_like {
+        return parse_datetime_result(pattern, value);
+    }
     let time_like = pattern
         .chars()
         .any(|ch| matches!(ch, 'H' | 'h' | 'K' | 'k'))
