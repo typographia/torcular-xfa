@@ -3059,6 +3059,10 @@ mod tests {
             "-1234567.89"
         );
         assert_eq!(
+            run(r#"Parse("0.00", "(123.45)")"#, "form1.Total").unwrap(),
+            "-123.45"
+        );
+        assert_eq!(
             run(r#"Parse("zzz,zz9.99", "1,234.50")"#, "form1.Total").unwrap(),
             "1234.5"
         );

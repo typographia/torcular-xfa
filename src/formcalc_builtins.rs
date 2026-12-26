@@ -2163,9 +2163,19 @@ fn parse_numeric_result(value: &str) -> Result<Value, String> {
 }
 
 fn parse_numeric_value(value: &str) -> Option<f64> {
-    let chars: Vec<char> = value.trim().chars().collect();
+    let trimmed = value.trim();
+    let (inner, parenthesized) = if trimmed.ends_with(')') {
+        if let Some(rest) = trimmed.strip_prefix('(') {
+            (rest[..rest.len().saturating_sub(1)].trim(), true)
+        } else {
+            (trimmed, false)
+        }
+    } else {
+        (trimmed, false)
+    };
+    let chars: Vec<char> = inner.chars().collect();
     let mut index = 0usize;
-    let mut negative = false;
+    let mut negative = parenthesized;
     while index < chars.len() {
         let ch = chars[index];
         if ch.is_ascii_digit() || ch == '.' {
