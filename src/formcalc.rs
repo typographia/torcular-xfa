@@ -2328,6 +2328,9 @@ mod tests {
         );
         assert_eq!(run("Within(1.5, 0, 2)", "form1.Total").unwrap(), "1");
         assert_eq!(run("HasValue(\" \")", "form1.Total").unwrap(), "0");
+        assert_eq!(run("IsNull(Null)", "form1.Total").unwrap(), "1");
+        assert_eq!(run("IsNull(0)", "form1.Total").unwrap(), "0");
+        assert_eq!(run("IsNull(\"\")", "form1.Total").unwrap(), "0");
         assert_eq!(
             run("If(2 > 1, \"yes\", \"no\")", "form1.Total").unwrap(),
             "yes"

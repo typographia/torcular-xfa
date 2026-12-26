@@ -297,6 +297,10 @@ pub(crate) fn call(
             }
             Ok(Value::Text(String::new()))
         }
+        "isnull" => {
+            expect_args(&args, 1, 1, name)?;
+            Ok(Value::Bool(is_null(&args[0])))
+        }
         "hasvalue" => {
             expect_args(&args, 1, 1, name)?;
             Ok(Value::Bool(match &args[0] {
