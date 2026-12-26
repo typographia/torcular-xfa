@@ -1152,6 +1152,14 @@ fn repeated_occur(subform: &El) -> Option<Occur> {
     (max != Some(1) || initial > 1).then_some(Occur { min, max, initial })
 }
 
+/// Public-within-crate view of a repeated subform's `<occur>` bounds:
+/// `(min, max, initial)`.  `max = None` is unbounded.  Used by the script
+/// runtime to materialise repeated SOM instances without duplicating layout
+/// policy.
+pub(crate) fn subform_occurrence_bounds(subform: &El) -> Option<(usize, Option<usize>, usize)> {
+    repeated_occur(subform).map(|occur| (occur.min, occur.max, occur.initial))
+}
+
 /// Direct flow children of a container, in template order.  A repeated
 /// instance splits at these boundaries only: a table/repeat/subform child
 /// stays one atomic item.
@@ -1317,7 +1325,8 @@ impl<'a> Builder<'a> {
         let mut seen = BTreeSet::new();
         let mut repeatable = BTreeSet::new();
         collect_template_paths(template, "", &mut entries, &mut seen, &mut repeatable);
-        self.runtime_values = normalize_runtime_values(&self.form.runtime_values, &entries, &repeatable);
+        self.runtime_values =
+            normalize_runtime_values(&self.form.runtime_values, &entries, &repeatable);
         self.repeatable_paths = repeatable;
     }
 
@@ -1405,7 +1414,22 @@ impl<'a> Builder<'a> {
 
         // The datasets root element (below `<xfa:data>`) is the data node
         // the body binds into; its name mirrors the form root (`form1`).
+        // When the template body is named and the data tree carries that
+        // wrapper (form1 > body > fields), bind into it; datasets that omit
+        // the wrapper keep the root scope.
         self.data_scope = self.dataset_tree.clone();
+        if let (Some(name), Some(root)) = (
+            body.attr("name")
+                .map(str::trim)
+                .filter(|name| !name.is_empty()),
+            self.data_scope.as_ref(),
+        ) {
+            if root.name != name {
+                if let Some(child) = root.children.iter().find(|child| child.name == name) {
+                    self.data_scope = Some(child.clone());
+                }
+            }
+        }
 
         let body_area = Tr {
             x: cx,
@@ -1835,8 +1859,14 @@ impl<'a> Builder<'a> {
         } else {
             false
         };
-        let result =
-            self.walk_tb_child_inner(child, area, cursor_y, split_flow, at_flow_top, paginate_repeat);
+        let result = self.walk_tb_child_inner(
+            child,
+            area,
+            cursor_y,
+            split_flow,
+            at_flow_top,
+            paginate_repeat,
+        );
         if pushed {
             self.pop_path();
         }
@@ -2695,11 +2725,7 @@ impl<'a> Builder<'a> {
                         pending.pitch,
                         area.h
                     ));
-                    return (
-                        area.y + pending.pitch,
-                        pending.next >= pending.count,
-                        true,
-                    );
+                    return (area.y + pending.pitch, pending.next >= pending.count, true);
                 }
                 self.pending_repeat = Some(pending);
                 return (y, false, true);
@@ -9382,7 +9408,8 @@ mod tests {
         assert!(texts.contains(&"second"), "{texts:?}");
         assert!(!texts.contains(&"old"), "{texts:?}");
 
-        let one = form.with_field_values([("form1.Items.V[1]".to_string(), "only-second".to_string())]);
+        let one =
+            form.with_field_values([("form1.Items.V[1]".to_string(), "only-second".to_string())]);
         let one_page = layout(&one).unwrap();
         let texts = layout_texts(&one_page);
         assert!(texts.contains(&"old"), "{texts:?}");

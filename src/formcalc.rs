@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::som::{canonicalize_path, unindexed_path, PathEntry, MAX_SOM_INDEX};
+use crate::formcalc_builtins;
+use crate::som::{
+    canonicalize_path_scoped, parse_som_path, unindexed_path, PathEntry, MAX_SOM_INDEX,
+};
 
 pub(crate) const MAX_XFA_FORMCALC_TOKENS: usize = 8192;
 pub(crate) const MAX_XFA_FORMCALC_STEPS: usize = 16_384;
@@ -23,24 +26,32 @@ enum Token {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-enum Value {
+pub(crate) enum Value {
     Text(String),
     Number(f64),
     Bool(bool),
     Null,
+    Series(Vec<Value>),
 }
 
 impl Value {
-    fn text(&self) -> Result<String, String> {
+    pub(crate) fn text(&self) -> Result<String, String> {
         match self {
             Self::Text(value) => Ok(value.clone()),
             Self::Number(value) => Ok(format_number(*value)),
             Self::Bool(value) => Ok(if *value { "1" } else { "0" }.to_string()),
             Self::Null => Ok(String::new()),
+            Self::Series(values) => {
+                let parts = values
+                    .iter()
+                    .map(Self::text)
+                    .collect::<Result<Vec<_>, _>>()?;
+                check_string(parts.join(" "))
+            }
         }
     }
 
-    fn truthy(&self) -> bool {
+    pub(crate) fn truthy(&self) -> bool {
         match self {
             Self::Text(value) => {
                 let trimmed = value.trim();
@@ -52,10 +63,11 @@ impl Value {
             Self::Number(value) => *value != 0.0 && !value.is_nan(),
             Self::Bool(value) => *value,
             Self::Null => false,
+            Self::Series(values) => values.iter().any(Self::truthy),
         }
     }
 
-    fn number(&self) -> Result<f64, String> {
+    pub(crate) fn number(&self) -> Result<f64, String> {
         match self {
             Self::Number(value) => Ok(*value),
             Self::Bool(value) => Ok(if *value { 1.0 } else { 0.0 }),
@@ -73,15 +85,44 @@ impl Value {
                 }
                 Ok(parsed)
             }
+            Self::Series(values) => {
+                if values.len() == 1 {
+                    values[0].number()
+                } else {
+                    Err("a series with more than one value is not a number".to_string())
+                }
+            }
         }
     }
 
-    fn maybe_number(&self) -> Option<f64> {
+    pub(crate) fn lenient_number(&self) -> f64 {
+        match self {
+            Self::Number(value) if value.is_finite() => *value,
+            Self::Bool(value) => {
+                if *value {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            Self::Null => 0.0,
+            Self::Text(value) => value
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|number| number.is_finite())
+                .unwrap_or(0.0),
+            Self::Series(values) => values.first().map(Self::lenient_number).unwrap_or(0.0),
+            _ => 0.0,
+        }
+    }
+
+    pub(crate) fn maybe_number(&self) -> Option<f64> {
         self.number().ok().filter(|value| value.is_finite())
     }
 }
 
-fn format_number(value: f64) -> String {
+pub(crate) fn format_number(value: f64) -> String {
     if value == 0.0 {
         return "0".to_string();
     }
@@ -98,7 +139,7 @@ fn format_number(value: f64) -> String {
     text
 }
 
-fn check_string(value: String) -> Result<String, String> {
+pub(crate) fn check_string(value: String) -> Result<String, String> {
     if value.len() > MAX_XFA_FORMCALC_STRING_BYTES {
         return Err(format!(
             "string value exceeds {MAX_XFA_FORMCALC_STRING_BYTES} bytes"
@@ -229,8 +270,22 @@ fn tokenize(source: &str) -> Result<Vec<Token>, String> {
         }
         if matches!(
             ch,
-            '+' | '-' | '*' | '/' | '%' | '=' | '<' | '>' | '&' | '!' | '(' | ')' | ',' | ';' | '.'
-                | '[' | ']'
+            '+' | '-'
+                | '*'
+                | '/'
+                | '%'
+                | '='
+                | '<'
+                | '>'
+                | '&'
+                | '!'
+                | '('
+                | ')'
+                | ','
+                | ';'
+                | '.'
+                | '['
+                | ']'
         ) {
             push(&mut tokens, Token::Symbol(ch.to_string()))?;
             index += 1;
@@ -252,21 +307,92 @@ struct Context<'a> {
 }
 
 impl Context<'_> {
+    fn canonical_key(&self, raw: &str) -> Option<(String, bool)> {
+        let wildcard = raw.contains("[*]");
+        let cleaned = raw.replace("[*]", "");
+        let key = canonicalize_path_scoped(
+            &cleaned,
+            self.entries,
+            self.target_path,
+            self.repeatable_paths,
+        )?;
+        Some((key, wildcard))
+    }
+
+    fn indexed_values(&self, template: &str) -> Vec<Value> {
+        let mut matches: Vec<(String, &String)> = self
+            .state
+            .iter()
+            .filter(|(key, _)| unindexed_path(key) == template && key.as_str() != template)
+            .map(|(key, value)| (key.clone(), value))
+            .collect();
+        matches.sort_by(|(left, _), (right, _)| sort_path_key(left).cmp(&sort_path_key(right)));
+        matches
+            .into_iter()
+            .map(|(_, value)| Value::Text(value.clone()))
+            .collect()
+    }
+
     fn read_reference(&self, raw: &str) -> Result<Value, String> {
-        let key = canonicalize_path(raw, self.entries, self.target_path, self.repeatable_paths)
+        let (key, wildcard) = self
+            .canonical_key(raw)
             .ok_or_else(|| format!("unknown FormCalc reference {raw:?}"))?;
+        let plain = unindexed_path(&key);
+        let explicit_index = raw.contains('[');
+        let relative = raw.trim_start().starts_with("this") || raw.trim_start().starts_with('$');
+        if wildcard {
+            let values = self.indexed_values(&plain);
+            if values.is_empty() {
+                if let Some(value) = self.state.get(&plain) {
+                    return Ok(Value::Text(value.clone()));
+                }
+            }
+            if !values.is_empty() {
+                return Ok(Value::Series(values));
+            }
+            return Err(format!("unknown FormCalc reference {raw:?}"));
+        }
         if let Some(value) = self.state.get(&key) {
+            if !explicit_index && !relative && key == plain {
+                let indexed = self.indexed_values(&plain);
+                if !indexed.is_empty() {
+                    return Ok(Value::Series(indexed));
+                }
+            }
             return Ok(Value::Text(value.clone()));
         }
-        let plain = unindexed_path(&key);
         if let Some(value) = self.state.get(&plain) {
             return Ok(Value::Text(value.clone()));
+        }
+        if !explicit_index {
+            let indexed = self.indexed_values(&plain);
+            if indexed.len() == 1 {
+                return Ok(indexed.into_iter().next().expect("length checked"));
+            }
+            if indexed.len() > 1 {
+                return Ok(Value::Series(indexed));
+            }
         }
         Err(format!("unknown FormCalc reference {raw:?}"))
     }
 
+    fn reference_exists(&self, raw: &str) -> bool {
+        let Some((key, _)) = self.canonical_key(raw) else {
+            return false;
+        };
+        if self.state.contains_key(&key) {
+            return true;
+        }
+        let plain = unindexed_path(&key);
+        self.state.contains_key(&plain) || !self.indexed_values(&plain).is_empty()
+    }
+
     fn write_reference(&mut self, raw: &str, value: Value) -> Result<Value, String> {
-        let key = canonicalize_path(raw, self.entries, self.target_path, self.repeatable_paths)
+        if raw.contains("[*]") {
+            return Err("wildcard FormCalc assignment target is ambiguous".to_string());
+        }
+        let (key, _) = self
+            .canonical_key(raw)
             .ok_or_else(|| format!("unsupported FormCalc assignment target {raw:?}"))?;
         let text = check_string(value.text()?)?;
         self.state.insert(key.clone(), text.clone());
@@ -279,6 +405,17 @@ impl Context<'_> {
         self.writes.clear();
         self.reset_data = true;
     }
+}
+
+fn sort_path_key(path: &str) -> Vec<(String, usize)> {
+    parse_som_path(path)
+        .map(|segments| {
+            segments
+                .into_iter()
+                .map(|segment| (segment.name, segment.index.unwrap_or(usize::MAX)))
+                .collect()
+        })
+        .unwrap_or_else(|_| vec![(path.to_string(), usize::MAX)])
 }
 
 struct Interpreter<'a, 'b> {
@@ -326,10 +463,37 @@ impl Interpreter<'_, '_> {
         }
     }
 
+    fn looks_like_if_statement(&self) -> bool {
+        if !self.peek_keyword("if") {
+            return false;
+        }
+        let next = self.tokens.get(self.pos + 1);
+        if !matches!(next, Some(Token::Symbol(symbol)) if symbol == "(") {
+            return true;
+        }
+        let mut depth = 0usize;
+        let mut index = self.pos + 1;
+        while let Some(token) = self.tokens.get(index) {
+            match token {
+                Token::Symbol(symbol) if symbol == "(" => depth += 1,
+                Token::Symbol(symbol) if symbol == ")" => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return matches!(
+                            self.tokens.get(index + 1),
+                            Some(Token::Ident(name)) if name.eq_ignore_ascii_case("then")
+                        );
+                    }
+                }
+                _ => {}
+            }
+            index += 1;
+        }
+        true
+    }
+
     fn skip_separators(&mut self) {
-        while matches!(self.peek(), Some(Token::Newline))
-            || self.peek_symbol(";")
-        {
+        while matches!(self.peek(), Some(Token::Newline)) || self.peek_symbol(";") {
             self.pos += 1;
         }
     }
@@ -363,7 +527,7 @@ impl Interpreter<'_, '_> {
         self.skip_separators();
         while self.peek().is_some() {
             self.step()?;
-            if self.peek_keyword("if") {
+            if self.looks_like_if_statement() {
                 let value = self.parse_if()?;
                 if value.is_some() {
                     last = value;
@@ -438,9 +602,51 @@ impl Interpreter<'_, '_> {
         ) {
             return false;
         }
-        let Some(end) = self.path_end(self.pos) else {
+        let Some(mut end) = self.path_end(self.pos) else {
             return false;
         };
+        let is_resolve_call = matches!(
+            self.tokens.get(end),
+            Some(Token::Symbol(symbol)) if symbol == "("
+        ) && matches!(
+            self.tokens.get(end.saturating_sub(1)),
+            Some(Token::Ident(name)) if name.eq_ignore_ascii_case("resolveNode")
+        );
+        if is_resolve_call {
+            let mut depth = 0usize;
+            let mut index = end;
+            let mut closed = None;
+            while let Some(token) = self.tokens.get(index) {
+                match token {
+                    Token::Symbol(symbol) if symbol == "(" => depth += 1,
+                    Token::Symbol(symbol) if symbol == ")" => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            closed = Some(index + 1);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                index += 1;
+            }
+            let Some(mut after) = closed else {
+                return false;
+            };
+            if matches!(self.tokens.get(after), Some(Token::Symbol(symbol)) if symbol == ".") {
+                let Some(Token::Ident(property)) = self.tokens.get(after + 1) else {
+                    return false;
+                };
+                if !matches!(
+                    property.to_ascii_lowercase().as_str(),
+                    "rawvalue" | "value" | "formattedvalue"
+                ) {
+                    return false;
+                }
+                after += 2;
+            }
+            end = after;
+        }
         matches!(self.tokens.get(end), Some(Token::Symbol(symbol)) if symbol == "=")
     }
 
@@ -451,25 +657,34 @@ impl Interpreter<'_, '_> {
         let mut index = start + 1;
         loop {
             match self.tokens.get(index) {
-                Some(Token::Symbol(symbol)) if symbol == "." => {
-                    match self.tokens.get(index + 1) {
-                        Some(Token::Ident(_)) => index += 2,
-                        _ => return None,
-                    }
-                }
+                Some(Token::Symbol(symbol)) if symbol == "." => match self.tokens.get(index + 1) {
+                    Some(Token::Ident(_)) => index += 2,
+                    _ => return None,
+                },
                 Some(Token::Symbol(symbol)) if symbol == "[" => {
-                    match self.tokens.get(index + 1) {
-                        Some(Token::Number(number))
-                            if number.fract() == 0.0
-                                && *number >= 0.0
-                                && *number <= MAX_SOM_INDEX as f64 =>
-                        {
-                            match self.tokens.get(index + 2) {
-                                Some(Token::Symbol(close)) if close == "]" => index += 3,
-                                _ => return None,
-                            }
+                    let wildcard = matches!(
+                        self.tokens.get(index + 1),
+                        Some(Token::Symbol(star)) if star == "*"
+                    );
+                    if wildcard {
+                        match self.tokens.get(index + 2) {
+                            Some(Token::Symbol(close)) if close == "]" => index += 3,
+                            _ => return None,
                         }
-                        _ => return None,
+                    } else {
+                        match self.tokens.get(index + 1) {
+                            Some(Token::Number(number))
+                                if number.fract() == 0.0
+                                    && *number >= 0.0
+                                    && *number <= MAX_SOM_INDEX as f64 =>
+                            {
+                                match self.tokens.get(index + 2) {
+                                    Some(Token::Symbol(close)) if close == "]" => index += 3,
+                                    _ => return None,
+                                }
+                            }
+                            _ => return None,
+                        }
                     }
                 }
                 _ => return Some(index),
@@ -488,9 +703,14 @@ impl Interpreter<'_, '_> {
                 Some(Token::Symbol(symbol)) if symbol == "." => raw.push('.'),
                 Some(Token::Symbol(symbol)) if symbol == "[" => {
                     raw.push('[');
-                    match self.bump() {
-                        Some(Token::Number(number)) => raw.push_str(&format_number(number)),
-                        _ => return Err("malformed FormCalc index".to_string()),
+                    if self.peek_symbol("*") {
+                        self.bump();
+                        raw.push('*');
+                    } else {
+                        match self.bump() {
+                            Some(Token::Number(number)) => raw.push_str(&format_number(number)),
+                            _ => return Err("malformed FormCalc index".to_string()),
+                        }
                     }
                     match self.bump() {
                         Some(Token::Symbol(symbol)) if symbol == "]" => raw.push(']'),
@@ -504,7 +724,42 @@ impl Interpreter<'_, '_> {
     }
 
     fn parse_assignment(&mut self) -> Result<Value, String> {
-        let raw = self.read_path_tokens()?;
+        let path_end = self
+            .path_end(self.pos)
+            .ok_or_else(|| "malformed FormCalc assignment target".to_string())?;
+        let is_resolve_call = matches!(
+            self.tokens.get(path_end),
+            Some(Token::Symbol(symbol)) if symbol == "("
+        ) && matches!(
+            self.tokens.get(path_end.saturating_sub(1)),
+            Some(Token::Ident(name)) if name.eq_ignore_ascii_case("resolveNode")
+        );
+        let raw = if is_resolve_call {
+            let _prefix = self.read_path_tokens()?;
+            self.bump_symbol("(")?;
+            self.enter()?;
+            let args = self.parse_args_until_close();
+            self.leave();
+            let args = args?;
+            if args.len() != 1 {
+                return Err("resolveNode expects one path argument".to_string());
+            }
+            let path = args[0].text()?;
+            if self.peek_symbol(".") {
+                self.bump();
+                match self.bump() {
+                    Some(Token::Ident(property))
+                        if matches!(
+                            property.to_ascii_lowercase().as_str(),
+                            "rawvalue" | "value" | "formattedvalue"
+                        ) => {}
+                    _ => return Err("unsupported FormCalc assignment property".to_string()),
+                }
+            }
+            path
+        } else {
+            self.read_path_tokens()?
+        };
         self.bump_symbol("=")?;
         let value = self.expression()?;
         self.ctx.write_reference(&raw, value)
@@ -553,7 +808,7 @@ impl Interpreter<'_, '_> {
             if nested_if == 0 && stops.iter().any(|keyword| self.peek_keyword(keyword)) {
                 break;
             }
-            if self.peek_keyword("if") {
+            if self.looks_like_if_statement() {
                 nested_if += 1;
                 self.step()?;
                 self.bump();
@@ -577,11 +832,9 @@ impl Interpreter<'_, '_> {
     fn parse_block(&mut self, stops: &[&str]) -> Result<Option<Value>, String> {
         let mut last = None;
         self.skip_separators();
-        while self.peek().is_some()
-            && !stops.iter().any(|keyword| self.peek_keyword(keyword))
-        {
+        while self.peek().is_some() && !stops.iter().any(|keyword| self.peek_keyword(keyword)) {
             self.step()?;
-            if self.peek_keyword("if") {
+            if self.looks_like_if_statement() {
                 let value = self.parse_if()?;
                 if value.is_some() {
                     last = value;
@@ -690,11 +943,7 @@ impl Interpreter<'_, '_> {
             left = match operator {
                 "+" => match (left.maybe_number(), right.maybe_number()) {
                     (Some(a), Some(b)) => numeric(a + b)?,
-                    _ => Value::Text(check_string(format!(
-                        "{}{}",
-                        left.text()?,
-                        right.text()?
-                    ))?),
+                    _ => Value::Text(check_string(format!("{}{}", left.text()?, right.text()?))?),
                 },
                 "-" => {
                     let a = left.number()?;
@@ -758,6 +1007,102 @@ impl Interpreter<'_, '_> {
         self.primary()
     }
 
+    fn skip_expression_newlines(&mut self) {
+        while matches!(self.peek(), Some(Token::Newline)) {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_args_until_close(&mut self) -> Result<Vec<Value>, String> {
+        let mut args = Vec::new();
+        self.skip_expression_newlines();
+        if self.peek_symbol(")") {
+            self.bump();
+            return Ok(args);
+        }
+        loop {
+            self.step()?;
+            let value = self.expression()?;
+            args.push(value);
+            self.skip_expression_newlines();
+            if self.peek_symbol(",") {
+                self.bump();
+                self.skip_expression_newlines();
+                continue;
+            }
+            self.bump_symbol(")")?;
+            break;
+        }
+        Ok(args)
+    }
+
+    fn call_named_function(&mut self, name: &str) -> Result<Value, String> {
+        self.enter()?;
+        let result = (|| {
+            self.bump_symbol("(")?;
+            let lower = name.to_ascii_lowercase();
+            if lower == "exists" {
+                self.skip_expression_newlines();
+                if matches!(self.peek(), Some(Token::String(_))) {
+                    let _ = self.expression()?;
+                    self.skip_expression_newlines();
+                    self.bump_symbol(")")?;
+                    return Ok(Value::Bool(false));
+                }
+                if let Some(end) = self.path_end(self.pos) {
+                    let mut after = end;
+                    while matches!(self.tokens.get(after), Some(Token::Newline)) {
+                        after += 1;
+                    }
+                    let ends_argument = matches!(
+                        self.tokens.get(after),
+                        Some(Token::Symbol(symbol)) if symbol == ")" || symbol == ","
+                    );
+                    if ends_argument {
+                        let raw = self.read_path_tokens()?;
+                        self.skip_expression_newlines();
+                        if self.peek_symbol(",") {
+                            self.bump();
+                            self.skip_expression_newlines();
+                            let _ = self.parse_args_until_close()?;
+                        } else {
+                            self.bump_symbol(")")?;
+                        }
+                        return Ok(Value::Bool(self.ctx.reference_exists(&raw)));
+                    }
+                }
+                let args = self.parse_args_until_close()?;
+                return Ok(Value::Bool(
+                    args.first()
+                        .map(|value| !matches!(value, Value::Null))
+                        .unwrap_or(false),
+                ));
+            }
+            let args = self.parse_args_until_close()?;
+            formcalc_builtins::call(name, args)
+        })();
+        self.leave();
+        result
+    }
+
+    fn parse_property_suffix(&mut self, raw: &str) -> Result<Value, String> {
+        if self.peek_symbol(".") {
+            self.bump();
+            match self.bump() {
+                Some(Token::Ident(property)) => {
+                    let lower = property.to_ascii_lowercase();
+                    match lower.as_str() {
+                        "isnull" => return Ok(Value::Bool(!self.ctx.reference_exists(raw))),
+                        "rawvalue" | "value" | "formattedvalue" => {}
+                        _ => return Err(format!("unsupported property {property}")),
+                    }
+                }
+                _ => return Err("malformed FormCalc property access".to_string()),
+            }
+        }
+        self.ctx.read_reference(raw)
+    }
+
     fn primary(&mut self) -> Result<Value, String> {
         self.step()?;
         match self.bump() {
@@ -772,7 +1117,7 @@ impl Interpreter<'_, '_> {
                     _ => {}
                 }
                 if self.peek_symbol("(") {
-                    return Err(format!("unsupported function {name}"));
+                    return self.call_named_function(&name);
                 }
                 let mut raw = name;
                 loop {
@@ -787,15 +1132,20 @@ impl Interpreter<'_, '_> {
                         }
                     } else if self.peek_symbol("[") {
                         self.bump();
-                        let index = match self.bump() {
-                            Some(Token::Number(number))
-                                if number.fract() == 0.0
-                                    && number >= 0.0
-                                    && number <= MAX_SOM_INDEX as f64 =>
-                            {
-                                format_number(number)
+                        let index = if self.peek_symbol("*") {
+                            self.bump();
+                            "*".to_string()
+                        } else {
+                            match self.bump() {
+                                Some(Token::Number(number))
+                                    if number.fract() == 0.0
+                                        && number >= 0.0
+                                        && number <= MAX_SOM_INDEX as f64 =>
+                                {
+                                    format_number(number)
+                                }
+                                _ => return Err("malformed FormCalc index".to_string()),
                             }
-                            _ => return Err("malformed FormCalc index".to_string()),
                         };
                         self.bump_symbol("]")?;
                         raw.push('[');
@@ -805,6 +1155,26 @@ impl Interpreter<'_, '_> {
                         break;
                     }
                 }
+                if self.peek_symbol("(") {
+                    let last = raw.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+                    if last == "resolvenode" {
+                        self.enter()?;
+                        let result = (|| {
+                            self.bump_symbol("(")?;
+                            let args = self.parse_args_until_close()?;
+                            if args.len() != 1 {
+                                return Err("resolveNode expects one path argument".to_string());
+                            }
+                            let path = args[0].text()?;
+                            self.parse_property_suffix(&path)
+                        })();
+                        self.leave();
+                        return result;
+                    }
+                    return Err(format!("unsupported function {raw}"));
+                }
+                // A property suffix such as `A.rawValue` was already folded
+                // into `raw`; reads canonicalise and strip properties.
                 self.ctx.read_reference(&raw)
             }
             Some(Token::Symbol(symbol)) if symbol == "(" => {
@@ -888,4 +1258,221 @@ pub(crate) fn evaluate(
         result,
         reset_data: interpreter.ctx.reset_data,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entries() -> Vec<PathEntry> {
+        vec![
+            PathEntry::new("form1".to_string(), "form1".to_string()),
+            PathEntry::new("form1.Total".to_string(), "Total".to_string()),
+            PathEntry::new("form1.Items".to_string(), "Items".to_string()),
+            PathEntry::new("form1.Items.V".to_string(), "V".to_string()),
+        ]
+    }
+
+    fn run(source: &str, target_path: &str) -> Result<String, String> {
+        let entries = entries();
+        let repeats = BTreeSet::from(["form1.Items".to_string()]);
+        let mut state: BTreeMap<String, String> = BTreeMap::from([
+            ("form1.Items[0].V".to_string(), "2".to_string()),
+            ("form1.Items[1].V".to_string(), "3".to_string()),
+            ("form1.Total".to_string(), "0".to_string()),
+        ]);
+        let defaults = state.clone();
+        let mut writes = BTreeMap::new();
+        let outcome = evaluate(
+            source,
+            &entries,
+            &repeats,
+            target_path,
+            &mut state,
+            &mut writes,
+            &defaults,
+        )?;
+        Ok(outcome.result.unwrap_or_default())
+    }
+
+    #[test]
+    fn numeric_aggregate_and_string_builtins_match_reference_semantics() {
+        assert_eq!(run("Sum(2, 4, 6, 8)", "form1.Total").unwrap(), "20");
+        assert_eq!(run("Avg(1, 2, 3)", "form1.Total").unwrap(), "2");
+        assert_eq!(run("Min(234, 15, 107)", "form1.Total").unwrap(), "15");
+        assert_eq!(run("Max(234, 15, 107)", "form1.Total").unwrap(), "234");
+        assert_eq!(run("Count(1, null, 3)", "form1.Total").unwrap(), "2");
+        assert_eq!(
+            run("Round(12.389764537, 4)", "form1.Total").unwrap(),
+            "12.3898"
+        );
+        assert_eq!(run("Mod(64, -3)", "form1.Total").unwrap(), "1");
+        assert_eq!(run("Abs(-3.5)", "form1.Total").unwrap(), "3.5");
+        assert_eq!(
+            run(
+                "Concat(Left(\"ABCDEFGH\", 3), \"-\", Right(\"ABCDEFGH\", 2))",
+                "form1.Total"
+            )
+            .unwrap(),
+            "ABC-GH"
+        );
+        assert_eq!(run("Len(\"ABCDEFGH\")", "form1.Total").unwrap(), "8");
+        assert_eq!(
+            run("Upper(\"Tony Blue\")", "form1.Total").unwrap(),
+            "TONY BLUE"
+        );
+        assert_eq!(
+            run("Lower(\"Tony Blue\")", "form1.Total").unwrap(),
+            "tony blue"
+        );
+        assert_eq!(run("Ltrim(\"   ABCD\")", "form1.Total").unwrap(), "ABCD");
+        assert_eq!(run("Rtrim(\"ABCD   \")", "form1.Total").unwrap(), "ABCD");
+        assert_eq!(
+            run("Replace(\"ABCDEFGH\", \"D\")", "form1.Total").unwrap(),
+            "ABCEFGH"
+        );
+        assert_eq!(
+            run("Replace(\"Tony Blue\", \"Tony\", \"Chris\")", "form1.Total").unwrap(),
+            "Chris Blue"
+        );
+        assert_eq!(
+            run("Substr(\"ABCDEFG\", 5, 4)", "form1.Total").unwrap(),
+            "EFG"
+        );
+        assert_eq!(
+            run("Stuff(\"TonyBlue\", 5, 0, \" \")", "form1.Total").unwrap(),
+            "Tony Blue"
+        );
+        assert_eq!(
+            run("Stuff(\"ABCDEFGH\", 4, 2)", "form1.Total").unwrap(),
+            "ABCFGH"
+        );
+        assert_eq!(run("At(\"ABCDEFGH\", \"F\")", "form1.Total").unwrap(), "6");
+        assert_eq!(run("Space(3)", "form1.Total").unwrap(), "   ");
+        assert_eq!(run("Str(4.532, 6, 4)", "form1.Total").unwrap(), "4.5320");
+        assert_eq!(
+            run(
+                "Choose(3, \"Taxes\", \"Price\", \"Person\", \"Teller\")",
+                "form1.Total"
+            )
+            .unwrap(),
+            "Person"
+        );
+        assert_eq!(run("Oneof(3, 1, 25)", "form1.Total").unwrap(), "0");
+        assert_eq!(
+            run("Oneof(\"John\", \"Bill\", \"John\")", "form1.Total").unwrap(),
+            "1"
+        );
+        assert_eq!(run("Within(1.5, 0, 2)", "form1.Total").unwrap(), "1");
+        assert_eq!(run("HasValue(\" \")", "form1.Total").unwrap(), "0");
+        assert_eq!(
+            run("If(2 > 1, \"yes\", \"no\")", "form1.Total").unwrap(),
+            "yes"
+        );
+        assert_eq!(
+            run("Format(\"$9,999,999.99\", 1234567.89)", "form1.Total").unwrap(),
+            "$1,234,567.89"
+        );
+    }
+
+    #[test]
+    fn date_and_time_builtins_use_the_1900_serial_epoch() {
+        assert_eq!(
+            run("Date2Num(\"1/1/1900\", \"D/M/YYYY\")", "form1.Total").unwrap(),
+            "1"
+        );
+        assert_eq!(
+            run("Date2Num(\"03/15/96\", \"MM/DD/YY\")", "form1.Total").unwrap(),
+            "35138"
+        );
+        assert_eq!(
+            run(
+                "Date2Num(\"96-08-20\", \"YY-MM-DD\", \"fr_FR\")",
+                "form1.Total"
+            )
+            .unwrap(),
+            "35296"
+        );
+        assert_eq!(run("IsoDate2Num(\"1900\")", "form1.Total").unwrap(), "1");
+        assert_eq!(run("IsoDate2Num(\"1900-01\")", "form1.Total").unwrap(), "1");
+        assert_eq!(
+            run("IsoDate2Num(\"19960315T20:20:20\")", "form1.Total").unwrap(),
+            "35138"
+        );
+        assert_eq!(
+            run(
+                "IsoDate2Num(\"2000-03-01\") - IsoDate2Num(\"20000201\")",
+                "form1.Total"
+            )
+            .unwrap(),
+            "29"
+        );
+        assert_eq!(
+            run("Num2Date(1, \"DD/MM/YYYY\")", "form1.Total").unwrap(),
+            "01/01/1900"
+        );
+        assert_eq!(
+            run("Num2Date(35139, \"DD-MMM-YYYY\", \"de_DE\")", "form1.Total").unwrap(),
+            "16-Mrz-1996"
+        );
+        assert_eq!(run("Num2Date(Date2Num(\"2000-03-01\", \"YYYY-MM-DD\") - Date2Num(\"2000-02-01\", \"YYYY-MM-DD\"))", "form1.Total").unwrap(), "1900-01-29");
+        assert_eq!(
+            run("Time2Num(\"00:00:01 GMT\", \"HH:MM:SS Z\")", "form1.Total").unwrap(),
+            "1001"
+        );
+        assert_eq!(
+            run("Num2Time(3600001, \"HH:MM:SS\")", "form1.Total").unwrap(),
+            "01:00:00"
+        );
+    }
+
+    #[test]
+    fn aggregate_nested_references_and_resolve_node_read_repeated_instances() {
+        assert_eq!(run("Sum(Items[*].V)", "form1.Total").unwrap(), "5");
+        assert_eq!(run("Sum(Items.V)", "form1.Total").unwrap(), "5");
+        assert_eq!(run("Avg(Items.V)", "form1.Total").unwrap(), "2.5");
+        assert_eq!(run("Count(Items[*].V)", "form1.Total").unwrap(), "2");
+        assert_eq!(run("form1.Items[1].V + 1", "form1.Total").unwrap(), "4");
+        assert_eq!(
+            run("xfa.resolveNode(\"Items[1].V\").rawValue", "form1.Total").unwrap(),
+            "3"
+        );
+        assert_eq!(run("Exists(form1.Items[0].V)", "form1.Total").unwrap(), "1");
+        assert_eq!(run("Exists(form1.Missing)", "form1.Total").unwrap(), "0");
+        assert_eq!(run("this", "form1.Items[0].V").unwrap(), "2");
+        assert_eq!(run("parent.V", "form1.Items[1].V").unwrap(), "3");
+    }
+
+    #[test]
+    fn assignments_and_if_blocks_still_drive_calculate_results() {
+        assert_eq!(
+            run("if (Sum(Items[*].V) > 4) then this.rawValue = \"big\" else this.rawValue = \"small\" endif", "form1.Total").unwrap(),
+            "big"
+        );
+        assert_eq!(
+            run("this.rawValue = Round(7 / 2, 0)", "form1.Total").unwrap(),
+            "4"
+        );
+        let entries = entries();
+        let repeats = BTreeSet::from(["form1.Items".to_string()]);
+        let mut state: BTreeMap<String, String> = BTreeMap::from([
+            ("form1.Items[0].V".to_string(), "2".to_string()),
+            ("form1.Items[1].V".to_string(), "3".to_string()),
+            ("form1.Total".to_string(), "0".to_string()),
+        ]);
+        let defaults = state.clone();
+        let mut writes = BTreeMap::new();
+        evaluate(
+            "xfa.resolveNode(\"Items[1].V\").rawValue = 9",
+            &entries,
+            &repeats,
+            "form1.Total",
+            &mut state,
+            &mut writes,
+            &defaults,
+        )
+        .unwrap();
+        assert_eq!(state.get("form1.Items[1].V").map(String::as_str), Some("9"));
+        assert_eq!(state.get("form1.Items[0].V").map(String::as_str), Some("2"));
+    }
 }

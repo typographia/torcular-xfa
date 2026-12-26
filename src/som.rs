@@ -85,7 +85,9 @@ pub(crate) fn parse_som_path(raw: &str) -> Result<Vec<PathSegment>, String> {
             index,
         });
         if segments.len() > MAX_SOM_SEGMENTS {
-            return Err(format!("SOM path has more than {MAX_SOM_SEGMENTS} segments"));
+            return Err(format!(
+                "SOM path has more than {MAX_SOM_SEGMENTS} segments"
+            ));
         }
     }
     Ok(segments)
@@ -175,8 +177,7 @@ pub(crate) fn canonicalize_path(
             segments.remove(0);
         } else {
             segments.remove(0);
-            while !segments.is_empty()
-                && matches!(segments[0].name.as_str(), "parent" | "$parent")
+            while !segments.is_empty() && matches!(segments[0].name.as_str(), "parent" | "$parent")
             {
                 base.pop();
                 segments.remove(0);
@@ -190,6 +191,60 @@ pub(crate) fn canonicalize_path(
     }
 
     finalize_segments(segments, entries, Some(&target), repeatable_paths)
+}
+
+/// Like [`canonicalize_path`], but a relative or sibling reference inside an
+/// indexed repeated instance inherits that instance's indices when the caller
+/// did not write an explicit `[n]`.  With `target_path =
+/// "form1.Items[1].V"`, `parent.W` resolves to `form1.Items[1].W` instead of
+/// the unindexed template path.
+pub(crate) fn canonicalize_path_scoped(
+    raw: &str,
+    entries: &[PathEntry],
+    target_path: &str,
+    repeatable_paths: &BTreeSet<String>,
+) -> Option<String> {
+    let canonical = canonicalize_path(raw, entries, target_path, repeatable_paths)?;
+    if target_path.is_empty() || repeatable_paths.is_empty() {
+        return Some(canonical);
+    }
+    let target = parse_som_path(target_path).ok()?;
+    let inherited = repeatable_indices(&target, repeatable_paths);
+    if inherited.is_empty() {
+        return Some(canonical);
+    }
+    let mut segments = parse_som_path(&canonical).ok()?;
+    let mut prefix = String::new();
+    for segment in &mut segments {
+        if !prefix.is_empty() {
+            prefix.push('.');
+        }
+        prefix.push_str(&segment.name);
+        if segment.index.is_none() {
+            if let Some(index) = inherited.get(&prefix) {
+                segment.index = Some(*index);
+            }
+        }
+    }
+    Some(format_som_path(&segments))
+}
+
+fn repeatable_indices(
+    segments: &[PathSegment],
+    repeatable_paths: &BTreeSet<String>,
+) -> std::collections::BTreeMap<String, usize> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut prefix = String::new();
+    for segment in segments {
+        if !prefix.is_empty() {
+            prefix.push('.');
+        }
+        prefix.push_str(&segment.name);
+        if let (true, Some(index)) = (repeatable_paths.contains(&prefix), segment.index) {
+            out.insert(prefix.clone(), index);
+        }
+    }
+    out
 }
 
 fn strip_indices_path(path: &str) -> String {
@@ -213,7 +268,10 @@ fn finalize_segments(
     if segments.is_empty() {
         return None;
     }
-    let names: Vec<&str> = segments.iter().map(|segment| segment.name.as_str()).collect();
+    let names: Vec<&str> = segments
+        .iter()
+        .map(|segment| segment.name.as_str())
+        .collect();
     let matched = if names.len() == 1 {
         let name = names[0];
         let mut candidate: Option<&PathEntry> = None;
@@ -267,7 +325,11 @@ fn finalize_segments(
             suffix_matches.first().copied()?
         }
     };
-    Some(apply_indices(matched.path.as_str(), &segments, repeatable_paths))
+    Some(apply_indices(
+        matched.path.as_str(),
+        &segments,
+        repeatable_paths,
+    ))
 }
 
 fn apply_indices(
@@ -366,8 +428,13 @@ mod tests {
             Some("form1.body.other")
         );
         assert_eq!(
-            canonicalize_path("this.parent.parent.other", &entries, "form1.body.A", &repeats)
-                .as_deref(),
+            canonicalize_path(
+                "this.parent.parent.other",
+                &entries,
+                "form1.body.A",
+                &repeats
+            )
+            .as_deref(),
             Some("form1.other")
         );
         assert_eq!(
@@ -380,8 +447,53 @@ mod tests {
     fn ambiguous_leaf_names_are_rejected() {
         let entries = entries();
         let repeats = BTreeSet::new();
-        assert_eq!(canonicalize_path("A", &entries, "form1.body.A", &repeats).as_deref(), Some("form1.body.A"));
-        assert_eq!(canonicalize_path("A", &entries, "form1.other.A", &repeats).as_deref(), Some("form1.other.A"));
-        assert_eq!(canonicalize_path("form1.other.A", &entries, "", &repeats).as_deref(), Some("form1.other.A"));
+        assert_eq!(
+            canonicalize_path("A", &entries, "form1.body.A", &repeats).as_deref(),
+            Some("form1.body.A")
+        );
+        assert_eq!(
+            canonicalize_path("A", &entries, "form1.other.A", &repeats).as_deref(),
+            Some("form1.other.A")
+        );
+        assert_eq!(
+            canonicalize_path("form1.other.A", &entries, "", &repeats).as_deref(),
+            Some("form1.other.A")
+        );
+    }
+
+    #[test]
+    fn scoped_paths_inherit_the_target_instance_index() {
+        let entries = entries();
+        let repeats = BTreeSet::from(["form1.body.Items".to_string()]);
+        assert_eq!(
+            canonicalize_path_scoped("this.parent.A", &entries, "form1.body.Items[1].A", &repeats)
+                .as_deref(),
+            Some("form1.body.Items[1].A")
+        );
+        assert_eq!(
+            canonicalize_path_scoped("parent.A", &entries, "form1.body.Items[1].A", &repeats)
+                .as_deref(),
+            Some("form1.body.Items[1].A")
+        );
+        assert_eq!(
+            canonicalize_path_scoped("Items[2].A", &entries, "form1.body.Items[1].A", &repeats)
+                .as_deref(),
+            Some("form1.body.Items[2].A")
+        );
+        assert_eq!(
+            canonicalize_path_scoped("this", &entries, "form1.body.Items[1].A", &repeats)
+                .as_deref(),
+            Some("form1.body.Items[1].A")
+        );
+        assert_eq!(
+            canonicalize_path_scoped(
+                "form1.body.other",
+                &entries,
+                "form1.body.Items[1].A",
+                &repeats
+            )
+            .as_deref(),
+            Some("form1.body.other")
+        );
     }
 }

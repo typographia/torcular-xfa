@@ -27,15 +27,19 @@ use std::fmt;
 use std::sync::Arc;
 
 mod formcalc;
+mod formcalc_builtins;
 pub mod image;
 pub mod layout;
 pub mod script;
+mod script_runtime;
 mod som;
+mod update;
 pub use script::{
     XfaScriptActivity, XfaScriptError, XfaScriptExecution, XfaScriptHost, XfaScriptOutcome,
     XfaScriptRequest, XfaScriptSkip,
 };
 
+use crate::som::parse_som_path;
 use quick_xml::events::Event;
 use quick_xml::reader::Reader;
 use torcular_syntax::{Dictionary, Document, Object, Stream};
@@ -185,6 +189,24 @@ pub struct DatasetWrite {
     pub unmatched: Vec<String>,
     pub skipped: Vec<DatasetSkip>,
 }
+
+/// Result of persisting script/UI field updates into `/XFA` packets.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FieldUpdateWrite {
+    /// Update paths applied in at least one packet; `value` is the previous
+    /// value (same convention as [`DatasetWrite::applied`]).
+    pub applied: Vec<XfaFieldValue>,
+    /// Dataset leaves rewritten.
+    pub datasets: Vec<XfaFieldValue>,
+    /// Template `<value>` defaults rewritten.
+    pub template: Vec<XfaFieldValue>,
+    /// Requested paths not found in any writable packet.
+    pub unmatched: Vec<String>,
+    /// Matched paths that could not be rewritten.
+    pub skipped: Vec<DatasetSkip>,
+}
+
+pub use update::write_field_updates;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum XfaKind {
@@ -586,7 +608,7 @@ fn collect_named_images(
     }
 }
 
-fn decode_stream(stream: &Stream, name: &str) -> Result<String, XfaError> {
+pub(crate) fn decode_stream(stream: &Stream, name: &str) -> Result<String, XfaError> {
     let bytes = stream
         .decompressed_content_with_limit(MAX_PACKET_BYTES)
         .map_err(|error| {
@@ -881,43 +903,58 @@ fn dataset_values(xml: &str) -> Vec<XfaFieldValue> {
 }
 
 /// A leaf text node in a datasets packet.
-struct DatasetLeaf {
-    path: String,
+#[derive(Clone, Debug)]
+pub(crate) struct DatasetLeaf {
+    pub(crate) path: String,
+    /// Source segment names with zero-based sibling positions; repeated
+    /// siblings are addressed with `[n]` by path matching.
+    pub(crate) segments: Vec<(String, usize)>,
     /// Byte span of the text between the start and end tags.
-    content: Option<(usize, usize)>,
+    pub(crate) content: Option<(usize, usize)>,
     /// Byte span of an empty-element tag plus its qualified name.
-    empty_tag: Option<(usize, usize, String)>,
+    pub(crate) empty_tag: Option<(usize, usize, String)>,
+}
+
+struct DatasetFrame {
+    name: String,
+    content_start: usize,
+    has_child: bool,
+    sibling_index: usize,
+    child_counts: BTreeMap<String, usize>,
 }
 
 /// Collects leaf elements below the first `<data>` element with byte spans
 /// into `xml`.  The path rule is the same one [`dataset_values`] uses, so an
 /// edit path always names a value that extraction would report.
-fn dataset_leaf_spans(xml: &str) -> Vec<DatasetLeaf> {
-    struct Frame {
-        name: String,
-        content_start: usize,
-        has_child: bool,
-    }
-
+pub(crate) fn dataset_leaf_spans(xml: &str) -> Vec<DatasetLeaf> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
-    let mut stack: Vec<Frame> = Vec::new();
+    let mut stack: Vec<DatasetFrame> = Vec::new();
     let mut data_depth: Option<usize> = None;
     let mut leaves = Vec::new();
     loop {
         match reader.read_event() {
             Ok(Event::Start(event)) => {
                 let name = event.local_name().into_inner().to_string();
+                let sibling_index = match stack.last_mut() {
+                    Some(parent) => {
+                        parent.has_child = true;
+                        let next = parent.child_counts.entry(name.clone()).or_insert(0);
+                        let index = *next;
+                        *next += 1;
+                        index
+                    }
+                    None => 0,
+                };
                 if data_depth.is_none() && name == "data" {
                     data_depth = Some(stack.len());
                 }
-                if let Some(parent) = stack.last_mut() {
-                    parent.has_child = true;
-                }
-                stack.push(Frame {
+                stack.push(DatasetFrame {
                     name,
                     content_start: reader.buffer_position() as usize,
                     has_child: false,
+                    sibling_index,
+                    child_counts: BTreeMap::new(),
                 });
             }
             Ok(Event::End(_)) => {
@@ -933,13 +970,19 @@ fn dataset_leaf_spans(xml: &str) -> Vec<DatasetLeaf> {
                 } else if !frame.has_child {
                     let end = reader.buffer_position() as usize;
                     let close = xml[..end].rfind('<').unwrap_or(end);
-                    let mut path: Vec<&str> = stack[depth + 1..]
+                    let mut segments: Vec<(String, usize)> = stack[depth + 1..]
                         .iter()
-                        .map(|frame| frame.name.as_str())
+                        .map(|frame| (frame.name.clone(), frame.sibling_index))
                         .collect();
-                    path.push(&frame.name);
+                    segments.push((frame.name.clone(), frame.sibling_index));
+                    let path = segments
+                        .iter()
+                        .map(|(name, _)| name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(".");
                     leaves.push(DatasetLeaf {
-                        path: path.join("."),
+                        path,
+                        segments,
                         content: Some((frame.content_start, close)),
                         empty_tag: None,
                     });
@@ -949,20 +992,33 @@ fn dataset_leaf_spans(xml: &str) -> Vec<DatasetLeaf> {
                 let Some(depth) = data_depth else {
                     continue;
                 };
-                if let Some(parent) = stack.last_mut() {
-                    parent.has_child = true;
-                }
                 let name = event.local_name().into_inner().to_string();
+                let sibling_index = match stack.last_mut() {
+                    Some(parent) => {
+                        parent.has_child = true;
+                        let next = parent.child_counts.entry(name.clone()).or_insert(0);
+                        let index = *next;
+                        *next += 1;
+                        index
+                    }
+                    None => 0,
+                };
                 let end = reader.buffer_position() as usize;
                 let tag_start = xml[..end].rfind('<').unwrap_or(end);
                 let raw_name = event.name().as_ref().to_string();
-                let mut path: Vec<&str> = stack[depth + 1..]
+                let mut segments: Vec<(String, usize)> = stack[depth + 1..]
                     .iter()
-                    .map(|frame| frame.name.as_str())
+                    .map(|frame| (frame.name.clone(), frame.sibling_index))
                     .collect();
-                path.push(&name);
+                segments.push((name.clone(), sibling_index));
+                let path = segments
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(".");
                 leaves.push(DatasetLeaf {
-                    path: path.join("."),
+                    path,
+                    segments,
                     content: None,
                     empty_tag: Some((tag_start, end, raw_name)),
                 });
@@ -974,23 +1030,17 @@ fn dataset_leaf_spans(xml: &str) -> Vec<DatasetLeaf> {
     leaves
 }
 
-fn escape_xml_text(value: &str) -> String {
+pub(crate) fn escape_xml_text(value: &str) -> String {
     value
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
 
-/// Rewrites leaf text nodes in a datasets packet.
-///
-/// Everything outside the replaced text is copied verbatim: namespace
-/// declarations, attributes, comments, CDATA wrappers, indentation and the
-/// element order are preserved.  Only a leaf's character data changes; an
-/// empty element (`<city/>`) is expanded to `<city>value</city>` because it
-/// has no text node to replace.  Content that mixes text with child markup
-/// (comments, processing instructions) is reported as skipped rather than
-/// flattened.
-pub fn rewrite_dataset_values(xml: &str, edits: &[DatasetEdit]) -> DatasetRewrite {
+fn rewrite_dataset_values_with<F>(xml: &str, edits: &[DatasetEdit], select: F) -> DatasetRewrite
+where
+    F: Fn(&[DatasetLeaf], &str) -> Vec<usize>,
+{
     let leaves = dataset_leaf_spans(xml);
     let mut applied = Vec::new();
     let mut unmatched = Vec::new();
@@ -1008,19 +1058,17 @@ pub fn rewrite_dataset_values(xml: &str, edits: &[DatasetEdit]) -> DatasetRewrit
         }
         seen.push(&edit.path);
 
-        let matching: Vec<&DatasetLeaf> = leaves
-            .iter()
-            .filter(|leaf| leaf.path == edit.path)
-            .collect();
-        if matching.is_empty() {
+        let selected = select(&leaves, &edit.path);
+        if selected.is_empty() {
             unmatched.push(edit.path.clone());
             continue;
         }
 
-        let mut local: Vec<(usize, usize, String)> = Vec::with_capacity(matching.len());
+        let mut local: Vec<(usize, usize, String)> = Vec::with_capacity(selected.len());
         let mut old_value = String::new();
         let mut reason: Option<String> = None;
-        for leaf in matching {
+        for leaf_index in selected {
+            let leaf = &leaves[leaf_index];
             if let Some((start, end)) = leaf.content {
                 let original = &xml[start..end];
                 let lead = original.len() - original.trim_start().len();
@@ -1098,8 +1146,134 @@ pub fn rewrite_dataset_values(xml: &str, edits: &[DatasetEdit]) -> DatasetRewrit
     }
 }
 
+fn select_exact_leaf(leaves: &[DatasetLeaf], path: &str) -> Vec<usize> {
+    if let Ok(segments) = parse_som_path(path) {
+        leaves
+            .iter()
+            .enumerate()
+            .filter(|(_, leaf)| {
+                leaf.segments.len() == segments.len()
+                    && leaf
+                        .segments
+                        .iter()
+                        .zip(segments.iter())
+                        .all(|((name, index), segment)| {
+                            *name == segment.name
+                                && segment.index.is_none_or(|wanted| wanted == *index)
+                        })
+            })
+            .map(|(index, _)| index)
+            .collect()
+    } else {
+        leaves
+            .iter()
+            .enumerate()
+            .filter(|(_, leaf)| leaf.path == path)
+            .map(|(index, _)| index)
+            .collect()
+    }
+}
+
+fn select_som_leaf(leaves: &[DatasetLeaf], path: &str) -> Vec<usize> {
+    let Ok(segments) = parse_som_path(path) else {
+        return select_exact_leaf(leaves, path);
+    };
+    if segments.is_empty() {
+        return Vec::new();
+    }
+    let mut exact = Vec::new();
+    let mut best_score = 0usize;
+    let mut best = Vec::new();
+    for (index, leaf) in leaves.iter().enumerate() {
+        if leaf.segments.is_empty()
+            || leaf.segments.last().map(|(name, _)| name.as_str())
+                != Some(
+                    segments
+                        .last()
+                        .map(|segment| segment.name.as_str())
+                        .unwrap_or(""),
+                )
+        {
+            continue;
+        }
+        let mut cursor = 0usize;
+        let mut matched = true;
+        let mut score = 0usize;
+        for (name, sibling_index) in &leaf.segments {
+            let mut found = None;
+            while cursor < segments.len() {
+                if segments[cursor].name == *name {
+                    if let Some(wanted) = segments[cursor].index {
+                        if wanted != *sibling_index {
+                            matched = false;
+                            break;
+                        }
+                    }
+                    found = Some(cursor);
+                    break;
+                }
+                cursor += 1;
+            }
+            if !matched {
+                break;
+            }
+            let Some(position) = found else {
+                matched = false;
+                break;
+            };
+            cursor = position + 1;
+            score += 1;
+        }
+        if !matched {
+            continue;
+        }
+        let is_exact = leaf.segments.len() == segments.len()
+            && leaf
+                .segments
+                .iter()
+                .zip(segments.iter())
+                .all(|((name, index), segment)| {
+                    *name == segment.name && segment.index.is_none_or(|wanted| wanted == *index)
+                });
+        if is_exact {
+            exact.push(index);
+        } else if score > best_score {
+            best_score = score;
+            best.clear();
+            best.push(index);
+        } else if score == best_score {
+            best.push(index);
+        }
+    }
+    if !exact.is_empty() {
+        exact
+    } else {
+        best
+    }
+}
+
+/// Rewrites leaf text nodes in a datasets packet.
+///
+/// Everything outside the replaced text is copied verbatim: namespace
+/// declarations, attributes, comments, CDATA wrappers, indentation and the
+/// element order are preserved.  Only a leaf's character data changes; an
+/// empty element (`<city/>`) is expanded to `<city>value</city>` because it
+/// has no text node to replace.  Content that mixes text with child markup
+/// (comments, processing instructions) is reported as skipped rather than
+/// flattened.
+pub fn rewrite_dataset_values(xml: &str, edits: &[DatasetEdit]) -> DatasetRewrite {
+    rewrite_dataset_values_with(xml, edits, select_exact_leaf)
+}
+
+/// Like [rewrite_dataset_values], but a template SOM path matches a datasets
+/// leaf even when the packet omits an intermediate wrapper subform, and
+/// `[n]` addresses one repeated sibling.
+pub(crate) fn rewrite_dataset_values_som(xml: &str, edits: &[DatasetEdit]) -> DatasetRewrite {
+    rewrite_dataset_values_with(xml, edits, select_som_leaf)
+}
+
 /// Splits an XDP stream into `(name, start, end)` byte ranges.
-fn split_xdp_ranges(xml: &str) -> Vec<(String, usize, usize)> {
+pub(crate) fn split_xdp_ranges(xml: &str) -> Vec<(String, usize, usize)> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
     let mut depth = 0usize;
@@ -1154,7 +1328,7 @@ fn rewrite_xdp_datasets(xml: &str, edits: &[DatasetEdit]) -> DatasetRewrite {
             skipped: Vec::new(),
         };
     };
-    let packet = rewrite_dataset_values(&xml[start..end], edits);
+    let packet = rewrite_dataset_values_som(&xml[start..end], edits);
     let mut out = String::with_capacity(xml.len() + packet.xml.len());
     out.push_str(&xml[..start]);
     out.push_str(&packet.xml);
@@ -1168,7 +1342,7 @@ enum StreamEncoding {
     Flate,
 }
 
-fn stream_encoding(stream: &Stream) -> Result<StreamEncoding, String> {
+pub(crate) fn stream_encoding(stream: &Stream) -> Result<StreamEncoding, String> {
     if stream.dict.has(b"F") {
         return Err("external XFA stream".to_string());
     }
@@ -1194,7 +1368,7 @@ fn stream_encoding(stream: &Stream) -> Result<StreamEncoding, String> {
     }
 }
 
-fn encode_packet_stream(stream: &Stream, xml: &str) -> Result<Stream, String> {
+pub(crate) fn encode_packet_stream(stream: &Stream, xml: &str) -> Result<Stream, String> {
     let encoding = stream_encoding(stream)?;
     let mut dict = stream.dict.clone();
     dict.remove(b"Length");
@@ -1224,7 +1398,7 @@ fn encode_packet_stream(stream: &Stream, xml: &str) -> Result<Stream, String> {
 }
 
 #[derive(Clone, Debug)]
-enum PacketSlot {
+pub(crate) enum PacketSlot {
     /// `/XFA` is an indirect stream (single XDP).
     XdpObject(torcular_syntax::ObjectId),
     /// `/XFA` is a direct stream in the AcroForm dictionary.
@@ -1239,7 +1413,7 @@ enum PacketSlot {
     },
 }
 
-fn catalog_acroform_id(document: &Document) -> Option<torcular_syntax::ObjectId> {
+pub(crate) fn catalog_acroform_id(document: &Document) -> Option<torcular_syntax::ObjectId> {
     let catalog = document.catalog().ok()?;
     match catalog.get(b"AcroForm").ok()? {
         Object::Reference(id) => Some(*id),
@@ -1247,10 +1421,10 @@ fn catalog_acroform_id(document: &Document) -> Option<torcular_syntax::ObjectId>
     }
 }
 
-/// Finds the `datasets` packet inside an array of name/stream pairs.
-fn dataset_array_entry(
+fn packet_array_entry(
     document: &Document,
     items: &[Object],
+    wanted: &[&str],
 ) -> Result<Option<(usize, Option<torcular_syntax::ObjectId>)>, XfaError> {
     if !items.len().is_multiple_of(2) {
         return Err(XfaError::Malformed(
@@ -1262,7 +1436,10 @@ fn dataset_array_entry(
             continue;
         };
         let name = decode_text(bytes);
-        if !name.eq_ignore_ascii_case("datasets") && !name.eq_ignore_ascii_case("data") {
+        if !wanted
+            .iter()
+            .any(|candidate| name.eq_ignore_ascii_case(candidate))
+        {
             continue;
         }
         let value = resolve(document, &pair[1])
@@ -1286,9 +1463,17 @@ fn dataset_array_entry(
     Ok(None)
 }
 
-fn locate_packet(
+pub(crate) fn locate_packet(
     document: &Document,
     acroform_id: torcular_syntax::ObjectId,
+) -> Result<Option<PacketSlot>, XfaError> {
+    locate_packet_named(document, acroform_id, &["datasets", "data"])
+}
+
+pub(crate) fn locate_packet_named(
+    document: &Document,
+    acroform_id: torcular_syntax::ObjectId,
+    wanted: &[&str],
 ) -> Result<Option<PacketSlot>, XfaError> {
     let dict = document
         .get_dictionary(acroform_id)
@@ -1304,7 +1489,7 @@ fn locate_packet(
             match object {
                 Object::Stream(_) => Ok(Some(PacketSlot::XdpObject(*id))),
                 Object::Array(items) => {
-                    let Some((index, stream)) = dataset_array_entry(document, items)? else {
+                    let Some((index, stream)) = packet_array_entry(document, items, wanted)? else {
                         return Ok(None);
                     };
                     Ok(Some(match stream {
@@ -1323,7 +1508,7 @@ fn locate_packet(
         }
         Object::Stream(_) => Ok(Some(PacketSlot::XdpDirect)),
         Object::Array(items) => {
-            let Some((index, stream)) = dataset_array_entry(document, items)? else {
+            let Some((index, stream)) = packet_array_entry(document, items, wanted)? else {
                 return Ok(None);
             };
             Ok(Some(match stream {
@@ -1338,7 +1523,7 @@ fn locate_packet(
     }
 }
 
-fn packet_stream<'a>(
+pub(crate) fn packet_stream<'a>(
     document: &'a Document,
     slot: &PacketSlot,
     acroform_id: torcular_syntax::ObjectId,
@@ -1375,7 +1560,7 @@ fn packet_stream<'a>(
         .map_err(|error| XfaError::Malformed(error.to_string()))
 }
 
-fn store_packet_stream(
+pub(crate) fn store_packet_stream(
     document: &mut Document,
     slot: &PacketSlot,
     acroform_id: torcular_syntax::ObjectId,

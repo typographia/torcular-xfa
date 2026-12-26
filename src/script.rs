@@ -22,7 +22,10 @@ use std::fmt;
 
 use crate::formcalc;
 use crate::layout::{node_is_repeatable_subform, parse_xml, resolve_value, unescape, El};
-use crate::som::{canonicalize_path, unindexed_path, PathEntry};
+use crate::script_runtime;
+use crate::som::{
+    canonicalize_path, canonicalize_path_scoped, parse_som_path, unindexed_path, PathEntry,
+};
 use crate::{XfaFieldValue, XfaForm};
 
 /// Longest single XFA script accepted (bytes).
@@ -234,13 +237,13 @@ impl XfaScriptOutcome {
 }
 
 #[derive(Clone, Debug)]
-struct NodeInfo {
-    name: String,
-    path: String,
-    kind: String,
-    is_field: bool,
-    value: String,
-    default_value: String,
+pub(crate) struct NodeInfo {
+    pub(crate) name: String,
+    pub(crate) path: String,
+    pub(crate) kind: String,
+    pub(crate) is_field: bool,
+    pub(crate) value: String,
+    pub(crate) default_value: String,
 }
 
 #[derive(Clone, Debug)]
@@ -488,12 +491,13 @@ impl XfaForm {
             .iter()
             .map(|node| PathEntry::new(node.path.clone(), node.name.clone()))
             .collect();
+        script_runtime::expand_repeated_instances(self, &root, &mut nodes, &mut seen_paths)?;
         let mut leaf_counts: BTreeMap<String, usize> = BTreeMap::new();
         for node in &nodes {
             *leaf_counts.entry(node.name.clone()).or_default() += 1;
         }
         for node in &mut nodes {
-            if node.is_field {
+            if node.is_field && !node.path.contains('[') {
                 node.value = initial_field_value(
                     self,
                     &node.path,
@@ -510,10 +514,7 @@ impl XfaForm {
     }
 }
 
-fn script_matches(
-    script: &ScriptSpec,
-    filter: Option<&(String, Option<String>)>,
-) -> bool {
+fn script_matches(script: &ScriptSpec, filter: Option<&(String, Option<String>)>) -> bool {
     let Some((raw, canonical)) = filter else {
         return true;
     };
@@ -753,8 +754,7 @@ fn lookup_values(
     }
     let mut best: Option<&XfaFieldValue> = None;
     for value in values {
-        let Some(canonical) =
-            canonicalize_path(&value.path, entries, path, repeatable_paths)
+        let Some(canonical) = canonicalize_path(&value.path, entries, path, repeatable_paths)
         else {
             continue;
         };
@@ -880,7 +880,15 @@ fn execute_script<H: XfaScriptHost + ?Sized>(
         return Ok(state != &before);
     }
     let capture_result = script.activity == XfaScriptActivity::Calculate;
-    let program = build_program(nodes, state, defaults, script, capture_result)?;
+    let program = build_program(
+        nodes,
+        state,
+        defaults,
+        entries,
+        repeatable_paths,
+        script,
+        capture_result,
+    )?;
     let request = XfaScriptRequest {
         program: &program,
         activity: script.activity,
@@ -891,7 +899,12 @@ fn execute_script<H: XfaScriptHost + ?Sized>(
     let output = match host.eval(&request) {
         Ok(output) => output,
         Err(error) => {
-            record_skip(outcome, skipped_seen, script, format!("host error: {error}"));
+            record_skip(
+                outcome,
+                skipped_seen,
+                script,
+                format!("host error: {error}"),
+            );
             return Ok(false);
         }
     };
@@ -914,7 +927,7 @@ fn execute_script<H: XfaScriptHost + ?Sized>(
     }
     for (raw_path, value) in parsed_updates {
         let Some(path) =
-            canonicalize_path(&raw_path, entries, &script.target_path, repeatable_paths)
+            canonicalize_path_scoped(&raw_path, entries, &script.target_path, repeatable_paths)
         else {
             record_skip(
                 outcome,
@@ -964,11 +977,16 @@ fn build_program(
     nodes: &[NodeInfo],
     state: &BTreeMap<String, String>,
     defaults: &BTreeMap<String, String>,
+    entries: &[PathEntry],
+    repeatable_paths: &BTreeSet<String>,
     script: &ScriptSpec,
     capture_result: bool,
 ) -> Result<String, XfaScriptError> {
-    let mut program = String::with_capacity(script.source.len() + 4096);
-    program.push_str("var __xfa_state = Object.create(null);\n");
+    let mut program = String::with_capacity(script.source.len() + 8192);
+    program.push_str(script_runtime::JS_RUNTIME_PRELUDE);
+    program.push_str(
+        "var __xfa_global = (typeof globalThis !== \"undefined\") ? globalThis : this;\n",
+    );
     for (path, value) in state {
         program.push_str("__xfa_state[");
         program.push_str(&js_string_literal(path));
@@ -976,7 +994,6 @@ fn build_program(
         program.push_str(&js_string_literal(value));
         program.push_str(";\n");
     }
-    program.push_str("var __xfa_defaults = Object.create(null);\n");
     for (path, value) in defaults {
         program.push_str("__xfa_defaults[");
         program.push_str(&js_string_literal(path));
@@ -984,82 +1001,27 @@ fn build_program(
         program.push_str(&js_string_literal(value));
         program.push_str(";\n");
     }
-    program.push_str(
-        r#"var __xfa_writes = Object.create(null);
-var __xfa_reset = false;
-function __xfa_restore_defaults() {
-  __xfa_state = Object.create(null);
-  for (var key in __xfa_defaults) {
-    if (Object.prototype.hasOwnProperty.call(__xfa_defaults, key)) {
-      __xfa_state[key] = __xfa_defaults[key];
-    }
-  }
-}
-var __xfa_nodes = Object.create(null);
-var __xfa_global = (typeof globalThis !== "undefined") ? globalThis : this;
-function __xfa_get(path) {
-  var value = __xfa_state[path];
-  return value === undefined || value === null ? "" : value;
-}
-function __xfa_set(path, value) {
-  var text = (value === null || value === undefined) ? "" : String(value);
-  __xfa_state[path] = text;
-  __xfa_writes[path] = text;
-}
-function __xfa_make(path, name, kind, is_field) {
-  var object = { name: name, path: path, kind: kind, isField: is_field, count: 1 };
-  Object.defineProperty(object, "rawValue", {
-    enumerable: true,
-    get: function () { return __xfa_get(path); },
-    set: function (value) { __xfa_set(path, value); }
-  });
-  Object.defineProperty(object, "formattedValue", {
-    enumerable: true,
-    get: function () { return __xfa_get(path); },
-    set: function (value) { __xfa_set(path, value); }
-  });
-  Object.defineProperty(object, "value", {
-    enumerable: true,
-    get: function () { return __xfa_get(path); },
-    set: function (value) { __xfa_set(path, value); }
-  });
-  Object.defineProperty(object, "isNull", {
-    enumerable: true,
-    get: function () { return __xfa_get(path) === ""; }
-  });
-  object.resolveNode = function () { return {}; };
-  object.addInstance = function () {};
-  object.removeInstance = function () { return 0; };
-  return object;
-}
-function __xfa_attach(root, parts, object) {
-  var current = root;
-  for (var index = 0; index < parts.length - 1; index++) {
-    var key = parts[index];
-    if (current[key] === undefined) { current[key] = {}; }
-    current = current[key];
-  }
-  if (parts.length > 0) { current[parts[parts.length - 1]] = object; }
-}
-var xfa = {
-  host: {
-    resetData: function () {
-      __xfa_reset = true;
-      __xfa_restore_defaults();
-      __xfa_writes = Object.create(null);
-    },
-    messageBox: function () {},
-    beep: function () {}
-  },
-  resolveNode: function (path) { return __xfa_nodes[path] || {}; },
-  form: {}
-};
-"#,
-    );
+    program.push_str(&script_runtime::js_metadata(entries, repeatable_paths));
 
     let mut leaf_counts: BTreeMap<String, usize> = BTreeMap::new();
-    for node in nodes {
+    for node in nodes.iter().filter(|node| !node.path.contains('[')) {
         *leaf_counts.entry(node.name.clone()).or_default() += 1;
+    }
+    let mut repeat_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for node in nodes {
+        if let Ok(segments) = parse_som_path(&node.path) {
+            let mut prefix = String::new();
+            for segment in segments {
+                if !prefix.is_empty() {
+                    prefix.push('.');
+                }
+                prefix.push_str(&segment.name);
+                if let Some(index) = segment.index {
+                    let entry = repeat_counts.entry(prefix.clone()).or_default();
+                    *entry = (*entry).max(index.saturating_add(1));
+                }
+            }
+        }
     }
     for (index, node) in nodes.iter().enumerate() {
         let var = format!("__xfa_n{index}");
@@ -1080,17 +1042,13 @@ var xfa = {
         program.push_str(&js_string_literal(&node.path));
         program.push_str("] = ");
         program.push_str(&var);
-        program.push_str(";\n__xfa_attach(xfa.form, [");
-        for (segment_index, segment) in node.path.split('.').enumerate() {
-            if segment_index > 0 {
-                program.push_str(", ");
-            }
-            program.push_str(&js_string_literal(segment));
-        }
-        program.push_str("], ");
+        program.push_str(";\n__xfa_attach_som(xfa.form, ");
+        program.push_str(&js_string_literal(&node.path));
+        program.push_str(", ");
         program.push_str(&var);
         program.push_str(");\n");
-        if leaf_counts.get(node.name.as_str()) == Some(&1)
+        if !node.path.contains('[')
+            && leaf_counts.get(node.name.as_str()) == Some(&1)
             && !matches!(node.name.as_str(), "xfa" | "event" | "page")
         {
             program.push_str("__xfa_global[");
@@ -1099,6 +1057,17 @@ var xfa = {
             program.push_str(&var);
             program.push_str(";\n");
         }
+    }
+    for (path, count) in repeat_counts {
+        program.push_str("if (__xfa_nodes[");
+        program.push_str(&js_string_literal(&path));
+        program.push_str("]) { var __xfa_repeat_node = __xfa_nodes[");
+        program.push_str(&js_string_literal(&path));
+        program.push_str("]; __xfa_repeat_node.count = ");
+        program.push_str(&count.to_string());
+        program.push_str("; __xfa_repeat_node.length = ");
+        program.push_str(&count.to_string());
+        program.push_str("; }\n");
     }
 
     program.push_str("var __xfa_source = ");
@@ -1286,9 +1255,10 @@ mod tests {
         );
         assert_eq!(outcome.value_for("A"), Some("from init"));
         assert_eq!(outcome.value_for("C"), Some("sum 4"));
-        assert_eq!(outcome.executed.len(), 5);
-        assert_eq!(outcome.skipped.len(), 1);
-        assert!(outcome.skipped[0].reason.contains("FormCalc"));
+        assert_eq!(outcome.executed.len(), 6);
+        assert!(outcome.skipped.is_empty());
+        assert_eq!(outcome.executed[1].activity, "initialize");
+        assert_eq!(outcome.executed[1].field_name, "B");
     }
 
     #[test]
@@ -1376,11 +1346,9 @@ mod tests {
         let outcome = form
             .run_scripts(&[XfaScriptActivity::Validate], &mut host)
             .unwrap();
-        assert!(outcome.executed.is_empty());
-        assert!(outcome
-            .skipped
-            .iter()
-            .any(|skip| skip.activity == "validate" && skip.reason.contains("FormCalc")));
+        assert_eq!(outcome.executed.len(), 1);
+        assert_eq!(outcome.executed[0].activity, "validate");
+        assert!(outcome.skipped.is_empty());
         assert_eq!(outcome.value_for("B"), None);
 
         let mut host = |_request: &XfaScriptRequest<'_>| Ok("TJSX1\nreset=0\nu=B=9\n".to_string());
@@ -1444,7 +1412,7 @@ mod tests {
           <field name="Bad" x="10pt" y="190pt" w="150pt" h="20pt">
             <ui><textEdit/></ui><font typeface="Helvetica"/>
             <value><text>bad</text></value>
-            <validate><script>Avg(1, 2)</script></validate>
+            <validate><script>UnsupportedFn(1, 2)</script></validate>
           </field>
           <field name="Reset" x="10pt" y="220pt" w="150pt" h="20pt">
             <ui><textEdit/></ui><font typeface="Helvetica"/>
@@ -1521,9 +1489,7 @@ xfa.host.resetData()</script>
         assert!(texts.contains(&"label 1".to_string()), "{texts:?}");
         assert!(texts.contains(&"reset".to_string()), "{texts:?}");
 
-        let enter = form
-            .run_mouse_enter_scripts("Trigger", &mut ())
-            .unwrap();
+        let enter = form.run_mouse_enter_scripts("Trigger", &mut ()).unwrap();
         assert_eq!(enter.value_for("Trigger"), Some("enter"));
         let exit = form
             .run_hover_scripts("form1.body.Trigger", false, &mut ())
@@ -1543,7 +1509,9 @@ xfa.host.resetData()</script>
         assert!(bad.updates.is_empty());
         assert_eq!(bad.skipped.len(), 1);
         assert!(bad.skipped[0].reason.contains("FormCalc"));
-        assert!(bad.skipped[0].reason.contains("unsupported function Avg"));
+        assert!(bad.skipped[0]
+            .reason
+            .contains("unsupported function UnsupportedFn"));
     }
 
     #[test]
@@ -1607,17 +1575,102 @@ xfa.host.resetData()</script>
             *seen.borrow(),
             vec![(XfaScriptActivity::Validate, "form1.body.A".to_string())]
         );
-        assert!(outcome.skipped.iter().any(|skip| skip.reason.contains("unresolved update path")));
+        assert!(outcome
+            .skipped
+            .iter()
+            .any(|skip| skip.reason.contains("unresolved update path")));
 
-        let outcome = form
-            .run_click_scripts("form1.body.B", &mut host)
-            .unwrap();
+        let outcome = form.run_click_scripts("form1.body.B", &mut host).unwrap();
         assert_eq!(seen.borrow().len(), 2);
         assert_eq!(
             seen.borrow()[1],
             (XfaScriptActivity::Click, "form1.body.B".to_string())
         );
         assert_eq!(outcome.value_for("B"), None);
+    }
+
+    #[test]
+    fn repeated_instances_expand_and_formcalc_aggregates_across_them() {
+        const AGGREGATE_TEMPLATE: &str = r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+          <subform name="form1" layout="tb">
+            <pageSet><pageArea name="Page1"><contentArea x="0" y="0" w="400pt" h="400pt"/><medium short="400pt" long="400pt"/></pageArea></pageSet>
+            <subform name="body" x="0" y="0" w="400pt" h="400pt">
+              <subform name="Items" layout="tb" x="0" y="0" w="400pt">
+                <occur initial="2" max="-1"/>
+                <field name="V" x="10pt" y="0pt" w="100pt" h="20pt">
+                  <ui><textEdit/></ui><font typeface="Helvetica"/>
+                  <value><text>2</text></value>
+                </field>
+              </subform>
+              <field name="Total" x="10pt" y="60pt" w="100pt" h="20pt">
+                <ui><textEdit/></ui><font typeface="Helvetica"/>
+                <value><text>0</text></value>
+                <calculate>
+                  <script contentType="application/x-formcalc">this.rawValue = Sum(Items[*].V)</script>
+                </calculate>
+              </field>
+            </subform>
+          </subform>
+        </template>"#;
+        let form = XfaForm {
+            packets: vec![XfaPacket {
+                name: "template".to_string(),
+                data: AGGREGATE_TEMPLATE.to_string(),
+            }],
+            named_images: BTreeMap::new(),
+            runtime_values: BTreeMap::new(),
+        };
+        let outcome = form.run_load_scripts(&mut ()).unwrap();
+        assert_eq!(outcome.value_for("Total"), Some("4"));
+        assert!(outcome.skipped.is_empty(), "{:?}", outcome.skipped);
+
+        const JS_TEMPLATE: &str = r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+          <subform name="form1" layout="tb">
+            <pageSet><pageArea name="Page1"><contentArea x="0" y="0" w="400pt" h="400pt"/><medium short="400pt" long="400pt"/></pageArea></pageSet>
+            <subform name="body" x="0" y="0" w="400pt" h="400pt">
+              <subform name="Items" layout="tb" x="0" y="0" w="400pt">
+                <occur initial="2" max="-1"/>
+                <field name="V" x="10pt" y="0pt" w="100pt" h="20pt">
+                  <ui><textEdit/></ui><font typeface="Helvetica"/>
+                  <value><text>old</text></value>
+                  <event activity="validate">
+                    <script contentType="application/x-javascript">xfa.resolveNode("Items[1].V").rawValue = "second";</script>
+                  </event>
+                </field>
+              </subform>
+              <field name="Go" x="10pt" y="60pt" w="100pt" h="20pt">
+                <ui><textEdit/></ui><font typeface="Helvetica"/>
+                <value><text>go</text></value>
+                <event activity="click">
+                  <script contentType="application/x-javascript">this.rawValue = "x";</script>
+                </event>
+              </field>
+            </subform>
+          </subform>
+        </template>"#;
+        let form = XfaForm {
+            packets: vec![XfaPacket {
+                name: "template".to_string(),
+                data: JS_TEMPLATE.to_string(),
+            }],
+            named_images: BTreeMap::new(),
+            runtime_values: BTreeMap::new(),
+        };
+        let mut seen = Vec::new();
+        let mut host = |request: &XfaScriptRequest<'_>| {
+            seen.push(request.program.to_string());
+            Ok("TJSX1\nreset=0\nu=form1.body.Items[1].V=second\n".to_string())
+        };
+        let outcome = form
+            .run_validate_scripts("form1.body.Items.V", &mut host)
+            .unwrap();
+        assert!(outcome.skipped.is_empty(), "{:?}", outcome.skipped);
+        assert_eq!(outcome.value_for("Items[1].V"), Some("second"));
+        let program = &seen[0];
+        assert!(program.contains("__xfa_resolve_node"), "{program}");
+        assert!(program.contains("form1.body.Items[1].V"), "{program}");
+        assert!(program.contains("__xfa_attach_som"), "{program}");
+        assert!(program.contains("\"form1.body.Items.V\""), "{program}");
     }
 
     #[test]

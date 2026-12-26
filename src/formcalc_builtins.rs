@@ -1,0 +1,1520 @@
+//! Pure FormCalc built-in functions (numeric, string, date/time, logic).
+//!
+//! Kept separate from the parser so the interpreter reads like grammar and
+//! every built-in has one deterministic, side-effect-free definition.  The
+//! date epoch matches pdfium's FormCalc context: serial 1 is 1900-01-01.
+
+use crate::formcalc::{check_string, format_number, Value};
+
+fn expect_args(args: &[Value], min: usize, max: usize, name: &str) -> Result<(), String> {
+    if args.len() < min || args.len() > max {
+        return Err(format!(
+            "{name} expects {}..={} arguments, got {}",
+            min,
+            max,
+            args.len()
+        ));
+    }
+    Ok(())
+}
+
+fn is_null(value: &Value) -> bool {
+    matches!(value, Value::Null)
+}
+
+fn text(value: &Value) -> Result<String, String> {
+    value.text()
+}
+
+fn number(value: &Value) -> f64 {
+    value.lenient_number()
+}
+
+fn flatten(values: Vec<Value>, out: &mut Vec<Value>) {
+    for value in values {
+        match value {
+            Value::Series(items) => flatten(items, out),
+            Value::Null => {}
+            other => out.push(other),
+        }
+    }
+}
+
+fn int_value(value: &Value) -> i64 {
+    let number = value.lenient_number();
+    if !number.is_finite() || number > i64::MAX as f64 {
+        i64::MAX
+    } else if number < i64::MIN as f64 {
+        i64::MIN
+    } else {
+        number.trunc() as i64
+    }
+}
+
+fn bounded_index(value: &Value) -> usize {
+    let number = int_value(value);
+    if number <= 0 {
+        0
+    } else {
+        usize::try_from(number).unwrap_or(usize::MAX)
+    }
+}
+
+fn check_len(text: String) -> Result<String, String> {
+    check_string(text)
+}
+
+pub(crate) fn call(name: &str, args: Vec<Value>) -> Result<Value, String> {
+    let lower = name.to_ascii_lowercase();
+    match lower.as_str() {
+        "null" => {
+            expect_args(&args, 0, 0, name)?;
+            Ok(Value::Null)
+        }
+        "true" => Ok(Value::Bool(true)),
+        "false" => Ok(Value::Bool(false)),
+        "abs" => {
+            expect_args(&args, 1, 1, name)?;
+            if is_null(&args[0]) {
+                return Ok(Value::Null);
+            }
+            numeric_value(number(&args[0]).abs())
+        }
+        "ceil" => {
+            expect_args(&args, 1, 1, name)?;
+            if is_null(&args[0]) {
+                return Ok(Value::Null);
+            }
+            numeric_value(number(&args[0]).ceil())
+        }
+        "floor" => {
+            expect_args(&args, 1, 1, name)?;
+            if is_null(&args[0]) {
+                return Ok(Value::Null);
+            }
+            numeric_value(number(&args[0]).floor())
+        }
+        "int" | "trunc" => {
+            expect_args(&args, 1, 1, name)?;
+            if is_null(&args[0]) {
+                return Ok(Value::Null);
+            }
+            numeric_value(number(&args[0]).trunc())
+        }
+        "sign" => {
+            expect_args(&args, 1, 1, name)?;
+            if is_null(&args[0]) {
+                return Ok(Value::Null);
+            }
+            let value = number(&args[0]);
+            Ok(Value::Number(if value > 0.0 {
+                1.0
+            } else if value < 0.0 {
+                -1.0
+            } else {
+                0.0
+            }))
+        }
+        "sqrt" => {
+            expect_args(&args, 1, 1, name)?;
+            if is_null(&args[0]) {
+                return Ok(Value::Null);
+            }
+            let value = number(&args[0]);
+            if value < 0.0 {
+                return Err("sqrt of a negative number".to_string());
+            }
+            numeric_value(value.sqrt())
+        }
+        "pow" => {
+            expect_args(&args, 2, 2, name)?;
+            if is_null(&args[0]) || is_null(&args[1]) {
+                return Ok(Value::Null);
+            }
+            numeric_value(number(&args[0]).powf(number(&args[1])))
+        }
+        "mod" => {
+            expect_args(&args, 2, 2, name)?;
+            if is_null(&args[0]) || is_null(&args[1]) {
+                return Ok(Value::Null);
+            }
+            let left = number(&args[0]);
+            let right = number(&args[1]);
+            if right == 0.0 {
+                return Err("modulo by zero".to_string());
+            }
+            numeric_value(left - right * (left / right).trunc())
+        }
+        "round" => {
+            expect_args(&args, 1, 2, name)?;
+            if is_null(&args[0]) || (args.len() > 1 && is_null(&args[1])) {
+                return Ok(Value::Null);
+            }
+            let value = number(&args[0]);
+            let precision = if args.len() > 1 {
+                int_value(&args[1]).clamp(0, 12) as i32
+            } else {
+                0
+            };
+            let scale = 10f64.powi(precision);
+            numeric_value(((value * scale).round()) / scale)
+        }
+        "min" | "max" | "sum" | "avg" | "count" => {
+            let mut values = Vec::new();
+            flatten(args, &mut values);
+            match lower.as_str() {
+                "count" => Ok(Value::Number(values.len() as f64)),
+                "sum" => {
+                    if values.is_empty() {
+                        Ok(Value::Null)
+                    } else {
+                        let sum: f64 = values.iter().map(number).sum();
+                        numeric_value(sum)
+                    }
+                }
+                "avg" => {
+                    if values.is_empty() {
+                        Ok(Value::Null)
+                    } else {
+                        let sum: f64 = values.iter().map(number).sum();
+                        numeric_value(sum / values.len() as f64)
+                    }
+                }
+                "min" => {
+                    if values.is_empty() {
+                        Ok(Value::Null)
+                    } else {
+                        let mut result = number(&values[0]);
+                        for value in &values[1..] {
+                            result = result.min(number(value));
+                        }
+                        numeric_value(result)
+                    }
+                }
+                _ => {
+                    if values.is_empty() {
+                        Ok(Value::Null)
+                    } else {
+                        let mut result = number(&values[0]);
+                        for value in &values[1..] {
+                            result = result.max(number(value));
+                        }
+                        numeric_value(result)
+                    }
+                }
+            }
+        }
+        "if" => {
+            expect_args(&args, 3, 3, name)?;
+            Ok(if args[0].truthy() {
+                args[1].clone()
+            } else {
+                args[2].clone()
+            })
+        }
+        "choose" => {
+            expect_args(&args, 2, usize::MAX, name)?;
+            if is_null(&args[0]) {
+                return Ok(Value::Null);
+            }
+            let index = int_value(&args[0]);
+            if index < 1 {
+                return Ok(Value::Text(String::new()));
+            }
+            let mut position = 0i64;
+            let mut flattened = Vec::new();
+            for arg in &args[1..] {
+                match arg {
+                    Value::Series(items) => {
+                        for item in items {
+                            flattened.push(item.clone());
+                        }
+                    }
+                    Value::Null => flattened.push(Value::Null),
+                    other => flattened.push(other.clone()),
+                }
+            }
+            for item in flattened {
+                position += 1;
+                if position == index {
+                    return Ok(match item {
+                        Value::Null => Value::Text(String::new()),
+                        other => other,
+                    });
+                }
+            }
+            Ok(Value::Text(String::new()))
+        }
+        "hasvalue" => {
+            expect_args(&args, 1, 1, name)?;
+            Ok(Value::Bool(match &args[0] {
+                Value::Null => false,
+                Value::Text(value) => !value.trim().is_empty(),
+                Value::Number(_) | Value::Bool(_) => true,
+                Value::Series(items) => items.iter().any(Value::truthy),
+            }))
+        }
+        "oneof" => {
+            expect_args(&args, 2, usize::MAX, name)?;
+            let mut candidates = Vec::new();
+            flatten(args[1..].to_vec(), &mut candidates);
+            Ok(Value::Bool(
+                candidates
+                    .iter()
+                    .any(|candidate| loose_equal(&args[0], candidate)),
+            ))
+        }
+        "within" => {
+            expect_args(&args, 3, 3, name)?;
+            if is_null(&args[0]) {
+                return Ok(Value::Null);
+            }
+            if args.iter().all(|value| {
+                matches!(value, Value::Number(_) | Value::Null) || value.maybe_number().is_some()
+            }) && args[0].maybe_number().is_some()
+            {
+                let value = number(&args[0]);
+                let low = number(&args[1]);
+                let high = number(&args[2]);
+                Ok(Value::Bool(value >= low && value <= high))
+            } else {
+                let value = text(&args[0])?;
+                let low = text(&args[1])?;
+                let high = text(&args[2])?;
+                Ok(Value::Bool(
+                    value.as_str() >= low.as_str() && value.as_str() <= high.as_str(),
+                ))
+            }
+        }
+        "concat" => {
+            if args.is_empty() {
+                return Err("Concat expects at least 1 argument".to_string());
+            }
+            let mut out = String::new();
+            let mut all_null = true;
+            let mut flat = Vec::new();
+            flatten(args, &mut flat);
+            for value in flat {
+                all_null = false;
+                let piece = value.text()?;
+                if out.len().saturating_add(piece.len())
+                    > crate::formcalc::MAX_XFA_FORMCALC_STRING_BYTES
+                {
+                    return Err(format!(
+                        "string value exceeds {} bytes",
+                        crate::formcalc::MAX_XFA_FORMCALC_STRING_BYTES
+                    ));
+                }
+                out.push_str(&piece);
+            }
+            Ok(if all_null {
+                Value::Null
+            } else {
+                Value::Text(out)
+            })
+        }
+        "left" => {
+            expect_args(&args, 2, 2, name)?;
+            if is_null(&args[0]) || is_null(&args[1]) {
+                return Ok(Value::Null);
+            }
+            let source = text(&args[0])?;
+            let count = bounded_index(&args[1]);
+            Ok(Value::Text(check_len(
+                source.chars().take(count).collect::<String>(),
+            )?))
+        }
+        "right" => {
+            expect_args(&args, 2, 2, name)?;
+            if is_null(&args[0]) || is_null(&args[1]) {
+                return Ok(Value::Null);
+            }
+            let source = text(&args[0])?;
+            let count = bounded_index(&args[1]);
+            let chars: Vec<char> = source.chars().collect();
+            let start = chars.len().saturating_sub(count);
+            Ok(Value::Text(check_len(chars[start..].iter().collect())?))
+        }
+        "len" | "strlen" => {
+            expect_args(&args, 1, 1, name)?;
+            if is_null(&args[0]) {
+                return Ok(Value::Null);
+            }
+            let source = text(&args[0])?;
+            Ok(Value::Number(source.chars().count() as f64))
+        }
+        "lower" => {
+            expect_args(&args, 1, 2, name)?;
+            if is_null(&args[0]) {
+                return Ok(Value::Null);
+            }
+            let source = text(&args[0])?;
+            Ok(Value::Text(check_len(source.to_lowercase())?))
+        }
+        "upper" => {
+            expect_args(&args, 1, 2, name)?;
+            if is_null(&args[0]) {
+                return Ok(Value::Null);
+            }
+            let source = text(&args[0])?;
+            Ok(Value::Text(check_len(source.to_uppercase())?))
+        }
+        "ltrim" => {
+            expect_args(&args, 1, 1, name)?;
+            if is_null(&args[0]) {
+                return Ok(Value::Null);
+            }
+            let source = text(&args[0])?;
+            Ok(Value::Text(source.trim_start().to_string()))
+        }
+        "rtrim" => {
+            expect_args(&args, 1, 1, name)?;
+            if is_null(&args[0]) {
+                return Ok(Value::Null);
+            }
+            let source = text(&args[0])?;
+            Ok(Value::Text(source.trim_end().to_string()))
+        }
+        "trim" => {
+            expect_args(&args, 1, 1, name)?;
+            if is_null(&args[0]) {
+                return Ok(Value::Null);
+            }
+            let source = text(&args[0])?;
+            Ok(Value::Text(source.trim().to_string()))
+        }
+        "replace" => {
+            expect_args(&args, 2, 3, name)?;
+            if is_null(&args[0]) {
+                return Ok(Value::Null);
+            }
+            let source = text(&args[0])?;
+            let search = text(&args[1])?;
+            let replacement = if args.len() > 2 {
+                text(&args[2])?
+            } else {
+                String::new()
+            };
+            let out = if search.is_empty() {
+                source
+            } else {
+                let mut out = String::new();
+                let mut rest = source.as_str();
+                while let Some(position) = rest.find(&search) {
+                    let prefix = &rest[..position];
+                    if out
+                        .len()
+                        .saturating_add(prefix.len())
+                        .saturating_add(replacement.len())
+                        > crate::formcalc::MAX_XFA_FORMCALC_STRING_BYTES
+                    {
+                        return Err(format!(
+                            "string value exceeds {} bytes",
+                            crate::formcalc::MAX_XFA_FORMCALC_STRING_BYTES
+                        ));
+                    }
+                    out.push_str(prefix);
+                    out.push_str(&replacement);
+                    rest = &rest[position + search.len()..];
+                }
+                if out.len().saturating_add(rest.len())
+                    > crate::formcalc::MAX_XFA_FORMCALC_STRING_BYTES
+                {
+                    return Err(format!(
+                        "string value exceeds {} bytes",
+                        crate::formcalc::MAX_XFA_FORMCALC_STRING_BYTES
+                    ));
+                }
+                out.push_str(rest);
+                out
+            };
+            Ok(Value::Text(check_len(out)?))
+        }
+        "space" => {
+            expect_args(&args, 1, 1, name)?;
+            if is_null(&args[0]) {
+                return Ok(Value::Null);
+            }
+            let count = bounded_index(&args[0]);
+            if count > 65_536 {
+                return Err("Space argument is too large".to_string());
+            }
+            Ok(Value::Text(check_len(" ".repeat(count))?))
+        }
+        "str" => {
+            expect_args(&args, 1, 3, name)?;
+            if is_null(&args[0]) {
+                return Ok(Value::Null);
+            }
+            let value = number(&args[0]);
+            let width = if args.len() > 1 {
+                int_value(&args[1])
+            } else {
+                10
+            };
+            if width > 65_536 {
+                return Err("Str width is too large".to_string());
+            }
+            let width = width.max(0) as usize;
+            let precision = if args.len() > 2 {
+                int_value(&args[2]).clamp(0, 15) as usize
+            } else {
+                0
+            };
+            let rendered = format!("{value:.precision$}");
+            let (integer, fraction) = match rendered.split_once('.') {
+                Some((integer, fraction)) => (integer, Some(fraction)),
+                None => (rendered.as_str(), None),
+            };
+            if integer.len() > width || (precision > 0 && integer.len() + precision >= width) {
+                return Ok(Value::Text("*".repeat(width)));
+            }
+            let mut out = String::new();
+            let used = integer.len() + if precision > 0 { precision + 1 } else { 0 };
+            for _ in used..width {
+                out.push(' ');
+            }
+            out.push_str(integer);
+            if precision > 0 {
+                out.push('.');
+                if let Some(fraction) = fraction {
+                    out.push_str(fraction);
+                    for _ in fraction.len()..precision {
+                        out.push('0');
+                    }
+                } else {
+                    for _ in 0..precision {
+                        out.push('0');
+                    }
+                }
+            }
+            Ok(Value::Text(out))
+        }
+        "stuff" => {
+            expect_args(&args, 3, 4, name)?;
+            if is_null(&args[0]) || is_null(&args[1]) || is_null(&args[2]) {
+                return Ok(Value::Null);
+            }
+            let source = text(&args[0])?;
+            let chars: Vec<char> = source.chars().collect();
+            let len = chars.len();
+            let start = if len == 0 {
+                1
+            } else {
+                int_value(&args[1]).clamp(1, len as i64) as usize
+            };
+            let delete = if len == 0 {
+                0
+            } else {
+                int_value(&args[2]).clamp(0, (len - start + 1) as i64) as usize
+            };
+            let insert = if args.len() > 3 {
+                text(&args[3])?
+            } else {
+                String::new()
+            };
+            let mut out: String = chars[..start - 1].iter().collect();
+            out.push_str(&insert);
+            let tail = (start - 1 + delete).min(len);
+            out.extend(&chars[tail..]);
+            Ok(Value::Text(check_len(out)?))
+        }
+        "substr" | "mid" => {
+            expect_args(&args, 3, 3, name)?;
+            if is_null(&args[0]) || is_null(&args[1]) || is_null(&args[2]) {
+                return Ok(Value::Null);
+            }
+            let source = text(&args[0])?;
+            let chars: Vec<char> = source.chars().collect();
+            let start = (int_value(&args[1]).max(1) - 1) as usize;
+            if start >= chars.len() {
+                return Ok(Value::Text(String::new()));
+            }
+            let count = int_value(&args[2]).max(0) as usize;
+            let end = start.saturating_add(count).min(chars.len());
+            Ok(Value::Text(chars[start..end].iter().collect()))
+        }
+        "at" => {
+            expect_args(&args, 2, 2, name)?;
+            if is_null(&args[0]) || is_null(&args[1]) {
+                return Ok(Value::Null);
+            }
+            let haystack = text(&args[0])?;
+            let needle = text(&args[1])?;
+            if needle.is_empty() {
+                return Ok(Value::Number(1.0));
+            }
+            let position = haystack
+                .chars()
+                .collect::<Vec<_>>()
+                .windows(needle.chars().count())
+                .position(|window| window.iter().collect::<String>() == needle)
+                .map(|index| index as f64 + 1.0)
+                .unwrap_or(0.0);
+            Ok(Value::Number(position))
+        }
+        "date2num" => {
+            expect_args(&args, 1, 3, name)?;
+            if is_null(&args[0]) {
+                return Ok(Value::Null);
+            }
+            let source = text(&args[0])?;
+            let format = if args.len() > 1 && !is_null(&args[1]) {
+                Some(text(&args[1])?)
+            } else {
+                None
+            };
+            Ok(Value::Number(
+                date_to_serial(&source, format.as_deref()) as f64
+            ))
+        }
+        "isodate2num" => {
+            expect_args(&args, 1, 1, name)?;
+            if is_null(&args[0]) {
+                return Ok(Value::Null);
+            }
+            let source = text(&args[0])?;
+            Ok(Value::Number(iso_date_to_serial(&source) as f64))
+        }
+        "num2date" => {
+            expect_args(&args, 1, 3, name)?;
+            if is_null(&args[0]) {
+                return Ok(Value::Null);
+            }
+            let serial = number(&args[0]).trunc() as i64;
+            if serial < 1 {
+                return Ok(Value::Null);
+            }
+            let format = if args.len() > 1 && !is_null(&args[1]) {
+                text(&args[1])?
+            } else {
+                "YYYY-MM-DD".to_string()
+            };
+            let locale = if args.len() > 2 && !is_null(&args[2]) {
+                text(&args[2])?
+            } else {
+                "en_US".to_string()
+            };
+            let (year, month, day) = serial_to_date(serial);
+            Ok(Value::Text(format_date(
+                &format, year, month, day, &locale,
+            )?))
+        }
+        "time2num" => {
+            expect_args(&args, 1, 3, name)?;
+            if is_null(&args[0]) {
+                return Ok(Value::Null);
+            }
+            let source = text(&args[0])?;
+            let format = if args.len() > 1 && !is_null(&args[1]) {
+                Some(text(&args[1])?)
+            } else {
+                None
+            };
+            Ok(Value::Number(
+                time_to_millis(&source, format.as_deref()) as f64 + 1.0,
+            ))
+        }
+        "isotime2num" => {
+            expect_args(&args, 1, 1, name)?;
+            if is_null(&args[0]) {
+                return Ok(Value::Null);
+            }
+            let source = text(&args[0])?;
+            let time = source.split_once('T').map(|(_, time)| time).unwrap_or("");
+            if time.is_empty() {
+                return Ok(Value::Number(0.0));
+            }
+            Ok(Value::Number(
+                time_to_millis(time, Some("HH:MM:SS")) as f64 + 1.0,
+            ))
+        }
+        "num2time" => {
+            expect_args(&args, 1, 3, name)?;
+            if is_null(&args[0]) {
+                return Ok(Value::Null);
+            }
+            let millis = number(&args[0]).trunc() as i64 - 1;
+            if millis < 0 {
+                return Ok(Value::Null);
+            }
+            let format = if args.len() > 1 && !is_null(&args[1]) {
+                text(&args[1])?
+            } else {
+                "HH:MM:SS".to_string()
+            };
+            Ok(Value::Text(format_time(&format, millis)?))
+        }
+        "datefmt" | "localdatefmt" => {
+            expect_args(&args, 0, 2, name)?;
+            let style = if args.is_empty() || is_null(&args[0]) {
+                0
+            } else {
+                int_value(&args[0]).clamp(0, 4)
+            };
+            let locale = if args.len() > 1 && !is_null(&args[1]) {
+                text(&args[1])?
+            } else {
+                "en_US".to_string()
+            };
+            Ok(Value::Text(
+                date_format_pattern(style, &locale, lower == "localdatefmt").to_string(),
+            ))
+        }
+        "timefmt" | "localtimefmt" => {
+            expect_args(&args, 0, 2, name)?;
+            let style = if args.is_empty() || is_null(&args[0]) {
+                0
+            } else {
+                int_value(&args[0]).clamp(0, 4)
+            };
+            let locale = if args.len() > 1 && !is_null(&args[1]) {
+                text(&args[1])?
+            } else {
+                "en_US".to_string()
+            };
+            Ok(Value::Text(
+                time_format_pattern(style, &locale, lower == "localtimefmt").to_string(),
+            ))
+        }
+        "format" => {
+            expect_args(&args, 2, 3, name)?;
+            if is_null(&args[0]) || is_null(&args[1]) {
+                return Ok(Value::Null);
+            }
+            let pattern = text(&args[0])?;
+            let locale = if args.len() > 2 && !is_null(&args[2]) {
+                text(&args[2])?
+            } else {
+                "en_US".to_string()
+            };
+            Ok(Value::Text(format_value(&pattern, &args[1], &locale)?))
+        }
+        "wordnum" => {
+            expect_args(&args, 1, 3, name)?;
+            if is_null(&args[0]) {
+                return Ok(Value::Null);
+            }
+            let value = number(&args[0]);
+            let style = if args.len() > 1 && !is_null(&args[1]) {
+                int_value(&args[1])
+            } else {
+                0
+            };
+            Ok(Value::Text(word_number(value, style)))
+        }
+        "ref" => {
+            expect_args(&args, 1, 1, name)?;
+            Ok(Value::Text(text(&args[0])?))
+        }
+        _ => Err(format!("unsupported function {name}")),
+    }
+}
+
+fn numeric_value(value: f64) -> Result<Value, String> {
+    if !value.is_finite() {
+        return Err("non-finite arithmetic result".to_string());
+    }
+    Ok(Value::Number(value))
+}
+
+fn loose_equal(left: &Value, right: &Value) -> bool {
+    let left_text = left.text().unwrap_or_default();
+    let right_text = right.text().unwrap_or_default();
+    if let (Some(a), Some(b)) = (left.maybe_number(), right.maybe_number()) {
+        (a - b).abs() <= f64::EPSILON * a.abs().max(b.abs()).max(1.0)
+    } else {
+        left_text == right_text
+    }
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = year - i64::from(month <= 2);
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let yoe = year - era * 400;
+    let adjusted_month = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * adjusted_month + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    (y + i64::from(m <= 2), m, d)
+}
+
+fn serial_from_ymd(year: i64, month: i64, day: i64) -> i64 {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return 0;
+    }
+    let days_in_month = days_in_month(year, month);
+    if day > days_in_month || year < 1900 || year > 9999 {
+        return 0;
+    }
+    days_from_civil(year, month, day) - days_from_civil(1900, 1, 1) + 1
+}
+
+fn serial_to_date(serial: i64) -> (i64, i64, i64) {
+    civil_from_days(days_from_civil(1900, 1, 1) + serial - 1)
+}
+
+fn leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap_year(year) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+fn month_names(locale: &str, abbreviated: bool) -> ([&'static str; 12], [&'static str; 12]) {
+    let german = locale.to_ascii_lowercase().starts_with("de");
+    if german {
+        if abbreviated {
+            (
+                [
+                    "Jan", "Feb", "Mrz", "Apr", "Mai", "Jun", "Jul", "Aug", "Sep", "Okt", "Nov",
+                    "Dez",
+                ],
+                [
+                    "Jan", "Feb", "Mrz", "Apr", "Mai", "Jun", "Jul", "Aug", "Sep", "Okt", "Nov",
+                    "Dez",
+                ],
+            )
+        } else {
+            (
+                [
+                    "Januar",
+                    "Februar",
+                    "März",
+                    "April",
+                    "Mai",
+                    "Juni",
+                    "Juli",
+                    "August",
+                    "September",
+                    "Oktober",
+                    "November",
+                    "Dezember",
+                ],
+                [
+                    "Jan", "Feb", "Mrz", "Apr", "Mai", "Jun", "Jul", "Aug", "Sep", "Okt", "Nov",
+                    "Dez",
+                ],
+            )
+        }
+    } else if abbreviated {
+        (
+            [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ],
+            [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ],
+        )
+    } else {
+        (
+            [
+                "January",
+                "February",
+                "March",
+                "April",
+                "May",
+                "June",
+                "July",
+                "August",
+                "September",
+                "October",
+                "November",
+                "December",
+            ],
+            [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ],
+        )
+    }
+}
+
+fn month_from_name(text: &str) -> Option<i64> {
+    let lower = text.to_ascii_lowercase();
+    let (english, _) = month_names("en_US", false);
+    let (german, _) = month_names("de_DE", false);
+    for (index, name) in english.iter().enumerate() {
+        if lower == name.to_ascii_lowercase()
+            || lower == name[..3].to_ascii_lowercase()
+            || lower == name[..4].to_ascii_lowercase()
+        {
+            return Some(index as i64 + 1);
+        }
+    }
+    for (index, name) in german.iter().enumerate() {
+        if lower == name.to_ascii_lowercase() || lower == name[..3].to_ascii_lowercase() {
+            return Some(index as i64 + 1);
+        }
+    }
+    if lower == "mrz" || lower == "mär" {
+        return Some(3);
+    }
+    None
+}
+
+fn iso_date_to_serial(source: &str) -> i64 {
+    let source = source.trim();
+    let date = source.split('T').next().unwrap_or(source);
+    let digits: String = date.chars().filter(|ch| ch.is_ascii_digit()).collect();
+    if date.contains('-') {
+        let parts: Vec<&str> = date.split('-').collect();
+        if parts.len() < 2 {
+            return 0;
+        }
+        let year = parts[0].parse::<i64>().unwrap_or(0);
+        let month = if parts.len() > 1 {
+            parts[1].parse::<i64>().unwrap_or(1)
+        } else {
+            1
+        };
+        let day = if parts.len() > 2 {
+            parts[2].parse::<i64>().unwrap_or(1)
+        } else {
+            1
+        };
+        return serial_from_ymd(year, month, day);
+    }
+    if digits.len() == 4 {
+        return serial_from_ymd(digits.parse().unwrap_or(0), 1, 1);
+    }
+    if digits.len() == 6 {
+        let year = digits[..4].parse().unwrap_or(0);
+        let month = digits[4..].parse().unwrap_or(0);
+        return serial_from_ymd(year, month, 1);
+    }
+    if digits.len() >= 8 {
+        let year = digits[..4].parse().unwrap_or(0);
+        let month = digits[4..6].parse().unwrap_or(0);
+        let day = digits[6..8].parse().unwrap_or(0);
+        return serial_from_ymd(year, month, day);
+    }
+    0
+}
+
+struct DatePatternToken<'a> {
+    literal: bool,
+    text: &'a str,
+}
+
+fn pattern_tokens(pattern: &str) -> Vec<DatePatternToken<'_>> {
+    let mut tokens = Vec::new();
+    let chars: Vec<(usize, char)> = pattern.char_indices().collect();
+    let mut index = 0usize;
+    while index < chars.len() {
+        let (start, ch) = chars[index];
+        if ch == '\'' {
+            let mut end = pattern.len();
+            for &(position, next) in &chars[index + 1..] {
+                if next == '\'' {
+                    end = position;
+                    break;
+                }
+            }
+            let text = &pattern[start + 1..end];
+            tokens.push(DatePatternToken {
+                literal: true,
+                text,
+            });
+            while index < chars.len() && chars[index].0 <= end {
+                index += 1;
+            }
+            continue;
+        }
+        let mut next = index + 1;
+        while next < chars.len() && chars[next].1 == ch && ch.is_ascii_alphabetic() {
+            next += 1;
+        }
+        let end = chars
+            .get(next)
+            .map(|(position, _)| *position)
+            .unwrap_or(pattern.len());
+        let text = &pattern[start..end];
+        tokens.push(DatePatternToken {
+            literal: !ch.is_ascii_alphabetic(),
+            text,
+        });
+        index = next;
+    }
+    tokens
+}
+
+fn date_to_serial(source: &str, format: Option<&str>) -> i64 {
+    let Some(format) = format else {
+        let compact = iso_date_to_serial(source);
+        if compact != 0 {
+            return compact;
+        }
+        for pattern in [
+            "MM/DD/YYYY",
+            "D/M/YYYY",
+            "YYYY-MM-DD",
+            "DD-MMM-YYYY",
+            "MMM D, YYYY",
+            "DD MMM YYYY",
+        ] {
+            if let Some(serial) = parse_date_with_pattern(source, pattern) {
+                if serial != 0 {
+                    return serial;
+                }
+            }
+        }
+        return 0;
+    };
+    parse_date_with_pattern(source, format).unwrap_or(0)
+}
+
+fn parse_date_with_pattern(source: &str, pattern: &str) -> Option<i64> {
+    let source = source.trim();
+    let tokens = pattern_tokens(pattern);
+    let mut cursor = 0usize;
+    let source_chars: Vec<char> = source.chars().collect();
+    let mut year = 0i64;
+    let mut month = 0i64;
+    let mut day = 0i64;
+    let mut signed_year = false;
+    let mut seen_year = false;
+    let mut seen_month = false;
+    let mut seen_day = false;
+    for token in tokens {
+        if token.literal {
+            // Skip matching literal characters, or accept any separator for
+            // punctuation so "DD/MM/YYYY" also reads "DD-MM-YYYY".
+            for ch in token.text.chars() {
+                if cursor < source_chars.len() && source_chars[cursor] == ch {
+                    cursor += 1;
+                } else if !ch.is_ascii_alphanumeric() && cursor < source_chars.len() {
+                    cursor += 1;
+                }
+            }
+            continue;
+        }
+        let upper = token.text.to_ascii_uppercase();
+        let read_digits = |cursor: &mut usize, min: usize, max: usize| -> Option<i64> {
+            let start = *cursor;
+            while *cursor < source_chars.len()
+                && source_chars[*cursor].is_ascii_digit()
+                && *cursor - start < max
+            {
+                *cursor += 1;
+            }
+            if *cursor - start < min {
+                return None;
+            }
+            source_chars[start..*cursor]
+                .iter()
+                .collect::<String>()
+                .parse::<i64>()
+                .ok()
+        };
+        match upper.as_str() {
+            "YYYY" | "Y" => {
+                if cursor < source_chars.len()
+                    && (source_chars[cursor] == '-' || source_chars[cursor] == '+')
+                {
+                    signed_year = source_chars[cursor] == '-';
+                    cursor += 1;
+                }
+                year = read_digits(&mut cursor, 1, 6)?;
+                if signed_year {
+                    year = -year;
+                }
+                seen_year = true;
+            }
+            "YY" => {
+                let value = read_digits(&mut cursor, 1, 2)?;
+                year = if value < 50 {
+                    2000 + value
+                } else {
+                    1900 + value
+                };
+                seen_year = true;
+            }
+            "MMMM" | "MMM" | "MM" | "M" => {
+                if matches!(upper.as_str(), "MMMM" | "MMM")
+                    || source_chars
+                        .get(cursor)
+                        .is_some_and(|ch| ch.is_ascii_alphabetic())
+                {
+                    let start = cursor;
+                    while cursor < source_chars.len() && source_chars[cursor].is_ascii_alphabetic()
+                    {
+                        cursor += 1;
+                    }
+                    if cursor > start {
+                        let name: String = source_chars[start..cursor].iter().collect();
+                        month = month_from_name(&name)?;
+                    } else {
+                        month = read_digits(&mut cursor, 1, 2)?;
+                    }
+                } else if source_chars
+                    .get(cursor)
+                    .is_some_and(|ch| ch.is_ascii_alphabetic())
+                {
+                    let start = cursor;
+                    while cursor < source_chars.len() && source_chars[cursor].is_ascii_alphabetic()
+                    {
+                        cursor += 1;
+                    }
+                    let name: String = source_chars[start..cursor].iter().collect();
+                    month = month_from_name(&name)?;
+                } else {
+                    month = read_digits(&mut cursor, 1, 2)?;
+                }
+                seen_month = true;
+            }
+            "DD" | "D" | "DDDD" | "JJJJ" => {
+                day = read_digits(&mut cursor, 1, 2)?;
+                seen_day = true;
+            }
+            _ => {}
+        }
+    }
+    if !seen_year {
+        year = 1900;
+    }
+    if !seen_month {
+        month = 1;
+    }
+    if !seen_day {
+        day = 1;
+    }
+    Some(serial_from_ymd(year, month, day))
+}
+
+fn format_date(
+    pattern: &str,
+    year: i64,
+    month: i64,
+    day: i64,
+    locale: &str,
+) -> Result<String, String> {
+    let (full, abbr) = month_names(locale, false);
+    let (full_abbr, _) = month_names(locale, true);
+    let upper = pattern.to_ascii_uppercase();
+    let time_mode = upper.contains('H') || upper.contains('K') && !upper.contains('Y');
+    let _ = time_mode;
+    let mut out = String::new();
+    for token in pattern_tokens(pattern) {
+        if token.literal {
+            out.push_str(token.text);
+            continue;
+        }
+        let upper = token.text.to_ascii_uppercase();
+        match upper.as_str() {
+            "YYYY" | "Y" => out.push_str(&format!("{year:04}")),
+            "YY" => out.push_str(&format!("{:02}", year.rem_euclid(100))),
+            "MMMM" => out.push_str(full[(month - 1).clamp(0, 11) as usize]),
+            "MMM" => out.push_str(full_abbr[(month - 1).clamp(0, 11) as usize]),
+            "MM" => out.push_str(&format!("{month:02}")),
+            "M" => out.push_str(&format!("{month}")),
+            "DD" | "DDDD" => out.push_str(&format!("{day:02}")),
+            "D" | "JJJJ" => out.push_str(&format!("{day}")),
+            "J" | "JJ" => out.push_str(&format!("{day}")),
+            _ if upper.chars().all(|ch| !ch.is_ascii_alphabetic()) => out.push_str(token.text),
+            _ => out.push_str(token.text),
+        }
+    }
+    // German abbreviated months differ from locale full list; the explicit
+    // check above uses locale tables so `de_DE` renders Maerz as "März"/"Mrz".
+    if locale.to_ascii_lowercase().starts_with("de") && pattern.contains("MMM") {
+        // Rebuild only when an abbreviation was requested; full names already
+        // came from the German table.
+        if !pattern.contains("MMMM") {
+            out.clear();
+            for token in pattern_tokens(pattern) {
+                if token.literal {
+                    out.push_str(token.text);
+                    continue;
+                }
+                let upper = token.text.to_ascii_uppercase();
+                match upper.as_str() {
+                    "YYYY" | "Y" => out.push_str(&format!("{year:04}")),
+                    "YY" => out.push_str(&format!("{:02}", year.rem_euclid(100))),
+                    "MMM" => out.push_str(abbr[(month - 1).clamp(0, 11) as usize]),
+                    "MM" => out.push_str(&format!("{month:02}")),
+                    "M" => out.push_str(&format!("{month}")),
+                    "DD" => out.push_str(&format!("{day:02}")),
+                    "D" => out.push_str(&format!("{day}")),
+                    _ => out.push_str(token.text),
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn parse_time_parts(source: &str) -> Option<(i64, i64, i64, i64)> {
+    let source = source.trim();
+    let source = source
+        .trim_end_matches("GMT")
+        .trim_end_matches("UTC")
+        .trim_end_matches('Z')
+        .trim();
+    let (clock, meridiem) = if let Some(rest) = source.strip_suffix(" AM") {
+        (rest, Some(false))
+    } else if let Some(rest) = source.strip_suffix(" PM") {
+        (rest, Some(true))
+    } else if let Some(rest) = source.strip_suffix("AM") {
+        (rest, Some(false))
+    } else if let Some(rest) = source.strip_suffix("PM") {
+        (rest, Some(true))
+    } else {
+        (source, None)
+    };
+    let mut parts = clock.split([':', '.']);
+    let mut hour = parts.next()?.trim().parse::<i64>().ok()?;
+    let minute = parts
+        .next()
+        .and_then(|part| part.parse::<i64>().ok())
+        .unwrap_or(0);
+    let second = parts
+        .next()
+        .and_then(|part| part.parse::<i64>().ok())
+        .unwrap_or(0);
+    let millis = parts
+        .next()
+        .map(|part| format!("{part:0<3}")[..3].parse::<i64>().unwrap_or(0))
+        .unwrap_or(0);
+    if let Some(pm) = meridiem {
+        if pm && hour < 12 {
+            hour += 12;
+        } else if !pm && hour == 12 {
+            hour = 0;
+        }
+    }
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=59).contains(&second) {
+        return None;
+    }
+    Some((hour, minute, second, millis))
+}
+
+fn time_to_millis(source: &str, format: Option<&str>) -> i64 {
+    if let Some(format) = format {
+        let tokens = pattern_tokens(format);
+        let wants_clock = tokens.iter().any(|token| {
+            !token.literal
+                && token
+                    .text
+                    .chars()
+                    .all(|ch| matches!(ch, 'H' | 'h' | 'K' | 'k' | 'M' | 'm' | 'S' | 's'))
+        });
+        if !wants_clock {
+            return 0;
+        }
+    }
+    parse_time_parts(source)
+        .map(|(hour, minute, second, millis)| {
+            hour * 3_600_000 + minute * 60_000 + second * 1000 + millis
+        })
+        .unwrap_or(0)
+}
+
+fn format_time(pattern: &str, millis: i64) -> Result<String, String> {
+    let total = millis.rem_euclid(86_400_000);
+    let hour24 = total / 3_600_000;
+    let minute = (total / 60_000) % 60;
+    let second = (total / 1000) % 60;
+    let millis_part = total % 1000;
+    let mut out = String::new();
+    for token in pattern_tokens(pattern) {
+        if token.literal {
+            out.push_str(token.text);
+            continue;
+        }
+        match token.text.to_ascii_uppercase().as_str() {
+            "HH" => out.push_str(&format!("{hour24:02}")),
+            "H" => out.push_str(&format!("{hour24}")),
+            "HHH" => out.push_str(&format!("{:03}", total / 3_600_000)),
+            "MM" => out.push_str(&format!("{minute:02}")),
+            "M" => out.push_str(&format!("{minute}")),
+            "SS" => out.push_str(&format!("{second:02}")),
+            "S" => out.push_str(&format!("{second}")),
+            "FFF" => out.push_str(&format!("{millis_part:03}")),
+            other => out.push_str(other),
+        }
+    }
+    Ok(out)
+}
+
+fn format_value(pattern: &str, value: &Value, locale: &str) -> Result<String, String> {
+    let date_like = pattern
+        .chars()
+        .any(|ch| matches!(ch, 'Y' | 'D') || (ch == 'M' && pattern.matches('M').count() > 1))
+        && !pattern.contains('9')
+        && !pattern.contains('$');
+    if date_like {
+        let raw = value.text()?;
+        let serial = match value {
+            Value::Number(number) => number.trunc() as i64,
+            _ => {
+                let compact = iso_date_to_serial(&raw);
+                if compact != 0 {
+                    compact
+                } else {
+                    let parsed = date_to_serial(&raw, None);
+                    if parsed != 0 {
+                        parsed
+                    } else {
+                        raw.trim()
+                            .parse::<f64>()
+                            .map(|v| v.trunc() as i64)
+                            .unwrap_or(0)
+                    }
+                }
+            }
+        };
+        if serial < 1 {
+            return Ok(raw);
+        }
+        let (year, month, day) = serial_to_date(serial);
+        return format_date(pattern, year, month, day, locale);
+    }
+    let numeric = number(value);
+    if !pattern.chars().any(|ch| ch.is_ascii_digit())
+        && !pattern.contains('#')
+        && !pattern.contains('$')
+    {
+        return Ok(format_number(numeric));
+    }
+    let mut precision = 0usize;
+    if let Some((_, fraction)) = pattern.rsplit_once('.') {
+        precision = fraction
+            .chars()
+            .take_while(|ch| matches!(ch, '0' | '9' | '#'))
+            .count();
+    }
+    let grouping = pattern.contains(',');
+    let leading_zeros = pattern
+        .split('.')
+        .next()
+        .unwrap_or(pattern)
+        .chars()
+        .filter(|ch| *ch == '0')
+        .count();
+    let prefix: String = pattern
+        .chars()
+        .take_while(|ch| !matches!(ch, '0'..='9' | '#' | '.' | ','))
+        .collect();
+    let suffix: String = pattern
+        .chars()
+        .rev()
+        .take_while(|ch| !matches!(ch, '0'..='9' | '#' | '.' | ','))
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    let rounded = if precision > 0 {
+        let scale = 10f64.powi(precision as i32);
+        (numeric * scale).round() / scale
+    } else {
+        numeric.round()
+    };
+    let negative = rounded < 0.0;
+    let absolute = rounded.abs();
+    let mut rendered = format!("{absolute:.precision$}");
+    let mut integer = rendered.split('.').next().unwrap_or_default().to_string();
+    let fraction = rendered
+        .split_once('.')
+        .map(|(_, fraction)| fraction.to_string());
+    while integer.len() < leading_zeros {
+        integer.insert(0, '0');
+    }
+    if grouping {
+        let mut grouped = String::new();
+        for (index, ch) in integer.chars().rev().enumerate() {
+            if index > 0 && index % 3 == 0 {
+                grouped.insert(0, ',');
+            }
+            grouped.insert(0, ch);
+        }
+        integer = grouped;
+    }
+    rendered = integer;
+    if let Some(fraction) = fraction {
+        rendered.push('.');
+        rendered.push_str(&fraction);
+    }
+    let mut out = String::new();
+    if negative {
+        out.push('-');
+    }
+    out.push_str(&prefix);
+    out.push_str(&rendered);
+    out.push_str(&suffix);
+    Ok(out)
+}
+
+fn date_format_pattern(style: i64, locale: &str, local: bool) -> &'static str {
+    let lower = locale.to_ascii_lowercase();
+    if local {
+        if lower.starts_with("de_ch") {
+            return match style {
+                3 => "t. MMMM jjjj",
+                4 => "EEEE, j. MMMM aaaa",
+                _ => "dd.MM.yyyy",
+            };
+        }
+        if lower.starts_with("fr") {
+            return match style {
+                3 => "j MMMM yyyy",
+                4 => "EEEE j MMMM aaaa",
+                _ => "aaaa-MM-jj",
+            };
+        }
+    }
+    if lower.starts_with("de") {
+        return match style {
+            3 => "D. MMMM YYYY",
+            4 => "EEEE, D. MMMM YYYY",
+            _ => "DD.MM.YYYY",
+        };
+    }
+    if lower.starts_with("fr_ca") {
+        return match style {
+            4 => "EEEE d MMMM yyyy",
+            _ => "YY-MM-DD",
+        };
+    }
+    match style {
+        0 => "M/D/YY",
+        1 => "M/D/YY",
+        2 => "M/D/YYYY",
+        3 => "MMM D, YYYY",
+        4 => "EEEE, MMMM D, YYYY",
+        _ => "M/D/YYYY",
+    }
+}
+
+fn time_format_pattern(style: i64, locale: &str, local: bool) -> &'static str {
+    let lower = locale.to_ascii_lowercase();
+    if local && lower.starts_with("de_ch") {
+        return match style {
+            3 => "HH:mm:ss z",
+            4 => "HH.' h 'mm z",
+            _ => "HH:mm",
+        };
+    }
+    if lower.starts_with("de") && style >= 4 {
+        return "H.MM' Uhr 'Z";
+    }
+    match style {
+        0 | 1 => "h:MM A",
+        2 => "HH:MM:SS",
+        3 => "HH:MM:SS Z",
+        _ => "H.MM' Uhr 'Z",
+    }
+}
+
+fn word_number(value: f64, style: i64) -> String {
+    if !value.is_finite() || value < 0.0 || value >= 1e15 || !(0..=2).contains(&style) {
+        return "*".to_string();
+    }
+    let cents_total = (value * 100.0).round() as u64;
+    let dollars = cents_total / 100;
+    let cents = cents_total % 100;
+    let mut out = words_u64(dollars);
+    if style >= 1 {
+        out.push_str(" Dollars");
+    }
+    if style >= 2 {
+        out.push_str(" And ");
+        out.push_str(&words_u64(cents));
+        out.push_str(" Cents");
+    }
+    out
+}
+
+fn words_u64(value: u64) -> String {
+    const SMALL: [&str; 20] = [
+        "Zero",
+        "One",
+        "Two",
+        "Three",
+        "Four",
+        "Five",
+        "Six",
+        "Seven",
+        "Eight",
+        "Nine",
+        "Ten",
+        "Eleven",
+        "Twelve",
+        "Thirteen",
+        "Fourteen",
+        "Fifteen",
+        "Sixteen",
+        "Seventeen",
+        "Eighteen",
+        "Nineteen",
+    ];
+    const TENS: [&str; 10] = [
+        "", "", "Twenty", "Thirty", "Forty", "Fifty", "Sixty", "Seventy", "Eighty", "Ninety",
+    ];
+    const SCALES: [&str; 5] = ["", "Thousand", "Million", "Billion", "Trillion"];
+    fn below_thousand(value: u64, small: &[&str; 20], tens: &[&str; 10]) -> String {
+        let mut parts = Vec::new();
+        let hundreds = value / 100;
+        if hundreds > 0 {
+            parts.push(format!("{} Hundred", small[hundreds as usize]));
+        }
+        let rest = value % 100;
+        if rest >= 20 {
+            let tens_part = tens[(rest / 10) as usize].to_string();
+            let unit = rest % 10;
+            if unit > 0 {
+                parts.push(format!(
+                    "{tens_part}-{}",
+                    small[unit as usize].to_lowercase()
+                ));
+            } else {
+                parts.push(tens_part);
+            }
+        } else if rest > 0 {
+            parts.push(small[rest as usize].to_string());
+        }
+        parts.join(" ")
+    }
+    if value == 0 {
+        return SMALL[0].to_string();
+    }
+    let mut groups = Vec::new();
+    let mut remaining = value;
+    let mut scale = 0usize;
+    while remaining > 0 {
+        let chunk = remaining % 1000;
+        if chunk > 0 {
+            let text = below_thousand(chunk, &SMALL, &TENS);
+            if scale > 0 {
+                groups.push(format!("{text} {}", SCALES[scale]));
+            } else {
+                groups.push(text);
+            }
+        } else if scale > 0 && !groups.is_empty() {
+            // pdfium emits zero groups between populated high groups
+            // ("One Million Two Hundred Thirty-four Thousand Zero").
+        }
+        remaining /= 1000;
+        scale += 1;
+    }
+    groups.reverse();
+    groups.join(" ")
+}
