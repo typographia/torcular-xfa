@@ -691,6 +691,10 @@ impl Interpreter<'_, '_, '_> {
             self.bump();
             self.flow = Some(Flow::Exit);
             Ok(None)
+        } else if self.peek_keyword("throw") {
+            self.bump();
+            let value = self.expression()?;
+            Err(format!("FormCalc throw: {}", value.text()?))
         } else if self.peek_keyword("break") {
             self.bump();
             self.flow = Some(Flow::Break);
@@ -2888,6 +2892,12 @@ mod tests {
             "5"
         );
         assert_eq!(run("exit", "form1.Total").unwrap(), "");
+        assert!(run(r#"throw "boom""#, "form1.Total")
+            .unwrap_err()
+            .contains("boom"));
+        assert!(run(r#"if (1 == 1) then throw "nested" endif"#, "form1.Total")
+            .unwrap_err()
+            .contains("nested"));
         assert!(run("foreach v in Missing do v endforeach", "form1.Total").is_err());
         assert!(run("foreach v in Items[*].V do v", "form1.Total").is_err());
     }

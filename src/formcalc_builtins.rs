@@ -2701,6 +2701,15 @@ fn parse_date_with_pattern(source: &str, pattern: &str) -> Option<i64> {
                 day = read_digits(&mut cursor, 1, 2)?;
                 seen_day = true;
             }
+            "E" | "EE" | "EEE" | "EEEE" => {
+                let start = cursor;
+                while cursor < source_chars.len() && source_chars[cursor].is_ascii_alphabetic() {
+                    cursor += 1;
+                }
+                if cursor == start {
+                    return None;
+                }
+            }
             _ => {}
         }
     }
