@@ -640,6 +640,10 @@ impl Interpreter<'_, '_, '_> {
 
     fn run(&mut self) -> Result<Option<Value>, String> {
         self.pre_register_functions()?;
+        self.run_body()
+    }
+
+    fn run_body(&mut self) -> Result<Option<Value>, String> {
         let mut last = None;
         self.skip_separators();
         while self.peek().is_some() {
@@ -1436,7 +1440,7 @@ impl Interpreter<'_, '_, '_> {
             locals,
             flow: None,
         };
-        let last = nested.run()?;
+        let last = nested.run_body()?;
         Ok(last.unwrap_or(Value::Null))
     }
 
