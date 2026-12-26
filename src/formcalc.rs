@@ -3039,6 +3039,14 @@ mod tests {
             "1996-03-15"
         );
         assert_eq!(
+            run(r#"Parse("EEE, MMM D, YYYY", "Sun, Sep 1, 2002")"#, "form1.Total").unwrap(),
+            "2002-09-01"
+        );
+        assert_eq!(
+            run(r#"Parse("EEE, MMM D, YYYY", "Mon, Sep 1, 2002")"#, "form1.Total").unwrap(),
+            ""
+        );
+        assert_eq!(
             run(r#"Parse("$9,999,999.99", "$1,234,567.89")"#, "form1.Total").unwrap(),
             "1234567.89"
         );

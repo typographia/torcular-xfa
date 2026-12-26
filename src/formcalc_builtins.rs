@@ -2535,6 +2535,23 @@ fn weekday_names(locale: &str, abbreviated: bool) -> ([&'static str; 7], [&'stat
     }
 }
 
+fn weekday_from_name(text: &str) -> Option<i64> {
+    let lower = text.to_ascii_lowercase();
+    for locale in ["en_US", "de_DE"] {
+        for abbreviated in [true, false] {
+            let (full, abbr) = weekday_names(locale, abbreviated);
+            for names in [&full, &abbr] {
+                for (index, name) in names.iter().enumerate() {
+                    if name.to_ascii_lowercase() == lower {
+                        return Some(index as i64);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 fn month_from_name(text: &str) -> Option<i64> {
     let lower = text.to_ascii_lowercase();
     let (english, _) = month_names("en_US", false);
@@ -2678,6 +2695,7 @@ fn parse_date_with_pattern(source: &str, pattern: &str) -> Option<i64> {
     let mut seen_year = false;
     let mut seen_month = false;
     let mut seen_day = false;
+    let mut seen_weekday: Option<i64> = None;
     for token in tokens {
         if token.literal {
             // Skip matching literal characters, or accept any separator for
@@ -2777,6 +2795,8 @@ fn parse_date_with_pattern(source: &str, pattern: &str) -> Option<i64> {
                 if cursor == start {
                     return None;
                 }
+                let name: String = source_chars[start..cursor].iter().collect();
+                seen_weekday = Some(weekday_from_name(&name)?);
             }
             _ => {}
         }
@@ -2793,7 +2813,13 @@ fn parse_date_with_pattern(source: &str, pattern: &str) -> Option<i64> {
     if !seen_day {
         day = 1;
     }
-    Some(serial_from_ymd(year, month, day))
+    let serial = serial_from_ymd(year, month, day);
+    if let Some(expected) = seen_weekday {
+        if expected != ((serial % 7) + 7) % 7 {
+            return None;
+        }
+    }
+    Some(serial)
 }
 
 fn format_date(
