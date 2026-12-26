@@ -1826,6 +1826,7 @@ impl<'a> Builder<'a> {
             None | Some("tb") => {}
             Some("table") => return self.layout_table(container, area, false, false),
             Some("row") => return self.layout_row(container, area, None),
+            Some("position") => return self.layout_position(container, area),
             Some(other) => {
                 self.warn(format!(
                     "layout=\"{other}\" is not implemented; laid out as tb without wrapping"
@@ -1969,6 +1970,31 @@ impl<'a> Builder<'a> {
             }
         }
         (cursor, bottom)
+    }
+
+    fn layout_position(&mut self, container: &El, area: Tr) -> f64 {
+        let margin = container.child("margin");
+        let inset = |side: &str| margin.and_then(|m| measure_attr(m, side)).unwrap_or(0.0);
+        let inset_top = inset("topInset");
+        let inset_bottom = inset("bottomInset");
+        let area = area.deflate(
+            inset("leftInset"),
+            inset_top,
+            inset("rightInset"),
+            inset_bottom,
+        );
+        let mut bottom = area.y;
+        for child in &container.children {
+            match child.name.as_str() {
+                "field" | "draw" | "subform" | "exclGroup" => {}
+                _ => continue,
+            }
+            let (_, child_bottom) =
+                self.walk_tb_child(child, area, area.y, false, false, false);
+            bottom = bottom.max(child_bottom);
+        }
+        let height = bottom - area.y + inset_top + inset_bottom;
+        height.max(area.h)
     }
 
     fn walk_tb(&mut self, container: &El, area: Tr) -> f64 {
@@ -8566,6 +8592,42 @@ mod tests {
               </subform>
             </template>"#
         )
+    }
+
+    #[test]
+    fn position_layout_keeps_declared_coordinates() {
+        let form = form(r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+          <subform name="form1" layout="tb">
+            <pageSet>
+              <pageArea name="A">
+                <medium short="612pt" long="792pt"/>
+                <contentArea x="0pt" y="0pt" w="612pt" h="792pt"/>
+              </pageArea>
+            </pageSet>
+            <subform name="pos" layout="position" w="612pt" h="792pt">
+              <draw name="A" x="10pt" y="20pt">
+                <value><text>A</text></value>
+                <font size="12pt"/>
+              </draw>
+              <draw name="B" x="100pt" y="20pt">
+                <value><text>B</text></value>
+                <font size="12pt"/>
+              </draw>
+            </subform>
+          </subform>
+        </template>"#);
+        let page = layout(&form).unwrap();
+        assert!(
+            page.warnings
+                .iter()
+                .all(|warning| !warning.contains("layout=\"position\"")),
+            "{:?}",
+            page.warnings
+        );
+        let a = page.items.iter().find(|item| item.name == "A").expect("A");
+        let b = page.items.iter().find(|item| item.name == "B").expect("B");
+        assert!(b.rect.left > a.rect.left);
+        assert_eq!(a.rect.top, b.rect.top);
     }
 
     #[test]
