@@ -120,6 +120,19 @@ pub struct XfaFieldValue {
     pub value: String,
 }
 
+/// UTC clock reading exposed to FormCalc `Date()` and `Time()`.
+///
+/// Hosts can override the reading through
+/// [`XfaScriptHost::formcalc_clock`]; the default reads the system clock on
+/// native targets and falls back to a fixed 1970-01-01 epoch on wasm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct XfaFormCalcClock {
+    /// Day serial in the XFA 1900 epoch (`1900-01-01` is 1).
+    pub date_serial: i64,
+    /// Milliseconds since midnight UTC.
+    pub time_millis: i64,
+}
+
 /// One element of the static `datasets` tree below `<xfa:data>`.
 ///
 /// Unlike the flat [`XfaFieldValue`] list this keeps source order and

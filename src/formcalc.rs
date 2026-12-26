@@ -9,6 +9,8 @@ pub(crate) const MAX_XFA_FORMCALC_TOKENS: usize = 8192;
 pub(crate) const MAX_XFA_FORMCALC_STEPS: usize = 16_384;
 pub(crate) const MAX_XFA_FORMCALC_DEPTH: usize = 32;
 pub(crate) const MAX_XFA_FORMCALC_STRING_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_XFA_FORMCALC_HOST_CALLS: usize = 8;
+pub(crate) const MAX_XFA_FORMCALC_HOST_ARGS_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Debug)]
 pub(crate) struct FormCalcOutcome {
@@ -227,6 +229,20 @@ fn tokenize(source: &str) -> Result<Vec<Token>, String> {
                     break;
                 }
             }
+            if index < chars.len() && (chars[index] == 'e' || chars[index] == 'E') {
+                index += 1;
+                if index < chars.len() && (chars[index] == '+' || chars[index] == '-') {
+                    index += 1;
+                }
+                let exponent_start = index;
+                while index < chars.len() && chars[index].is_ascii_digit() {
+                    index += 1;
+                }
+                if index == exponent_start {
+                    let text: String = chars[start..index].iter().collect();
+                    return Err(format!("malformed number {text:?}"));
+                }
+            }
             let text: String = chars[start..index].iter().collect();
             let number: f64 = text
                 .parse()
@@ -296,7 +312,7 @@ fn tokenize(source: &str) -> Result<Vec<Token>, String> {
     Ok(tokens)
 }
 
-struct Context<'a> {
+struct Context<'a, 'h> {
     entries: &'a [PathEntry],
     repeatable_paths: &'a BTreeSet<String>,
     target_path: &'a str,
@@ -304,9 +320,12 @@ struct Context<'a> {
     writes: &'a mut BTreeMap<String, String>,
     defaults: &'a BTreeMap<String, String>,
     reset_data: bool,
+    clock: crate::XfaFormCalcClock,
+    host_call: &'h mut dyn FnMut(&str, &[String]) -> Result<String, String>,
+    host_calls: usize,
 }
 
-impl Context<'_> {
+impl Context<'_, '_> {
     fn canonical_key(&self, raw: &str) -> Option<(String, bool)> {
         let wildcard = raw.contains("[*]");
         let cleaned = raw.replace("[*]", "");
@@ -405,6 +424,14 @@ impl Context<'_> {
         self.writes.clear();
         self.reset_data = true;
     }
+
+    fn builtin_host(&mut self) -> formcalc_builtins::BuiltinHost<'_, '_> {
+        formcalc_builtins::BuiltinHost {
+            clock: self.clock,
+            call: &mut *self.host_call,
+            calls: &mut self.host_calls,
+        }
+    }
 }
 
 fn sort_path_key(path: &str) -> Vec<(String, usize)> {
@@ -418,15 +445,15 @@ fn sort_path_key(path: &str) -> Vec<(String, usize)> {
         .unwrap_or_else(|_| vec![(path.to_string(), usize::MAX)])
 }
 
-struct Interpreter<'a, 'b> {
+struct Interpreter<'a, 'b, 'h> {
     tokens: Vec<Token>,
     pos: usize,
-    ctx: &'a mut Context<'b>,
+    ctx: &'a mut Context<'b, 'h>,
     steps: usize,
     depth: usize,
 }
 
-impl Interpreter<'_, '_> {
+impl Interpreter<'_, '_, '_> {
     fn peek(&self) -> Option<&Token> {
         self.tokens.get(self.pos)
     }
@@ -1079,7 +1106,8 @@ impl Interpreter<'_, '_> {
                 ));
             }
             let args = self.parse_args_until_close()?;
-            formcalc_builtins::call(name, args)
+            let mut host = self.ctx.builtin_host();
+            formcalc_builtins::call(name, args, &mut host)
         })();
         self.leave();
         result
@@ -1223,7 +1251,7 @@ fn compare(left: &Value, right: &Value, operator: &str) -> Result<bool, String> 
     })
 }
 
-pub(crate) fn evaluate(
+pub(crate) fn evaluate<'h>(
     source: &str,
     entries: &[PathEntry],
     repeatable_paths: &BTreeSet<String>,
@@ -1231,6 +1259,8 @@ pub(crate) fn evaluate(
     state: &mut BTreeMap<String, String>,
     writes: &mut BTreeMap<String, String>,
     defaults: &BTreeMap<String, String>,
+    clock: crate::XfaFormCalcClock,
+    host_call: &'h mut dyn FnMut(&str, &[String]) -> Result<String, String>,
 ) -> Result<FormCalcOutcome, String> {
     let tokens = tokenize(source)?;
     let mut ctx = Context {
@@ -1241,6 +1271,9 @@ pub(crate) fn evaluate(
         writes,
         defaults,
         reset_data: false,
+        clock,
+        host_call,
+        host_calls: 0,
     };
     let mut interpreter = Interpreter {
         tokens,
@@ -1274,6 +1307,21 @@ mod tests {
     }
 
     fn run(source: &str, target_path: &str) -> Result<String, String> {
+        run_with_clock(
+            source,
+            target_path,
+            crate::XfaFormCalcClock {
+                date_serial: 1,
+                time_millis: 0,
+            },
+        )
+    }
+
+    fn run_with_clock(
+        source: &str,
+        target_path: &str,
+        clock: crate::XfaFormCalcClock,
+    ) -> Result<String, String> {
         let entries = entries();
         let repeats = BTreeSet::from(["form1.Items".to_string()]);
         let mut state: BTreeMap<String, String> = BTreeMap::from([
@@ -1283,6 +1331,8 @@ mod tests {
         ]);
         let defaults = state.clone();
         let mut writes = BTreeMap::new();
+        let mut host_call =
+            |_: &str, _: &[String]| Err("host calls are disabled in this test".to_string());
         let outcome = evaluate(
             source,
             &entries,
@@ -1291,8 +1341,25 @@ mod tests {
             &mut state,
             &mut writes,
             &defaults,
+            clock,
+            &mut host_call,
         )?;
         Ok(outcome.result.unwrap_or_default())
+    }
+
+    fn run_number(source: &str) -> f64 {
+        run(source, "form1.Total")
+            .unwrap()
+            .parse::<f64>()
+            .expect("numeric FormCalc result")
+    }
+
+    fn assert_close(actual: f64, expected: f64) {
+        let tolerance = 1e-6 * expected.abs().max(1.0);
+        assert!(
+            (actual - expected).abs() <= tolerance,
+            "expected {expected}, got {actual}"
+        );
     }
 
     #[test]
@@ -1462,6 +1529,12 @@ mod tests {
         ]);
         let defaults = state.clone();
         let mut writes = BTreeMap::new();
+        let clock = crate::XfaFormCalcClock {
+            date_serial: 1,
+            time_millis: 0,
+        };
+        let mut host_call =
+            |_: &str, _: &[String]| Err("host calls are disabled in this test".to_string());
         evaluate(
             "xfa.resolveNode(\"Items[1].V\").rawValue = 9",
             &entries,
@@ -1470,9 +1543,248 @@ mod tests {
             &mut state,
             &mut writes,
             &defaults,
+            clock,
+            &mut host_call,
         )
         .unwrap();
         assert_eq!(state.get("form1.Items[1].V").map(String::as_str), Some("9"));
         assert_eq!(state.get("form1.Items[0].V").map(String::as_str), Some("2"));
+    }
+
+    #[test]
+    fn finance_builtins_match_reference_formulas_and_enforce_bounds() {
+        assert_close(run_number("Apr(35000, 269.50, 360)"), 0.08515404566);
+        assert_close(
+            run_number("Apr(210000 * 0.75, 850 + 110, 25 * 26)"),
+            0.07161332404,
+        );
+        assert_close(run_number("Cterm(0.10, 500000, 12000)"), 39.13224648502);
+        assert_close(
+            run_number("FV(400, 0.10 / 12, 30 * 12)"),
+            904195.16991842445,
+        );
+        assert_close(run_number("fv(1000, 0.075 / 4, 10 * 4)"), 58791.96145535981);
+        assert_close(
+            run_number("Ipmt(30000, 0.085, 295.50, 7, 3)"),
+            624.8839283142,
+        );
+        assert_close(
+            run_number("IPmt(160000, 0.0475, 980, 24, 12)"),
+            7103.80833569485,
+        );
+        assert_close(run_number("Ipmt(15000, 0.065, 65.50, 15, 1)"), 0.0);
+        assert_close(run_number("NPV(0.065, 5000)"), 4694.83568075117);
+        assert_close(
+            run_number("NPV(0.10, 500, 1500, 4000, 10000)"),
+            11529.60863329007,
+        );
+        assert_close(
+            run_number("NPV(0.0275 / 12, 50, 60, 40, 100, 25)"),
+            273.14193838457,
+        );
+        assert_close(run_number("NPV(0.1, Items[*].V)"), 2.0 / 1.1 + 3.0 / 1.21);
+        assert_close(run_number("Pmt(25000, 0.085, 12)"), 3403.82145169876);
+        assert_close(run_number("Pmt(5000, 0.01, 1)"), 5050.0);
+        assert_close(run_number("Pmt(5000, 0.01, 1.5)"), 5050.0);
+        assert_close(
+            run_number("Pmt(30000.00, .085 / 12, 12 * 12)"),
+            333.01666929435,
+        );
+        assert_close(run_number("Pmt(10000, .08 / 12, 10)"), 1037.03208935916);
+        assert_close(
+            run_number("Pmt(150000, 0.0475 / 12, 25 * 12)"),
+            855.17604207164,
+        );
+        assert_close(run_number("Pmt(1000, 0, 10)"), 100.0);
+        assert_close(
+            run_number("PPmt(30000, 0.085, 295.50, 7, 3)"),
+            261.6160716858,
+        );
+        assert_close(
+            run_number("PPmt(160000, 0.0475, 980, 24, 12)"),
+            4656.19166430515,
+        );
+        assert_close(run_number("PV(400, 0.10 / 12, 30 * 12)"), 45580.32799074439);
+        assert_close(run_number("PV(1000, 0.075 / 4, 10 * 4)"), 27964.88770467326);
+        assert_close(run_number("PV(100, 0, 10)"), 1000.0);
+        assert_close(run_number("Rate(12000, 8000, 5)"), 0.0844717712);
+        assert_close(
+            run_number("Rate(10000, 0.25 * 5000, 4 * 12)"),
+            0.04427378243,
+        );
+        assert_close(
+            run_number("Term(2500, 0.0275 + 0.0025, 5000)"),
+            1.97128786369,
+        );
+        assert_close(run_number("FV(100, 0, 10)"), 1000.0);
+        assert_eq!(run("FV(null, 0.1, 10)", "form1.Total").unwrap(), "");
+
+        for bad in [
+            "Apr(2, 2, 2147483648)",
+            "FV(2, 2, 2147483648)",
+            "Pmt(2, 2, 99999997952)",
+            "PV(2, 2, 2147483648)",
+            "Rate(2, 2, 2147483648)",
+            "Pmt(0, 0.1, 10)",
+            "NPV(0, 1)",
+            "Cterm(0, 1, 1)",
+            "PPmt(15000, 0.065, 65.50, 15, 1)",
+        ] {
+            assert!(run(bad, "form1.Total").is_err(), "{bad} should be rejected");
+        }
+    }
+
+    #[test]
+    fn date_time_clock_builtins_are_bounded_and_input_safe() {
+        let clock = crate::XfaFormCalcClock {
+            date_serial: 35139,
+            time_millis: 3_600_001,
+        };
+        assert_eq!(
+            run_with_clock("Date()", "form1.Total", clock).unwrap(),
+            "35139"
+        );
+        assert_eq!(
+            run_with_clock("Time()", "form1.Total", clock).unwrap(),
+            "3600001"
+        );
+        assert_eq!(
+            run("Num2GMTime(65593001, \"HH:MM:SS Z\")", "form1.Total").unwrap(),
+            "18:13:13 GMT"
+        );
+        assert_eq!(
+            run(
+                "Num2GMTime(43993001, TimeFmt(4, \"de_DE\"), \"de_DE\")",
+                "form1.Total"
+            )
+            .unwrap(),
+            "12.13 Uhr GMT"
+        );
+        assert_eq!(
+            run("Num2Time(3600001, \"h:MM A\")", "form1.Total").unwrap(),
+            "1:00 AM"
+        );
+        assert_eq!(run("Time2Num(\"\", \"\", 1)", "form1.Total").unwrap(), "0");
+        assert_eq!(
+            run("Time2Num(\"not a time\", \"HH:MM:SS\")", "form1.Total").unwrap(),
+            "0"
+        );
+        assert_eq!(
+            run("Time2Num(\"00:00:00 GMT\", \"HH:MM:SS Z\")", "form1.Total").unwrap(),
+            "1"
+        );
+        assert_eq!(
+            run(
+                "Time2Num(\"13:13:13 GMT\", \"HH:MM:SS Z\", \"fr_FR\")",
+                "form1.Total"
+            )
+            .unwrap(),
+            "47593001"
+        );
+        assert_eq!(
+            run("IsoTime2Num(\"19960315T20:20:20.123\")", "form1.Total").unwrap(),
+            "73220124"
+        );
+        assert_eq!(
+            run("IsoTime2Num(\"00:00:00Z\")", "form1.Total").unwrap(),
+            "1"
+        );
+        assert_eq!(
+            run("IsoTime2Num(\"19960315\")", "form1.Total").unwrap(),
+            "0"
+        );
+        assert_eq!(
+            run("Date2Num(\"Mar 15, 1996\")", "form1.Total").unwrap(),
+            "35138"
+        );
+        assert_eq!(
+            run("Date2Num(\"1996-03-15\", \"QQQ\")", "form1.Total").unwrap(),
+            "0"
+        );
+        assert_eq!(run("Num2Date(1e300)", "form1.Total").unwrap(), "");
+        assert_eq!(
+            run("Time2Num(\"1:2:3.\u{e9}\", \"HH:MM:SS\")", "form1.Total").unwrap(),
+            "3723001"
+        );
+        assert_eq!(
+            run("Date2Num(\"\u{e9}\", \"MMM\")", "form1.Total").unwrap(),
+            "0"
+        );
+        assert_eq!(
+            run("Date2Num(\"Ma\", \"MMM\")", "form1.Total").unwrap(),
+            "0"
+        );
+    }
+
+    #[test]
+    fn host_functions_use_the_policy_hook_with_call_and_size_bounds() {
+        fn evaluate_host<F>(source: &str, host_call: &mut F) -> Result<FormCalcOutcome, String>
+        where
+            F: FnMut(&str, &[String]) -> Result<String, String>,
+        {
+            let entries = entries();
+            let repeats = BTreeSet::from(["form1.Items".to_string()]);
+            let mut state: BTreeMap<String, String> =
+                BTreeMap::from([("form1.Total".to_string(), "0".to_string())]);
+            let defaults = state.clone();
+            let mut writes = BTreeMap::new();
+            evaluate(
+                source,
+                &entries,
+                &repeats,
+                "form1.Total",
+                &mut state,
+                &mut writes,
+                &defaults,
+                crate::XfaFormCalcClock {
+                    date_serial: 1,
+                    time_millis: 0,
+                },
+                host_call,
+            )
+        }
+
+        let mut calls: Vec<(String, Vec<String>)> = Vec::new();
+        let mut host = |function: &str, args: &[String]| {
+            calls.push((function.to_string(), args.to_vec()));
+            Ok(format!("<{function}:{}>", args.len()))
+        };
+        let outcome = evaluate_host(
+            "Concat(Get(\"http://example.invalid/a\"), \
+             Post(\"http://example.invalid/b\", \"data\", \"text/plain\"), \
+             Put(\"http://example.invalid/c\", \"x\"))",
+            &mut host,
+        )
+        .unwrap();
+        assert_eq!(outcome.result.as_deref(), Some("<Get:1><Post:3><Put:2>"));
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].0, "Get");
+        assert_eq!(calls[0].1, vec!["http://example.invalid/a".to_string()]);
+        assert_eq!(calls[1].0, "Post");
+        assert_eq!(calls[1].1.len(), 3);
+        assert_eq!(calls[2].0, "Put");
+        assert_eq!(
+            calls[2].1,
+            vec!["http://example.invalid/c".to_string(), "x".to_string()]
+        );
+
+        let source = "Concat(Get(\"1\"), Get(\"2\"), Get(\"3\"), Get(\"4\"), \
+                      Get(\"5\"), Get(\"6\"), Get(\"7\"), Get(\"8\"), Get(\"9\"))";
+        let mut count = 0usize;
+        let mut counting = |_: &str, _: &[String]| {
+            count += 1;
+            Ok("x".to_string())
+        };
+        let error = evaluate_host(source, &mut counting).unwrap_err();
+        assert!(error.contains("host calls"), "{error}");
+        assert_eq!(count, MAX_XFA_FORMCALC_HOST_CALLS);
+
+        let mut denied = |_: &str, _: &[String]| Err("network disabled".to_string());
+        let error = evaluate_host("Get(\"http://example.invalid\")", &mut denied).unwrap_err();
+        assert!(error.contains("network disabled"), "{error}");
+        let mut oversized =
+            |_: &str, _: &[String]| Ok("x".repeat(MAX_XFA_FORMCALC_STRING_BYTES + 1));
+        let error = evaluate_host("Get(\"http://example.invalid\")", &mut oversized).unwrap_err();
+        assert!(error.contains("exceeds"), "{error}");
     }
 }

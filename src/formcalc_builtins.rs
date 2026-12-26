@@ -1,10 +1,30 @@
-//! Pure FormCalc built-in functions (numeric, string, date/time, logic).
+//! Pure FormCalc built-in functions (numeric, string, date/time, finance,
+//! logic) plus the explicit clock and host-call policy hooks.
 //!
 //! Kept separate from the parser so the interpreter reads like grammar and
 //! every built-in has one deterministic, side-effect-free definition.  The
 //! date epoch matches pdfium's FormCalc context: serial 1 is 1900-01-01.
+//! Date()/Time() read the host-supplied clock; Get/Post/Put call the
+//! host-supplied hook and never perform network I/O inside this crate.
 
-use crate::formcalc::{check_string, format_number, Value};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::formcalc::{
+    check_string, format_number, Value, MAX_XFA_FORMCALC_HOST_ARGS_BYTES,
+    MAX_XFA_FORMCALC_HOST_CALLS,
+};
+use crate::XfaFormCalcClock;
+
+const FINANCE_PRECISION: f64 = 0.00000001;
+const MAX_FINANCE_PERIODS: usize = 1_000_000;
+const MAX_FINANCE_ITERATIONS: usize = 64;
+
+pub(crate) struct BuiltinHost<'a, 'b> {
+    pub(crate) clock: XfaFormCalcClock,
+    pub(crate) call: &'a mut dyn FnMut(&str, &[String]) -> Result<String, String>,
+    pub(crate) calls: &'b mut usize,
+}
 
 fn expect_args(args: &[Value], min: usize, max: usize, name: &str) -> Result<(), String> {
     if args.len() < min || args.len() > max {
@@ -64,7 +84,11 @@ fn check_len(text: String) -> Result<String, String> {
     check_string(text)
 }
 
-pub(crate) fn call(name: &str, args: Vec<Value>) -> Result<Value, String> {
+pub(crate) fn call(
+    name: &str,
+    args: Vec<Value>,
+    host: &mut BuiltinHost<'_, '_>,
+) -> Result<Value, String> {
     let lower = name.to_ascii_lowercase();
     match lower.as_str() {
         "null" => {
@@ -553,13 +577,21 @@ pub(crate) fn call(name: &str, args: Vec<Value>) -> Result<Value, String> {
                 .unwrap_or(0.0);
             Ok(Value::Number(position))
         }
+        "date" => {
+            expect_args(&args, 0, 0, name)?;
+            Ok(Value::Number(host.clock.date_serial as f64))
+        }
+        "time" => {
+            expect_args(&args, 0, 0, name)?;
+            Ok(Value::Number(host.clock.time_millis as f64))
+        }
         "date2num" => {
             expect_args(&args, 1, 3, name)?;
-            if is_null(&args[0]) {
+            if args.iter().any(is_null) {
                 return Ok(Value::Null);
             }
             let source = text(&args[0])?;
-            let format = if args.len() > 1 && !is_null(&args[1]) {
+            let format = if args.len() > 1 {
                 Some(text(&args[1])?)
             } else {
                 None
@@ -578,20 +610,30 @@ pub(crate) fn call(name: &str, args: Vec<Value>) -> Result<Value, String> {
         }
         "num2date" => {
             expect_args(&args, 1, 3, name)?;
-            if is_null(&args[0]) {
+            if args.iter().any(is_null) {
                 return Ok(Value::Null);
             }
             let serial = number(&args[0]).trunc() as i64;
-            if serial < 1 {
+            if !(1..=max_date_serial()).contains(&serial) {
                 return Ok(Value::Null);
             }
-            let format = if args.len() > 1 && !is_null(&args[1]) {
-                text(&args[1])?
+            let format = if args.len() > 1 {
+                let value = text(&args[1])?;
+                if value.is_empty() {
+                    "YYYY-MM-DD".to_string()
+                } else {
+                    value
+                }
             } else {
                 "YYYY-MM-DD".to_string()
             };
-            let locale = if args.len() > 2 && !is_null(&args[2]) {
-                text(&args[2])?
+            let locale = if args.len() > 2 {
+                let value = text(&args[2])?;
+                if value.is_empty() {
+                    "en_US".to_string()
+                } else {
+                    value
+                }
             } else {
                 "en_US".to_string()
             };
@@ -602,18 +644,24 @@ pub(crate) fn call(name: &str, args: Vec<Value>) -> Result<Value, String> {
         }
         "time2num" => {
             expect_args(&args, 1, 3, name)?;
-            if is_null(&args[0]) {
+            if args.iter().any(is_null) {
                 return Ok(Value::Null);
             }
             let source = text(&args[0])?;
-            let format = if args.len() > 1 && !is_null(&args[1]) {
-                Some(text(&args[1])?)
+            let format = if args.len() > 1 {
+                let value = text(&args[1])?;
+                if value.is_empty() {
+                    None
+                } else {
+                    Some(value)
+                }
             } else {
                 None
             };
-            Ok(Value::Number(
-                time_to_millis(&source, format.as_deref()) as f64 + 1.0,
-            ))
+            match time_to_millis(&source, format.as_deref()) {
+                Some(millis) => Ok(Value::Number(millis as f64 + 1.0)),
+                None => Ok(Value::Number(0.0)),
+            }
         }
         "isotime2num" => {
             expect_args(&args, 1, 1, name)?;
@@ -621,25 +669,39 @@ pub(crate) fn call(name: &str, args: Vec<Value>) -> Result<Value, String> {
                 return Ok(Value::Null);
             }
             let source = text(&args[0])?;
-            let time = source.split_once('T').map(|(_, time)| time).unwrap_or("");
+            let time = match source.split_once('T') {
+                Some((_, time)) => time,
+                None if source.contains(':') => source.as_str(),
+                None => "",
+            };
             if time.is_empty() {
                 return Ok(Value::Number(0.0));
             }
-            Ok(Value::Number(
-                time_to_millis(time, Some("HH:MM:SS")) as f64 + 1.0,
-            ))
+            match time_to_millis(time, Some("HH:MM:SS")) {
+                Some(millis) => Ok(Value::Number(millis as f64 + 1.0)),
+                None => Ok(Value::Number(0.0)),
+            }
         }
-        "num2time" => {
+        "num2time" | "num2gmtime" => {
             expect_args(&args, 1, 3, name)?;
-            if is_null(&args[0]) {
+            if args.iter().any(is_null) {
                 return Ok(Value::Null);
             }
-            let millis = number(&args[0]).trunc() as i64 - 1;
+            let raw = number(&args[0]);
+            if !raw.is_finite() || raw.abs() >= i64::MAX as f64 {
+                return Err(format!("{name}: time value is out of range"));
+            }
+            let millis = raw.trunc() as i64 - 1;
             if millis < 0 {
                 return Ok(Value::Null);
             }
-            let format = if args.len() > 1 && !is_null(&args[1]) {
-                text(&args[1])?
+            let format = if args.len() > 1 {
+                let value = text(&args[1])?;
+                if value.is_empty() {
+                    "HH:MM:SS".to_string()
+                } else {
+                    value
+                }
             } else {
                 "HH:MM:SS".to_string()
             };
@@ -647,6 +709,9 @@ pub(crate) fn call(name: &str, args: Vec<Value>) -> Result<Value, String> {
         }
         "datefmt" | "localdatefmt" => {
             expect_args(&args, 0, 2, name)?;
+            if args.iter().any(is_null) {
+                return Ok(Value::Null);
+            }
             let style = if args.is_empty() || is_null(&args[0]) {
                 0
             } else {
@@ -663,6 +728,9 @@ pub(crate) fn call(name: &str, args: Vec<Value>) -> Result<Value, String> {
         }
         "timefmt" | "localtimefmt" => {
             expect_args(&args, 0, 2, name)?;
+            if args.iter().any(is_null) {
+                return Ok(Value::Null);
+            }
             let style = if args.is_empty() || is_null(&args[0]) {
                 0
             } else {
@@ -707,6 +775,280 @@ pub(crate) fn call(name: &str, args: Vec<Value>) -> Result<Value, String> {
             expect_args(&args, 1, 1, name)?;
             Ok(Value::Text(text(&args[0])?))
         }
+        "apr" => {
+            expect_args(&args, 3, 3, name)?;
+            if args.iter().any(is_null) {
+                return Ok(Value::Null);
+            }
+            let principal = number(&args[0]);
+            let payment = number(&args[1]);
+            let periods = validated_periods(&args[2], name)?;
+            if principal <= 0.0 || payment <= 0.0 {
+                return Err(format!("{name}: principal and payment must be positive"));
+            }
+            let n = periods as f64;
+            let mut r = 2.0 * (n * payment - principal) / (n * principal);
+            let mut result = None;
+            for _ in 0..MAX_FINANCE_ITERATIONS {
+                if !r.is_finite() {
+                    return Err(format!("{name}: non-finite rate"));
+                }
+                let base = 1.0 + r;
+                if base <= 0.0 {
+                    return Err(format!("{name}: rate iteration left the positive domain"));
+                }
+                let factor = base.powf(n);
+                if !factor.is_finite() {
+                    return Err(format!("{name}: non-finite result"));
+                }
+                let denominator = factor - 1.0;
+                if denominator.abs() < f64::EPSILON {
+                    return Err(format!("{name}: rate function is singular"));
+                }
+                let residual = r * factor / denominator - payment / principal;
+                if !residual.is_finite() {
+                    return Err(format!("{name}: non-finite result"));
+                }
+                if residual.abs() <= FINANCE_PRECISION {
+                    result = Some(r * 12.0);
+                    break;
+                }
+                let growth = factor / base;
+                let derivative = ((factor + r * n * growth) * denominator
+                    - r * factor * n * growth)
+                    / (denominator * denominator);
+                if !derivative.is_finite() || derivative.abs() < 1e-18 {
+                    return Err(format!("{name}: rate derivative became singular"));
+                }
+                r -= residual / derivative;
+            }
+            let Some(result) = result else {
+                return Err(format!("{name}: rate iteration did not converge"));
+            };
+            finance_result(result, name)
+        }
+        "cterm" => {
+            expect_args(&args, 3, 3, name)?;
+            if args.iter().any(is_null) {
+                return Ok(Value::Null);
+            }
+            let rate = number(&args[0]);
+            let future = number(&args[1]);
+            let initial = number(&args[2]);
+            if rate <= 0.0 || future <= 0.0 || initial <= 0.0 {
+                return Err(format!("{name}: rate and amounts must be positive"));
+            }
+            let denominator = (1.0 + rate).ln();
+            if !denominator.is_finite() || denominator == 0.0 {
+                return Err(format!("{name}: rate is outside the valid domain"));
+            }
+            finance_result((future / initial).ln() / denominator, name)
+        }
+        "fv" => {
+            expect_args(&args, 3, 3, name)?;
+            if args.iter().any(is_null) {
+                return Ok(Value::Null);
+            }
+            let amount = number(&args[0]);
+            let rate = number(&args[1]);
+            let periods = validated_periods(&args[2], name)?;
+            if amount <= 0.0 || rate < 0.0 {
+                return Err(format!(
+                    "{name}: amount must be positive and rate non-negative"
+                ));
+            }
+            let n = periods as f64;
+            let result = if rate == 0.0 {
+                amount * n
+            } else {
+                amount * ((1.0 + rate).powf(n) - 1.0) / rate
+            };
+            finance_result(result, name)
+        }
+        "ipmt" | "ppmt" => {
+            expect_args(&args, 5, 5, name)?;
+            if args.iter().any(is_null) {
+                return Ok(Value::Null);
+            }
+            let principal = number(&args[0]);
+            let rate = number(&args[1]);
+            let payment = number(&args[2]);
+            let first_month = bounded_month(&args[3], name, "firstMonth")?;
+            let months = bounded_month(&args[4], name, "numberOfMonths")?;
+            if principal <= 0.0 || rate <= 0.0 || payment <= 0.0 {
+                return Err(format!(
+                    "{name}: principal, rate and payment must be positive"
+                ));
+            }
+            let monthly_rate = rate / 12.0;
+            if payment < principal * monthly_rate {
+                if lower == "ipmt" {
+                    return Ok(Value::Number(0.0));
+                }
+                return Err(format!("{name}: payment does not cover interest"));
+            }
+            let ratio = payment / principal;
+            let divisor = ratio - monthly_rate;
+            let log_base = (1.0 + monthly_rate).log10();
+            if ratio <= 0.0 || divisor <= 0.0 || log_base <= 0.0 || !log_base.is_finite() {
+                return Err(format!(
+                    "{name}: payment schedule is outside the valid domain"
+                ));
+            }
+            let computed = ((ratio.log10() - divisor.log10()) / log_base).trunc();
+            if !computed.is_finite() {
+                return Err(format!("{name}: non-finite schedule length"));
+            }
+            let total_periods = computed.max(0.0).min(MAX_FINANCE_PERIODS as f64) as i64;
+            let first = first_month as i64;
+            let end_limit = first + months as i64 - 1;
+            let end = end_limit.min(total_periods);
+            let start = (first - 1).max(0);
+            let mut remaining = principal;
+            for _ in 0..start.min(MAX_FINANCE_PERIODS as i64) {
+                let interest = remaining * monthly_rate;
+                remaining -= payment - interest;
+                if !remaining.is_finite() {
+                    return Err(format!("{name}: non-finite schedule"));
+                }
+            }
+            let mut total = 0.0;
+            for _ in start..end {
+                let interest = remaining * monthly_rate;
+                if lower == "ipmt" {
+                    total += interest;
+                    remaining -= payment - interest;
+                } else {
+                    let principal_part = payment - interest;
+                    total += principal_part;
+                    remaining -= principal_part;
+                }
+                if !total.is_finite() || !remaining.is_finite() {
+                    return Err(format!("{name}: non-finite schedule"));
+                }
+            }
+            finance_result(total, name)
+        }
+        "npv" => {
+            expect_args(&args, 2, usize::MAX, name)?;
+            if args.iter().any(is_null) {
+                return Ok(Value::Null);
+            }
+            let rate = number(&args[0]);
+            if rate <= 0.0 {
+                return Err(format!("{name}: rate must be positive"));
+            }
+            let mut data = Vec::new();
+            for arg in &args[1..] {
+                collect_npv_values(arg, &mut data)?;
+            }
+            let divisor = 1.0 + rate;
+            let mut total = 0.0;
+            for value in data.iter().rev() {
+                total = (total + number(value)) / divisor;
+                if !total.is_finite() {
+                    return Err(format!("{name}: non-finite result"));
+                }
+            }
+            finance_result(total, name)
+        }
+        "pmt" => {
+            expect_args(&args, 3, 3, name)?;
+            if args.iter().any(is_null) {
+                return Ok(Value::Null);
+            }
+            let principal = number(&args[0]);
+            let rate = number(&args[1]);
+            let periods = validated_periods(&args[2], name)?;
+            if principal <= 0.0 || rate < 0.0 {
+                return Err(format!(
+                    "{name}: principal must be positive and rate non-negative"
+                ));
+            }
+            let n = periods as f64;
+            let result = if rate == 0.0 {
+                principal / n
+            } else {
+                let factor = (1.0 + rate).powf(n);
+                let denominator = factor - 1.0;
+                if denominator.abs() < f64::EPSILON {
+                    return Err(format!("{name}: payment function is singular"));
+                }
+                principal * rate * factor / denominator
+            };
+            finance_result(result, name)
+        }
+        "pv" => {
+            expect_args(&args, 3, 3, name)?;
+            if args.iter().any(is_null) {
+                return Ok(Value::Null);
+            }
+            let amount = number(&args[0]);
+            let rate = number(&args[1]);
+            let periods = validated_periods(&args[2], name)?;
+            if amount <= 0.0 || rate < 0.0 {
+                return Err(format!(
+                    "{name}: amount must be positive and rate non-negative"
+                ));
+            }
+            let n = periods as f64;
+            let result = if rate == 0.0 {
+                amount * n
+            } else {
+                let factor = 1.0 / (1.0 + rate).powf(n);
+                amount * (1.0 - factor) / rate
+            };
+            finance_result(result, name)
+        }
+        "rate" => {
+            expect_args(&args, 3, 3, name)?;
+            if args.iter().any(is_null) {
+                return Ok(Value::Null);
+            }
+            let future = number(&args[0]);
+            let present = number(&args[1]);
+            let periods = validated_periods(&args[2], name)?;
+            if future <= 0.0 || present <= 0.0 {
+                return Err(format!("{name}: amounts must be positive"));
+            }
+            let ratio = future / present;
+            if ratio <= 0.0 || !ratio.is_finite() {
+                return Err(format!("{name}: amounts are outside the valid domain"));
+            }
+            finance_result(ratio.powf(1.0 / periods as f64) - 1.0, name)
+        }
+        "term" => {
+            expect_args(&args, 3, 3, name)?;
+            if args.iter().any(is_null) {
+                return Ok(Value::Null);
+            }
+            let amount = number(&args[0]);
+            let rate = number(&args[1]);
+            let future = number(&args[2]);
+            if amount <= 0.0 || rate <= 0.0 || future <= 0.0 {
+                return Err(format!(
+                    "{name}: amount, rate and future value must be positive"
+                ));
+            }
+            let argument = future / amount * rate + 1.0;
+            let denominator = (1.0 + rate).ln();
+            if argument <= 0.0 || !denominator.is_finite() || denominator == 0.0 {
+                return Err(format!("{name}: term is outside the valid domain"));
+            }
+            finance_result(argument.ln() / denominator, name)
+        }
+        "get" => {
+            expect_args(&args, 1, 1, name)?;
+            invoke_host(host, "Get", &args)
+        }
+        "post" => {
+            expect_args(&args, 2, 5, name)?;
+            invoke_host(host, "Post", &args)
+        }
+        "put" => {
+            expect_args(&args, 2, 3, name)?;
+            invoke_host(host, "Put", &args)
+        }
         _ => Err(format!("unsupported function {name}")),
     }
 }
@@ -716,6 +1058,132 @@ fn numeric_value(value: f64) -> Result<Value, String> {
         return Err("non-finite arithmetic result".to_string());
     }
     Ok(Value::Number(value))
+}
+
+fn finance_result(value: f64, name: &str) -> Result<Value, String> {
+    if !value.is_finite() {
+        return Err(format!("{name}: non-finite result"));
+    }
+    Ok(Value::Number(value))
+}
+
+fn validated_periods(value: &Value, name: &str) -> Result<usize, String> {
+    let raw = number(value);
+    if !raw.is_finite() {
+        return Err(format!("{name}: non-finite period count"));
+    }
+    let periods = raw.trunc();
+    if periods < 1.0 || periods > MAX_FINANCE_PERIODS as f64 {
+        return Err(format!(
+            "{name}: period count must be between 1 and {MAX_FINANCE_PERIODS}"
+        ));
+    }
+    Ok(periods as usize)
+}
+
+fn bounded_month(value: &Value, name: &str, argument: &str) -> Result<usize, String> {
+    let raw = number(value);
+    if !raw.is_finite() {
+        return Err(format!("{name}: non-finite {argument}"));
+    }
+    let months = raw.trunc();
+    if months < 0.0 || months > MAX_FINANCE_PERIODS as f64 {
+        return Err(format!(
+            "{name}: {argument} must be between 0 and {MAX_FINANCE_PERIODS}"
+        ));
+    }
+    Ok(months as usize)
+}
+
+fn collect_npv_values(value: &Value, out: &mut Vec<Value>) -> Result<(), String> {
+    match value {
+        Value::Series(values) => {
+            for item in values {
+                collect_npv_values(item, out)?;
+            }
+            Ok(())
+        }
+        Value::Null => Ok(()),
+        other => {
+            if !other.lenient_number().is_finite() {
+                return Err("NPV: non-finite cash flow".to_string());
+            }
+            out.push(other.clone());
+            Ok(())
+        }
+    }
+}
+
+fn invoke_host(
+    host: &mut BuiltinHost<'_, '_>,
+    function: &str,
+    args: &[Value],
+) -> Result<Value, String> {
+    if args.iter().any(is_null) {
+        return Ok(Value::Null);
+    }
+    let mut texts = Vec::with_capacity(args.len());
+    let mut total = 0usize;
+    for arg in args {
+        let piece = arg.text()?;
+        total = total.saturating_add(piece.len());
+        if total > MAX_XFA_FORMCALC_HOST_ARGS_BYTES {
+            return Err(format!(
+                "{function}: arguments exceed {MAX_XFA_FORMCALC_HOST_ARGS_BYTES} bytes"
+            ));
+        }
+        texts.push(piece);
+    }
+    let calls = host.calls.saturating_add(1);
+    *host.calls = calls;
+    if calls > MAX_XFA_FORMCALC_HOST_CALLS {
+        return Err(format!(
+            "script exceeds {MAX_XFA_FORMCALC_HOST_CALLS} FormCalc host calls"
+        ));
+    }
+    let output = (host.call)(function, &texts)?;
+    Ok(Value::Text(check_string(output)?))
+}
+
+fn max_date_serial() -> i64 {
+    serial_from_ymd(9999, 12, 31)
+}
+
+/// Default UTC clock for FormCalc `Date()`/`Time()`.
+///
+/// Native targets read the wall clock (no network); wasm targets without a
+/// clock import fall back to the fixed Unix epoch so nothing panics.
+pub(crate) fn default_clock() -> XfaFormCalcClock {
+    #[cfg(target_arch = "wasm32")]
+    {
+        return XfaFormCalcClock {
+            date_serial: 25_568,
+            time_millis: 0,
+        };
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Ok(duration) = SystemTime::now().duration_since(UNIX_EPOCH) {
+            let seconds = duration.as_secs().min(i64::MAX as u64) as i64;
+            let days = seconds.div_euclid(86_400);
+            let day_seconds = seconds.rem_euclid(86_400);
+            let time_millis = day_seconds
+                .saturating_mul(1000)
+                .saturating_add(i64::from(duration.subsec_millis()));
+            let (year, month, day) = civil_from_days(days);
+            let date_serial = serial_from_ymd(year, month, day);
+            if date_serial >= 1 {
+                return XfaFormCalcClock {
+                    date_serial,
+                    time_millis: time_millis.rem_euclid(86_400_000),
+                };
+            }
+        }
+        XfaFormCalcClock {
+            date_serial: 25_568,
+            time_millis: 0,
+        }
+    }
 }
 
 fn loose_equal(left: &Value, right: &Value) -> bool {
@@ -848,20 +1316,28 @@ fn month_names(locale: &str, abbreviated: bool) -> ([&'static str; 12], [&'stati
     }
 }
 
+fn matches_month_name(lower: &str, name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    if lower == name {
+        return true;
+    }
+    let chars: Vec<char> = name.chars().collect();
+    [3usize, 4].iter().any(|length| {
+        *length <= chars.len() && lower == chars[..*length].iter().collect::<String>()
+    })
+}
+
 fn month_from_name(text: &str) -> Option<i64> {
     let lower = text.to_ascii_lowercase();
     let (english, _) = month_names("en_US", false);
     let (german, _) = month_names("de_DE", false);
     for (index, name) in english.iter().enumerate() {
-        if lower == name.to_ascii_lowercase()
-            || lower == name[..3].to_ascii_lowercase()
-            || lower == name[..4].to_ascii_lowercase()
-        {
+        if matches_month_name(&lower, name) {
             return Some(index as i64 + 1);
         }
     }
     for (index, name) in german.iter().enumerate() {
-        if lower == name.to_ascii_lowercase() || lower == name[..3].to_ascii_lowercase() {
+        if matches_month_name(&lower, name) {
             return Some(index as i64 + 1);
         }
     }
@@ -1088,6 +1564,9 @@ fn parse_date_with_pattern(source: &str, pattern: &str) -> Option<i64> {
             _ => {}
         }
     }
+    if !seen_year && !seen_month && !seen_day {
+        return None;
+    }
     if !seen_year {
         year = 1900;
     }
@@ -1192,7 +1671,13 @@ fn parse_time_parts(source: &str) -> Option<(i64, i64, i64, i64)> {
         .unwrap_or(0);
     let millis = parts
         .next()
-        .map(|part| format!("{part:0<3}")[..3].parse::<i64>().unwrap_or(0))
+        .map(|part| {
+            let mut digits: String = part.chars().take(3).collect();
+            while digits.chars().count() < 3 {
+                digits.push('0');
+            }
+            digits.parse::<i64>().unwrap_or(0)
+        })
         .unwrap_or(0);
     if let Some(pm) = meridiem {
         if pm && hour < 12 {
@@ -1207,7 +1692,7 @@ fn parse_time_parts(source: &str) -> Option<(i64, i64, i64, i64)> {
     Some((hour, minute, second, millis))
 }
 
-fn time_to_millis(source: &str, format: Option<&str>) -> i64 {
+fn time_to_millis(source: &str, format: Option<&str>) -> Option<i64> {
     if let Some(format) = format {
         let tokens = pattern_tokens(format);
         let wants_clock = tokens.iter().any(|token| {
@@ -1218,19 +1703,21 @@ fn time_to_millis(source: &str, format: Option<&str>) -> i64 {
                     .all(|ch| matches!(ch, 'H' | 'h' | 'K' | 'k' | 'M' | 'm' | 'S' | 's'))
         });
         if !wants_clock {
-            return 0;
+            return None;
         }
     }
-    parse_time_parts(source)
-        .map(|(hour, minute, second, millis)| {
-            hour * 3_600_000 + minute * 60_000 + second * 1000 + millis
-        })
-        .unwrap_or(0)
+    parse_time_parts(source).map(|(hour, minute, second, millis)| {
+        hour * 3_600_000 + minute * 60_000 + second * 1000 + millis
+    })
 }
 
 fn format_time(pattern: &str, millis: i64) -> Result<String, String> {
     let total = millis.rem_euclid(86_400_000);
     let hour24 = total / 3_600_000;
+    let hour12 = match hour24 % 12 {
+        0 => 12,
+        hour => hour,
+    };
     let minute = (total / 60_000) % 60;
     let second = (total / 1000) % 60;
     let millis_part = total % 1000;
@@ -1240,15 +1727,20 @@ fn format_time(pattern: &str, millis: i64) -> Result<String, String> {
             out.push_str(token.text);
             continue;
         }
-        match token.text.to_ascii_uppercase().as_str() {
+        match token.text {
             "HH" => out.push_str(&format!("{hour24:02}")),
             "H" => out.push_str(&format!("{hour24}")),
             "HHH" => out.push_str(&format!("{:03}", total / 3_600_000)),
-            "MM" => out.push_str(&format!("{minute:02}")),
-            "M" => out.push_str(&format!("{minute}")),
-            "SS" => out.push_str(&format!("{second:02}")),
-            "S" => out.push_str(&format!("{second}")),
+            "hh" => out.push_str(&format!("{hour12:02}")),
+            "h" => out.push_str(&format!("{hour12}")),
+            "MM" | "mm" => out.push_str(&format!("{minute:02}")),
+            "M" | "m" => out.push_str(&format!("{minute}")),
+            "SS" | "ss" => out.push_str(&format!("{second:02}")),
+            "S" | "s" => out.push_str(&format!("{second}")),
             "FFF" => out.push_str(&format!("{millis_part:03}")),
+            "A" | "AM" => out.push_str(if hour24 < 12 { "AM" } else { "PM" }),
+            "a" | "am" => out.push_str(if hour24 < 12 { "am" } else { "pm" }),
+            "Z" | "z" => out.push_str("GMT"),
             other => out.push_str(other),
         }
     }
@@ -1282,7 +1774,7 @@ fn format_value(pattern: &str, value: &Value, locale: &str) -> Result<String, St
                 }
             }
         };
-        if serial < 1 {
+        if serial < 1 || serial > max_date_serial() {
             return Ok(raw);
         }
         let (year, month, day) = serial_to_date(serial);

@@ -1128,4 +1128,73 @@ mod tests {
         .unwrap()
         .is_none());
     }
+
+    #[test]
+    fn repeated_instance_script_updates_write_back_each_sibling_and_render() {
+        const TEMPLATE: &str = r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+          <subform name="form1" layout="tb">
+            <pageSet><pageArea name="Page1"><contentArea x="0" y="0" w="400pt" h="400pt"/><medium short="400pt" long="400pt"/></pageArea></pageSet>
+            <subform name="body" x="0" y="0" w="400pt" h="400pt">
+              <subform name="Items" layout="tb" x="0" y="0" w="400pt">
+                <occur initial="2" max="-1"/>
+                <field name="V" x="10pt" y="0pt" w="100pt" h="20pt">
+                  <ui><textEdit/></ui><font typeface="Helvetica"/>
+                  <value><text>old V</text></value>
+                </field>
+                <field name="Label" x="10pt" y="20pt" w="100pt" h="20pt">
+                  <ui><textEdit/></ui><font typeface="Helvetica"/>
+                  <value><text>old label</text></value>
+                  <calculate>
+                    <script contentType="application/x-formcalc">this.rawValue = Concat("label-", V.rawValue)</script>
+                  </calculate>
+                </field>
+              </subform>
+            </subform>
+          </subform>
+        </template>"#;
+        const DATASETS: &str = r#"<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/">
+          <xfa:data><form1><body>
+            <Items><V>one</V><Label>old label</Label></Items>
+            <Items><V>two</V><Label>old label</Label></Items>
+          </body></form1></xfa:data>
+        </xfa:datasets>"#;
+        let mut document = document_with(TEMPLATE, Some(DATASETS));
+        let form = XfaForm::from_document(&document).unwrap().unwrap();
+        let outcome = form.run_load_scripts(&mut ()).unwrap();
+        assert!(outcome.skipped.is_empty(), "{:?}", outcome.skipped);
+        let report = write_field_updates(&mut document, &outcome.updates)
+            .unwrap()
+            .expect("xfa document");
+        assert_eq!(report.datasets.len(), 2);
+        assert!(report.unmatched.is_empty(), "{:?}", report.unmatched);
+        let form = XfaForm::from_document(&document).unwrap().unwrap();
+        let datasets = form.packet("datasets").unwrap();
+        assert!(datasets.contains("<V>one</V>"), "{datasets}");
+        assert!(datasets.contains("<V>two</V>"), "{datasets}");
+        assert!(datasets.contains("<Label>label-one</Label>"), "{datasets}");
+        assert!(datasets.contains("<Label>label-two</Label>"), "{datasets}");
+        assert!(!datasets.contains("<Label>old label</Label>"), "{datasets}");
+        let page = crate::layout::layout_page_with_options(
+            &form,
+            1,
+            1,
+            &crate::layout::ApproxMeasure,
+            true,
+            true,
+            false,
+        )
+        .unwrap();
+        let texts: Vec<String> = page
+            .items
+            .iter()
+            .filter_map(|item| item.text.as_ref().map(|run| run.text.clone()))
+            .collect();
+        for expected in ["one", "two", "label-one", "label-two"] {
+            assert!(
+                texts.contains(&expected.to_string()),
+                "missing {expected}: {texts:?}"
+            );
+        }
+        assert!(!texts.contains(&"old label".to_string()), "{texts:?}");
+    }
 }

@@ -1,21 +1,27 @@
-//! Bounded XFA JavaScript execution seam.
+//! Bounded XFA script execution seam.
 //!
 //! The crate does not link a JavaScript engine.  This module extracts the
 //! template's event scripts, builds a self-contained program exposing the XFA
 //! field surface (`rawValue`, `formattedValue`, `xfa.form`, `xfa.host`), and
-//! runs it through a host-supplied [`XfaScriptHost`].  Hosts can adapt the
-//! existing `torcular-js` provider (including the QuickJS sandbox) or any
+//! runs JavaScript through a host-supplied [`XfaScriptHost`].  Hosts can adapt
+//! the existing `torcular-js` provider (including the QuickJS sandbox) or any
 //! isolated realm.
 //!
 //! JavaScript scripts are recognised by `contentType="application/x-javascript"`
-//! (or any `javascript` content type).  FormCalc scripts are reported as
-//! skipped: this slice does not interpret FormCalc.  Execution is bounded by
-//! [`MAX_XFA_SCRIPTS`], [`MAX_XFA_FIELDS`], [`MAX_XFA_SCRIPT_BYTES`],
-//! [`MAX_XFA_PROGRAM_BYTES`] and [`MAX_XFA_CALCULATE_PASSES`]; the host owns
-//! memory, stack and wall-clock limits exactly as for AcroForm actions.
+//! (or any `javascript` content type).  FormCalc scripts run in the bounded
+//! Rust interpreter in `formcalc` without a JS host; finance/date/time/clock
+//! functions are built in, and `Get`/`Post`/`Put` go through the explicit
+//! [`XfaScriptHost::formcalc_host_call`] policy (the default rejects them and
+//! no network I/O exists in this crate).  Repeated-subform template events are
+//! expanded per concrete indexed SOM instance so one instance never clobbers a
+//! sibling.  Execution is bounded by [`MAX_XFA_SCRIPTS`], [`MAX_XFA_FIELDS`],
+//! [`MAX_XFA_SCRIPT_BYTES`], [`MAX_XFA_PROGRAM_BYTES`] and
+//! [`MAX_XFA_CALCULATE_PASSES`]; the host owns memory, stack and wall-clock
+//! limits exactly as for AcroForm actions.
 //!
 //! Mutations are returned as SOM-path updates.  Apply them to layout with
-//! [`XfaForm::with_updates`] (`crate::XfaForm::with_updates`).
+//! [`XfaForm::with_updates`] (`crate::XfaForm::with_updates`).  Trigger
+//! activities are explicit APIs; rendering never executes scripts implicitly.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -26,7 +32,7 @@ use crate::script_runtime;
 use crate::som::{
     canonicalize_path, canonicalize_path_scoped, parse_som_path, unindexed_path, PathEntry,
 };
-use crate::{XfaFieldValue, XfaForm};
+use crate::{XfaFieldValue, XfaForm, XfaFormCalcClock};
 
 /// Longest single XFA script accepted (bytes).
 pub const MAX_XFA_SCRIPT_BYTES: usize = 256 * 1024;
@@ -176,6 +182,29 @@ pub struct XfaScriptRequest<'a> {
 /// same signature also implements the trait.
 pub trait XfaScriptHost {
     fn eval(&mut self, request: &XfaScriptRequest<'_>) -> Result<String, XfaScriptError>;
+
+    /// Optional policy hook for FormCalc `Get`/`Post`/`Put`.  The default
+    /// rejects the call explicitly: this crate never performs network I/O.
+    /// A host that wants to provide bounded offline data can override this
+    /// and return a string; calls and argument bytes are capped by the
+    /// interpreter.
+    fn formcalc_host_call(
+        &mut self,
+        function: &str,
+        args: &[String],
+    ) -> Result<String, XfaScriptError> {
+        let _ = args;
+        Err(XfaScriptError::Host(format!(
+            "FormCalc {function} is disabled: no network access is available in the sandbox"
+        )))
+    }
+
+    /// Clock reading used by FormCalc `Date()` and `Time()`.  Override for a
+    /// deterministic clock; the default reads UTC on native targets and uses
+    /// a fixed 1970-01-01 epoch on wasm.
+    fn formcalc_clock(&mut self) -> XfaFormCalcClock {
+        crate::formcalc_builtins::default_clock()
+    }
 }
 
 impl<F> XfaScriptHost for F
@@ -392,8 +421,7 @@ impl XfaForm {
         let mut updates: BTreeMap<String, String> = BTreeMap::new();
         let mut skipped_seen: BTreeSet<(String, String, String)> = BTreeSet::new();
         let filter = target_filter.map(|raw| {
-            let canonical = canonicalize_path(raw, &entries, "", &repeatable_paths)
-                .map(|path| unindexed_path(&path));
+            let canonical = canonicalize_path(raw, &entries, "", &repeatable_paths);
             (raw.trim().to_string(), canonical)
         });
 
@@ -492,6 +520,7 @@ impl XfaForm {
             .map(|node| PathEntry::new(node.path.clone(), node.name.clone()))
             .collect();
         script_runtime::expand_repeated_instances(self, &root, &mut nodes, &mut seen_paths)?;
+        script_specs = expand_repeated_scripts(script_specs, &nodes, &repeatable_paths);
         let mut leaf_counts: BTreeMap<String, usize> = BTreeMap::new();
         for node in &nodes {
             *leaf_counts.entry(node.name.clone()).or_default() += 1;
@@ -514,6 +543,41 @@ impl XfaForm {
     }
 }
 
+fn expand_repeated_scripts(
+    scripts: Vec<ScriptSpec>,
+    nodes: &[NodeInfo],
+    repeatable_paths: &BTreeSet<String>,
+) -> Vec<ScriptSpec> {
+    let mut indexed_targets: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for node in nodes {
+        if node.path.contains('[') {
+            indexed_targets
+                .entry(unindexed_path(&node.path))
+                .or_default()
+                .push(node.path.clone());
+        }
+    }
+    let mut out = Vec::with_capacity(scripts.len());
+    for script in scripts {
+        if let Some(instances) = indexed_targets.get(&script.target_path) {
+            for target_path in instances {
+                out.push(ScriptSpec {
+                    target_path: target_path.clone(),
+                    ..script.clone()
+                });
+            }
+            continue;
+        }
+        let repeated = repeatable_paths.iter().any(|prefix| {
+            script.target_path == *prefix || script.target_path.starts_with(&format!("{prefix}."))
+        });
+        if !repeated {
+            out.push(script);
+        }
+    }
+    out
+}
+
 fn script_matches(script: &ScriptSpec, filter: Option<&(String, Option<String>)>) -> bool {
     let Some((raw, canonical)) = filter else {
         return true;
@@ -522,12 +586,26 @@ fn script_matches(script: &ScriptSpec, filter: Option<&(String, Option<String>)>
         return true;
     }
     if let Some(canonical) = canonical {
-        if script.target_path == *canonical {
-            return true;
-        }
-        let prefix = format!("{canonical}.");
-        if script.target_path.starts_with(&prefix) {
-            return true;
+        if canonical.contains('[') {
+            if script.target_path == *canonical {
+                return true;
+            }
+            let prefix = format!("{canonical}.");
+            if script.target_path.starts_with(&prefix) {
+                return true;
+            }
+        } else {
+            if script.target_path == *canonical {
+                return true;
+            }
+            let prefix = format!("{canonical}.");
+            if script.target_path.starts_with(&prefix) {
+                return true;
+            }
+            let unindexed = unindexed_path(&script.target_path);
+            if unindexed == *canonical || unindexed.starts_with(&prefix) {
+                return true;
+            }
         }
     }
     let trimmed = raw.trim_matches('.');
@@ -838,15 +916,25 @@ fn execute_script<H: XfaScriptHost + ?Sized>(
     if script.kind == ScriptKind::FormCalc {
         let before = state.clone();
         let mut script_writes: BTreeMap<String, String> = BTreeMap::new();
-        let calculated = match formcalc::evaluate(
-            &script.source,
-            entries,
-            repeatable_paths,
-            &script.target_path,
-            state,
-            &mut script_writes,
-            defaults,
-        ) {
+        let clock = host.formcalc_clock();
+        let calculated = {
+            let mut host_call = |function: &str, args: &[String]| -> Result<String, String> {
+                host.formcalc_host_call(function, args)
+                    .map_err(|error| error.to_string())
+            };
+            formcalc::evaluate(
+                &script.source,
+                entries,
+                repeatable_paths,
+                &script.target_path,
+                state,
+                &mut script_writes,
+                defaults,
+                clock,
+                &mut host_call,
+            )
+        };
+        let calculated = match calculated {
             Ok(calculated) => calculated,
             Err(reason) => {
                 *state = before;
@@ -1700,23 +1788,230 @@ xfa.host.resetData()</script>
             named_images: BTreeMap::new(),
             runtime_values: BTreeMap::new(),
         };
+        let mut seen = Vec::new();
         let mut host = |request: &XfaScriptRequest<'_>| {
-            assert_eq!(request.field_path, "form1.body.Items.V");
-            Ok("TJSX1\nreset=0\nu=form1.body.Items[1].V=second\n".to_string())
+            seen.push(request.field_path.to_string());
+            let value = match request.field_path {
+                "form1.body.Items[0].V" => "first",
+                "form1.body.Items[1].V" => "second",
+                other => panic!("unexpected repeated instance path {other}"),
+            };
+            Ok(format!(
+                "TJSX1\nreset=0\nu={}={value}\n",
+                request.field_path
+            ))
         };
         let outcome = form
             .run_scripts(&[XfaScriptActivity::Initialize], &mut host)
             .unwrap();
+        assert_eq!(
+            seen,
+            vec![
+                "form1.body.Items[0].V".to_string(),
+                "form1.body.Items[1].V".to_string(),
+            ]
+        );
+        assert!(outcome
+            .updates
+            .iter()
+            .any(|update| update.path == "form1.body.Items[0].V" && update.value == "first"));
         assert!(outcome
             .updates
             .iter()
             .any(|update| update.path == "form1.body.Items[1].V" && update.value == "second"));
         let scripted = form.with_updates(&outcome.updates);
         let texts = layout_texts(&scripted);
-        let values: Vec<&String> = texts
+        assert!(texts.contains(&"first".to_string()), "{texts:?}");
+        assert!(texts.contains(&"second".to_string()), "{texts:?}");
+        assert!(!texts.contains(&"old".to_string()), "{texts:?}");
+    }
+
+    #[test]
+    fn repeated_formcalc_scripts_update_each_instance_without_clobbering() {
+        const TEMPLATE: &str = r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+          <subform name="form1" layout="tb">
+            <pageSet><pageArea name="Page1"><contentArea x="0" y="0" w="400pt" h="400pt"/><medium short="400pt" long="400pt"/></pageArea></pageSet>
+            <subform name="body" x="0" y="0" w="400pt" h="400pt">
+              <subform name="Items" layout="tb" x="0" y="0" w="400pt">
+                <occur initial="2" max="-1"/>
+                <field name="V" x="10pt" y="0pt" w="100pt" h="20pt">
+                  <ui><textEdit/></ui><font typeface="Helvetica"/>
+                  <value><text>old V</text></value>
+                  <event activity="change">
+                    <script contentType="application/x-formcalc">this.rawValue = "changed"</script>
+                  </event>
+                </field>
+                <field name="Label" x="10pt" y="20pt" w="100pt" h="20pt">
+                  <ui><textEdit/></ui><font typeface="Helvetica"/>
+                  <value><text>old label</text></value>
+                  <calculate>
+                    <script contentType="application/x-formcalc">this.rawValue = Concat("label-", V.rawValue)</script>
+                  </calculate>
+                </field>
+              </subform>
+            </subform>
+          </subform>
+        </template>"#;
+        const DATASETS: &str = r#"<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/">
+          <xfa:data><form1><body>
+            <Items><V>one</V></Items>
+            <Items><V>two</V></Items>
+          </body></form1></xfa:data>
+        </xfa:datasets>"#;
+        let form = XfaForm {
+            packets: vec![
+                XfaPacket {
+                    name: "template".to_string(),
+                    data: TEMPLATE.to_string(),
+                },
+                XfaPacket {
+                    name: "datasets".to_string(),
+                    data: DATASETS.to_string(),
+                },
+            ],
+            named_images: BTreeMap::new(),
+            runtime_values: BTreeMap::new(),
+        };
+        let outcome = form.run_load_scripts(&mut ()).unwrap();
+        assert!(outcome.skipped.is_empty(), "{:?}", outcome.skipped);
+        assert!(outcome.updates.iter().any(
+            |update| update.path == "form1.body.Items[0].Label" && update.value == "label-one"
+        ));
+        assert!(outcome.updates.iter().any(
+            |update| update.path == "form1.body.Items[1].Label" && update.value == "label-two"
+        ));
+        assert!(!outcome
+            .updates
             .iter()
-            .filter(|text| text.as_str() == "old" || text.as_str() == "second")
-            .collect();
-        assert_eq!(values, vec![&"old".to_string(), &"second".to_string()]);
+            .any(|update| update.path == "form1.body.Items.Label"));
+        let bound_texts = |form: &XfaForm| -> Vec<String> {
+            let page = layout_page_with_options(
+                form,
+                1,
+                1,
+                &crate::layout::ApproxMeasure,
+                true,
+                true,
+                false,
+            )
+            .unwrap();
+            page.items
+                .iter()
+                .filter_map(|item| item.text.as_ref().map(|run| run.text.clone()))
+                .collect()
+        };
+        let scripted = form.with_updates(&outcome.updates);
+        let texts = bound_texts(&scripted);
+        for expected in ["one", "two", "label-one", "label-two"] {
+            assert!(
+                texts.contains(&expected.to_string()),
+                "missing {expected}: {texts:?}"
+            );
+        }
+        assert!(!texts.contains(&"old label".to_string()), "{texts:?}");
+
+        let changed = form
+            .run_change_scripts("form1.body.Items[1].V", &mut ())
+            .unwrap();
+        assert!(changed.skipped.is_empty(), "{:?}", changed.skipped);
+        assert_eq!(changed.value_for("form1.body.Items[1].V"), Some("changed"));
+        assert!(changed
+            .updates
+            .iter()
+            .all(|update| update.path != "form1.body.Items[0].V"));
+        let scripted = form.with_updates(&changed.updates);
+        let texts = bound_texts(&scripted);
+        assert!(texts.contains(&"one".to_string()), "{texts:?}");
+        assert!(texts.contains(&"changed".to_string()), "{texts:?}");
+        assert!(!texts.contains(&"two".to_string()), "{texts:?}");
+    }
+
+    #[test]
+    fn formcalc_clock_and_network_follow_the_script_host_policy() {
+        struct PolicyHost {
+            clock: XfaFormCalcClock,
+            calls: Vec<(String, Vec<String>)>,
+        }
+        impl XfaScriptHost for PolicyHost {
+            fn eval(&mut self, _request: &XfaScriptRequest<'_>) -> Result<String, XfaScriptError> {
+                Err(XfaScriptError::Host("unexpected JS eval".to_string()))
+            }
+            fn formcalc_host_call(
+                &mut self,
+                function: &str,
+                args: &[String],
+            ) -> Result<String, XfaScriptError> {
+                self.calls.push((function.to_string(), args.to_vec()));
+                Ok(format!("{function}:{}", args.join(",")))
+            }
+            fn formcalc_clock(&mut self) -> XfaFormCalcClock {
+                self.clock
+            }
+        }
+        const TEMPLATE: &str = r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+          <subform name="form1" layout="tb">
+            <pageSet><pageArea name="Page1"><contentArea x="0" y="0" w="400pt" h="400pt"/><medium short="400pt" long="400pt"/></pageArea></pageSet>
+            <subform name="body" x="0" y="0" w="400pt" h="400pt">
+              <field name="A" x="10pt" y="10pt" w="200pt" h="20pt">
+                <ui><textEdit/></ui><font typeface="Helvetica"/>
+                <value><text>old A</text></value>
+                <event activity="initialize">
+                  <script contentType="application/x-formcalc">this.rawValue = Concat(Date(), ":", Time(), ":", Get("http://example.invalid/x"))</script>
+                </event>
+              </field>
+              <field name="B" x="10pt" y="40pt" w="200pt" h="20pt">
+                <ui><textEdit/></ui><font typeface="Helvetica"/>
+                <value><text>old B</text></value>
+                <event activity="initialize">
+                  <script contentType="application/x-formcalc">this.rawValue = Date()</script>
+                </event>
+              </field>
+            </subform>
+          </subform>
+        </template>"#;
+        let form = XfaForm {
+            packets: vec![XfaPacket {
+                name: "template".to_string(),
+                data: TEMPLATE.to_string(),
+            }],
+            named_images: BTreeMap::new(),
+            runtime_values: BTreeMap::new(),
+        };
+        let mut host = PolicyHost {
+            clock: XfaFormCalcClock {
+                date_serial: 35139,
+                time_millis: 3_600_001,
+            },
+            calls: Vec::new(),
+        };
+        let outcome = form
+            .run_scripts(&[XfaScriptActivity::Initialize], &mut host)
+            .unwrap();
+        assert!(outcome.skipped.is_empty(), "{:?}", outcome.skipped);
+        assert_eq!(
+            outcome.value_for("A"),
+            Some("35139:3600001:Get:http://example.invalid/x")
+        );
+        assert_eq!(outcome.value_for("B"), Some("35139"));
+        assert_eq!(
+            host.calls,
+            vec![(
+                "Get".to_string(),
+                vec!["http://example.invalid/x".to_string()]
+            )]
+        );
+
+        let outcome = form
+            .run_scripts(&[XfaScriptActivity::Initialize], &mut ())
+            .unwrap();
+        assert!(outcome
+            .skipped
+            .iter()
+            .any(|skip| skip.reason.contains("no network access")));
+        assert!(outcome
+            .updates
+            .iter()
+            .any(|update| update.path == "form1.body.B"
+                && update.value.parse::<i64>().is_ok_and(|value| value >= 1)));
     }
 }
