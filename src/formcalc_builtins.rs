@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::formcalc::{
     check_string, format_number, Value, MAX_XFA_FORMCALC_HOST_ARGS_BYTES,
-    MAX_XFA_FORMCALC_HOST_CALLS,
+    MAX_XFA_FORMCALC_HOST_CALLS, MAX_XFA_FORMCALC_STRING_BYTES,
 };
 use crate::XfaFormCalcClock;
 
@@ -24,6 +24,7 @@ pub(crate) struct BuiltinHost<'a, 'b> {
     pub(crate) clock: XfaFormCalcClock,
     pub(crate) call: &'a mut dyn FnMut(&str, &[String]) -> Result<String, String>,
     pub(crate) calls: &'b mut usize,
+    pub(crate) uuid_counter: &'b mut u64,
 }
 
 fn expect_args(args: &[Value], min: usize, max: usize, name: &str) -> Result<(), String> {
@@ -1037,6 +1038,64 @@ pub(crate) fn call(
             }
             finance_result(argument.ln() / denominator, name)
         }
+        "parse" => {
+            expect_args(&args, 2, 2, name)?;
+            if is_null(&args[1]) {
+                return Ok(Value::Null);
+            }
+            let pattern = check_len(text(&args[0])?)?;
+            let value = check_len(text(&args[1])?)?;
+            parse_formatted(&pattern, &value)
+        }
+        "encode" | "decode" => {
+            expect_args(&args, 1, 2, name)?;
+            if args.iter().any(is_null) {
+                return Ok(Value::Null);
+            }
+            let source = check_len(text(&args[0])?)?;
+            let encoding = text_encoding(args.get(1))?;
+            let output = if lower == "encode" {
+                match encoding {
+                    TextEncoding::Url => encode_url(&source)?,
+                    TextEncoding::Html => encode_html(&source)?,
+                    TextEncoding::Xml => encode_xml(&source)?,
+                }
+            } else {
+                match encoding {
+                    TextEncoding::Url => decode_url(&source)?,
+                    TextEncoding::Html => decode_markup(&source, true)?,
+                    TextEncoding::Xml => decode_markup(&source, false)?,
+                }
+            };
+            Ok(Value::Text(check_string(output)?))
+        }
+        "unittype" => {
+            expect_args(&args, 1, 1, name)?;
+            if is_null(&args[0]) {
+                return Ok(Value::Null);
+            }
+            unit_type(&check_len(text(&args[0])?)?)
+        }
+        "unitvalue" => {
+            expect_args(&args, 1, 2, name)?;
+            if args.iter().any(is_null) {
+                return Ok(Value::Null);
+            }
+            let source = check_len(text(&args[0])?)?;
+            let target = if args.len() > 1 {
+                Some(check_len(text(&args[1])?)?)
+            } else {
+                None
+            };
+            unit_value(&source, target.as_deref())
+        }
+        "uuid" => {
+            expect_args(&args, 0, 1, name)?;
+            let separator = args
+                .first()
+                .is_some_and(|value| !is_null(value) && (value.lenient_number() as i64) != 0);
+            uuid_value(separator, host.clock, host.uuid_counter)
+        }
         "get" => {
             expect_args(&args, 1, 1, name)?;
             invoke_host(host, "Get", &args)
@@ -1051,6 +1110,832 @@ pub(crate) fn call(
         }
         _ => Err(format!("unsupported function {name}")),
     }
+}
+
+fn bounded_push(out: &mut String, text: &str) -> Result<(), String> {
+    if out.len().saturating_add(text.len()) > MAX_XFA_FORMCALC_STRING_BYTES {
+        return Err(format!(
+            "string value exceeds {MAX_XFA_FORMCALC_STRING_BYTES} bytes"
+        ));
+    }
+    out.push_str(text);
+    Ok(())
+}
+
+fn bounded_push_char(out: &mut String, ch: char) -> Result<(), String> {
+    let mut buffer = [0u8; 4];
+    bounded_push(out, ch.encode_utf8(&mut buffer))
+}
+
+#[derive(Clone, Copy)]
+enum TextEncoding {
+    Url,
+    Html,
+    Xml,
+}
+
+fn text_encoding(value: Option<&Value>) -> Result<TextEncoding, String> {
+    let Some(value) = value else {
+        return Ok(TextEncoding::Url);
+    };
+    let raw = value.text()?.trim().to_ascii_lowercase();
+    match raw.as_str() {
+        "" | "url" => Ok(TextEncoding::Url),
+        "html" => Ok(TextEncoding::Html),
+        "xml" => Ok(TextEncoding::Xml),
+        other => Err(format!("unsupported FormCalc encoding {other:?}")),
+    }
+}
+
+const HTML_ENTITIES: &[(u32, &str)] = &[
+    (34, "quot"),
+    (38, "amp"),
+    (39, "apos"),
+    (60, "lt"),
+    (62, "gt"),
+    (160, "nbsp"),
+    (161, "iexcl"),
+    (162, "cent"),
+    (163, "pund"),
+    (164, "current"),
+    (165, "yen"),
+    (166, "brvbar"),
+    (167, "sect"),
+    (168, "uml"),
+    (169, "copy"),
+    (170, "ordf"),
+    (171, "laquo"),
+    (172, "not"),
+    (173, "shy"),
+    (174, "reg"),
+    (175, "macr"),
+    (176, "deg"),
+    (177, "plusmn"),
+    (178, "sup2"),
+    (179, "sup3"),
+    (180, "acute"),
+    (181, "micro"),
+    (182, "para"),
+    (183, "middot"),
+    (184, "cedil"),
+    (185, "sup1"),
+    (186, "ordm"),
+    (187, "raquo"),
+    (188, "frac14"),
+    (189, "frac12"),
+    (190, "frac34"),
+    (191, "iquest"),
+    (192, "Agrave"),
+    (193, "Aacute"),
+    (194, "Acirc"),
+    (195, "Atilde"),
+    (196, "Auml"),
+    (197, "Aring"),
+    (198, "AElig"),
+    (199, "Ccedil"),
+    (200, "Egrave"),
+    (201, "Eacute"),
+    (202, "Ecirc"),
+    (203, "Euml"),
+    (204, "lgrave"),
+    (205, "lacute"),
+    (206, "lcirc"),
+    (207, "luml"),
+    (208, "ETH"),
+    (209, "Ntilde"),
+    (210, "Ograve"),
+    (211, "Oacute"),
+    (212, "Ocirc"),
+    (213, "Otilde"),
+    (214, "Ouml"),
+    (215, "times"),
+    (216, "Oslash"),
+    (217, "Ugrave"),
+    (218, "Uacute"),
+    (219, "Ucirc"),
+    (220, "Uuml"),
+    (221, "Yacute"),
+    (222, "THORN"),
+    (223, "szlig"),
+    (224, "agrave"),
+    (225, "aacute"),
+    (226, "acirc"),
+    (227, "atilde"),
+    (228, "auml"),
+    (229, "aring"),
+    (230, "aelig"),
+    (231, "ccedil"),
+    (232, "egrave"),
+    (233, "eacute"),
+    (234, "ecirc"),
+    (235, "euml"),
+    (236, "igrave"),
+    (237, "iacute"),
+    (238, "icirc"),
+    (239, "iuml"),
+    (240, "eth"),
+    (241, "ntilde"),
+    (242, "ograve"),
+    (243, "oacute"),
+    (244, "ocirc"),
+    (245, "otilde"),
+    (246, "ouml"),
+    (247, "divide"),
+    (248, "oslash"),
+    (249, "ugrave"),
+    (250, "uacute"),
+    (251, "ucirc"),
+    (252, "uuml"),
+    (253, "yacute"),
+    (254, "thorn"),
+    (255, "yuml"),
+    (338, "OElig"),
+    (339, "oelig"),
+    (352, "Scaron"),
+    (353, "saron"),
+    (376, "Yuml"),
+    (402, "fnof"),
+    (710, "circ"),
+    (732, "tilde"),
+    (913, "Alpha"),
+    (914, "Beta"),
+    (915, "Gamma"),
+    (916, "Delta"),
+    (917, "Epsilon"),
+    (918, "Zeta"),
+    (919, "Eta"),
+    (920, "Theta"),
+    (921, "lota"),
+    (922, "Kappa"),
+    (923, "Lambda"),
+    (924, "Mu"),
+    (925, "Nu"),
+    (926, "Xi"),
+    (927, "Omicron"),
+    (928, "Pi"),
+    (929, "Rho"),
+    (931, "Sigma"),
+    (932, "Tau"),
+    (933, "Upsilon"),
+    (934, "Phi"),
+    (935, "Chi"),
+    (936, "Psi"),
+    (937, "Omega"),
+    (945, "alpha"),
+    (946, "beta"),
+    (947, "gamma"),
+    (948, "delta"),
+    (949, "epsilon"),
+    (950, "zeta"),
+    (951, "eta"),
+    (952, "theta"),
+    (953, "iota"),
+    (954, "kappa"),
+    (955, "lambda"),
+    (956, "mu"),
+    (957, "nu"),
+    (958, "xi"),
+    (959, "omicron"),
+    (960, "pi"),
+    (961, "rho"),
+    (962, "sigmaf"),
+    (963, "sigma"),
+    (964, "tau"),
+    (965, "upsilon"),
+    (966, "phi"),
+    (967, "chi"),
+    (968, "psi"),
+    (969, "omega"),
+    (977, "thetasym"),
+    (978, "upsih"),
+    (982, "piv"),
+    (8194, "ensp"),
+    (8195, "emsp"),
+    (8201, "thinsp"),
+    (8204, "zwnj"),
+    (8205, "zwj"),
+    (8206, "lrm"),
+    (8207, "rlm"),
+    (8211, "ndash"),
+    (8212, "mdash"),
+    (8216, "lsquo"),
+    (8217, "rsquo"),
+    (8218, "sbquo"),
+    (8220, "ldquo"),
+    (8221, "tdquo"),
+    (8222, "bdquo"),
+    (8224, "dagger"),
+    (8225, "Dagger"),
+    (8226, "bull"),
+    (8230, "hellip"),
+    (8240, "permil"),
+    (8242, "prime"),
+    (8249, "lsaquo"),
+    (8250, "rsaquo"),
+    (8254, "oline"),
+    (8260, "frasl"),
+    (8364, "euro"),
+    (8465, "image"),
+    (8472, "weierp"),
+    (8476, "real"),
+    (8482, "trade"),
+    (8501, "alefsym"),
+    (8592, "larr"),
+    (8593, "uarr"),
+    (8594, "rarr"),
+    (8595, "darr"),
+    (8596, "harr"),
+    (8629, "crarr"),
+    (8656, "lArr"),
+    (8657, "uArr"),
+    (8658, "rArr"),
+    (8659, "dArr"),
+    (8660, "hArr"),
+    (8704, "forall"),
+    (8706, "part"),
+    (8707, "exist"),
+    (8709, "empty"),
+    (8711, "nabla"),
+    (8712, "isin"),
+    (8713, "notin"),
+    (8715, "ni"),
+    (8719, "prod"),
+    (8721, "sum"),
+    (8722, "minus"),
+    (8727, "lowast"),
+    (8730, "radic"),
+    (8733, "prop"),
+    (8734, "infin"),
+    (8736, "ang"),
+    (8743, "and"),
+    (8744, "or"),
+    (8745, "cap"),
+    (8746, "cup"),
+    (8747, "int"),
+    (8756, "there4"),
+    (8764, "sim"),
+    (8773, "cong"),
+    (8776, "asymp"),
+    (8800, "ne"),
+    (8801, "equiv"),
+    (8804, "le"),
+    (8805, "ge"),
+    (8834, "sub"),
+    (8835, "sup"),
+    (8836, "nsub"),
+    (8838, "sube"),
+    (8839, "supe"),
+    (8853, "oplus"),
+    (8855, "otimes"),
+    (8869, "perp"),
+    (8901, "sdot"),
+    (8968, "lceil"),
+    (8969, "rceil"),
+    (8970, "lfloor"),
+    (8971, "rfloor"),
+    (9001, "lang"),
+    (9002, "rang"),
+    (9674, "loz"),
+    (9824, "spades"),
+    (9827, "clubs"),
+    (9829, "hearts"),
+    (9830, "diams"),
+];
+
+fn html_entity_name(code: u32) -> Option<&'static str> {
+    HTML_ENTITIES
+        .binary_search_by_key(&code, |&(entity_code, _)| entity_code)
+        .ok()
+        .map(|index| HTML_ENTITIES[index].1)
+}
+
+fn html_entity_code(name: &str) -> Option<u32> {
+    HTML_ENTITIES
+        .iter()
+        .find(|&&(_, entity_name)| entity_name == name)
+        .map(|&(code, _)| code)
+}
+
+fn encode_url(source: &str) -> Result<String, String> {
+    const UNSAFE: &[char] = &[
+        ' ', '<', '>', '"', '#', '%', '{', '}', '|', '\\', '^', '~', '[', ']', '`',
+    ];
+    const RESERVED: &[char] = &[';', '/', '?', ':', '@', '=', '&'];
+    let mut out = String::new();
+    for ch in source.chars() {
+        let code = ch as u32;
+        let needs_escape = code <= 0x1f
+            || (0x7f..=0xff).contains(&code)
+            || UNSAFE.contains(&ch)
+            || RESERVED.contains(&ch);
+        if needs_escape && code <= 0xff {
+            bounded_push(&mut out, &format!("%{code:02x}"))?;
+        } else if !needs_escape && (0x20..=0x7e).contains(&code) {
+            bounded_push_char(&mut out, ch)?;
+        } else {
+            let mut units = [0u16; 2];
+            for unit in ch.encode_utf16(&mut units) {
+                for byte in unit.to_be_bytes() {
+                    bounded_push(&mut out, &format!("%{byte:02x}"))?;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn encode_html(source: &str) -> Result<String, String> {
+    let mut out = String::new();
+    for ch in source.chars() {
+        let code = ch as u32;
+        if let Some(name) = html_entity_name(code) {
+            bounded_push(&mut out, &format!("&{name};"))?;
+        } else if (0x20..=0x7e).contains(&code) {
+            bounded_push_char(&mut out, ch)?;
+        } else if code < 0x100 {
+            bounded_push(&mut out, &format!("&#x{code:02x};"))?;
+        } else if code < 0x1_0000 {
+            bounded_push(&mut out, &format!("&#x{code:04x};"))?;
+        }
+    }
+    Ok(out)
+}
+
+fn encode_xml(source: &str) -> Result<String, String> {
+    let mut out = String::new();
+    for ch in source.chars() {
+        match ch {
+            '"' => bounded_push(&mut out, "&quot;")?,
+            '&' => bounded_push(&mut out, "&amp;")?,
+            '\'' => bounded_push(&mut out, "&apos;")?,
+            '<' => bounded_push(&mut out, "&lt;")?,
+            '>' => bounded_push(&mut out, "&gt;")?,
+            _ => {
+                let code = ch as u32;
+                if (0x20..=0x7e).contains(&code) {
+                    bounded_push_char(&mut out, ch)?;
+                } else if code < 0x100 {
+                    bounded_push(&mut out, &format!("&#x{code:02x};"))?;
+                } else if code < 0x1_0000 {
+                    bounded_push(&mut out, &format!("&#x{code:04x};"))?;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn decode_url(source: &str) -> Result<String, String> {
+    let chars: Vec<char> = source.chars().collect();
+    let mut out = String::new();
+    let mut index = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch != '%' {
+            bounded_push_char(&mut out, ch)?;
+            index += 1;
+            continue;
+        }
+        if index + 2 >= chars.len() {
+            return Ok(String::new());
+        }
+        let Some(high) = chars[index + 1].to_digit(16) else {
+            return Ok(String::new());
+        };
+        let Some(low) = chars[index + 2].to_digit(16) else {
+            return Ok(String::new());
+        };
+        let Some(decoded) = char::from_u32(high * 16 + low) else {
+            return Ok(String::new());
+        };
+        bounded_push_char(&mut out, decoded)?;
+        index += 3;
+    }
+    Ok(out)
+}
+
+fn decode_markup(source: &str, html: bool) -> Result<String, String> {
+    let chars: Vec<char> = source.chars().collect();
+    let mut out = String::new();
+    let mut index = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch != '&' {
+            bounded_push_char(&mut out, ch)?;
+            index += 1;
+            continue;
+        }
+        index += 1;
+        if index >= chars.len() {
+            break;
+        }
+        if chars[index] == '#' {
+            index += 1;
+            if index >= chars.len() {
+                break;
+            }
+            let hex = if chars[index] == 'x' || chars[index] == 'X' {
+                index += 1;
+                if index >= chars.len() {
+                    break;
+                }
+                true
+            } else if chars[index].is_ascii_digit() {
+                false
+            } else {
+                return Ok(String::new());
+            };
+            let radix = if hex { 16 } else { 10 };
+            let mut code = 0u32;
+            let mut digits = 0usize;
+            while index < chars.len() && chars[index] != ';' {
+                let Some(digit) = chars[index].to_digit(radix) else {
+                    return Ok(String::new());
+                };
+                code = code.saturating_mul(radix).saturating_add(digit);
+                digits += 1;
+                index += 1;
+            }
+            if index < chars.len() && chars[index] == ';' {
+                index += 1;
+            }
+            if digits > 0 {
+                if let Some(decoded) = char::from_u32(code) {
+                    bounded_push_char(&mut out, decoded)?;
+                }
+            }
+            continue;
+        }
+        let mut name = String::new();
+        let mut name_count = 0usize;
+        while index < chars.len() && chars[index] != ';' {
+            if name_count < 8 {
+                name.push(chars[index]);
+                name_count += 1;
+            }
+            index += 1;
+        }
+        if index < chars.len() && chars[index] == ';' {
+            index += 1;
+        }
+        let decoded = if html {
+            html_entity_code(&name).and_then(char::from_u32)
+        } else {
+            match name.as_str() {
+                "quot" => Some('"'),
+                "amp" => Some('&'),
+                "apos" => Some('\''),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                _ => None,
+            }
+        };
+        if let Some(decoded) = decoded {
+            bounded_push_char(&mut out, decoded)?;
+        }
+    }
+    Ok(out)
+}
+
+fn unit_type(raw: &str) -> Result<Value, String> {
+    if raw.is_empty() {
+        return Ok(Value::Text(String::new()));
+    }
+    #[derive(Clone, Copy, PartialEq)]
+    enum State {
+        Start,
+        Invalid,
+        HaveDigit,
+        HaveDigitWhite,
+        IsCm,
+        IsMm,
+        IsPt,
+        IsMp,
+        IsIn,
+    }
+    let is_number = |ch: char| ch.is_ascii_digit() || ch == '-' || ch == '.';
+    let lower = raw.to_ascii_lowercase();
+    let chars: Vec<char> = lower.chars().collect();
+    let len = chars.len();
+    let mut index = 0usize;
+    while index < len && chars[index].is_whitespace() {
+        index += 1;
+    }
+    let mut state = State::Start;
+    while index < len {
+        let ch = chars[index];
+        if ch.is_whitespace() {
+            if state != State::HaveDigit && state != State::HaveDigitWhite {
+                state = State::IsIn;
+                break;
+            }
+            state = State::HaveDigitWhite;
+        } else if is_number(ch) {
+            if state == State::HaveDigitWhite {
+                state = State::IsIn;
+                break;
+            }
+            state = State::HaveDigit;
+        } else if (ch == 'c' || ch == 'p') && index + 1 < len {
+            let next = chars[index + 1];
+            if matches!(
+                state,
+                State::Start | State::HaveDigit | State::HaveDigitWhite
+            ) && !is_number(next)
+            {
+                state = if ch == 'c' { State::IsCm } else { State::IsPt };
+                break;
+            }
+            state = State::Invalid;
+        } else if ch == 'm' && index + 1 < len {
+            let next = chars[index + 1];
+            if matches!(
+                state,
+                State::Start | State::HaveDigit | State::HaveDigitWhite
+            ) && !is_number(next)
+            {
+                state = State::IsMm;
+                if next == 'p'
+                    || (index + 5 < len
+                        && chars[index + 1] == 'i'
+                        && chars[index + 2] == 'l'
+                        && chars[index + 3] == 'l'
+                        && chars[index + 4] == 'i'
+                        && chars[index + 5] == 'p')
+                {
+                    state = State::IsMp;
+                }
+                break;
+            }
+            state = State::Invalid;
+        } else {
+            state = State::Invalid;
+        }
+        index += 1;
+    }
+    let unit = match state {
+        State::IsCm => "cm",
+        State::IsMm => "mm",
+        State::IsPt => "pt",
+        State::IsMp => "mp",
+        _ => "in",
+    };
+    Ok(Value::Text(unit.to_string()))
+}
+
+fn unit_value(source: &str, target: Option<&str>) -> Result<Value, String> {
+    let chars: Vec<char> = source.chars().collect();
+    let len = chars.len();
+    let is_number = |ch: char| ch.is_ascii_digit() || ch == '-' || ch == '.';
+    let mut index = 0usize;
+    while index < len && chars[index].is_whitespace() {
+        index += 1;
+    }
+    let number_start = index;
+    while index < len && is_number(chars[index]) {
+        index += 1;
+    }
+    let number: f64 = chars[number_start..index]
+        .iter()
+        .collect::<String>()
+        .parse()
+        .ok()
+        .filter(|value: &f64| value.is_finite())
+        .unwrap_or(0.0);
+    while index < len && chars[index].is_whitespace() {
+        index += 1;
+    }
+    let unit_start = index;
+    while index < len && !chars[index].is_whitespace() {
+        index += 1;
+    }
+    let first_unit = chars[unit_start..index]
+        .iter()
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let unit = if let Some(target) = target {
+        let target_chars: Vec<char> = target.chars().collect();
+        let mut position = 0usize;
+        while position < target_chars.len() && target_chars[position].is_whitespace() {
+            position += 1;
+        }
+        while position < target_chars.len()
+            && (target_chars[position].is_ascii_digit() || target_chars[position] == '.')
+        {
+            position += 1;
+        }
+        while position < target_chars.len() && target_chars[position].is_whitespace() {
+            position += 1;
+        }
+        let start = position;
+        while position < target_chars.len() && !target_chars[position].is_whitespace() {
+            position += 1;
+        }
+        target_chars[start..position]
+            .iter()
+            .collect::<String>()
+            .to_ascii_lowercase()
+    } else {
+        first_unit.clone()
+    };
+    let per_inch = |unit: &str| -> f64 {
+        match unit {
+            "in" | "inch" | "inches" => 1.0,
+            "mm" | "millimeter" | "millimeters" => 25.4,
+            "cm" | "centimeter" | "centimeters" => 2.54,
+            "pt" | "point" | "points" => 72.0,
+            "mp" | "millipoint" | "millipoints" => 72_000.0,
+            "pc" | "pica" | "picas" => 6.0,
+            _ => 1.0,
+        }
+    };
+    let result = number / per_inch(&first_unit) * per_inch(&unit);
+    if !result.is_finite() {
+        return Err("UnitValue: non-finite result".to_string());
+    }
+    Ok(Value::Number(result))
+}
+
+fn uuid_value(
+    separator: bool,
+    clock: XfaFormCalcClock,
+    counter: &mut u64,
+) -> Result<Value, String> {
+    *counter = counter.wrapping_add(1);
+    let mut state = (clock.date_serial as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (clock.time_millis as u64).rotate_left(17)
+        ^ counter.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        ^ 0x94D0_49BB_1331_11EB;
+    if state == 0 {
+        state = 0x9E37_79B9_7F4A_7C15;
+    }
+    let mut data = [0u8; 16];
+    for byte in &mut data {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        let value = state.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        *byte = (value >> 56) as u8;
+    }
+    data[6] = (data[6] & 0x0f) | 0x40;
+    data[8] = (data[8] & 0x3f) | 0x80;
+    let mut out = String::new();
+    for (index, byte) in data.iter().enumerate() {
+        if separator && matches!(index, 4 | 6 | 8 | 10) {
+            out.push('-');
+        }
+        out.push_str(&format!("{byte:02X}"));
+    }
+    Ok(Value::Text(check_len(out)?))
+}
+
+fn parse_formatted(pattern: &str, value: &str) -> Result<Value, String> {
+    for (prefix, kind) in [
+        ("datetime{", "datetime"),
+        ("date{", "date"),
+        ("time{", "time"),
+        ("num{", "num"),
+        ("text{", "text"),
+    ] {
+        if pattern.starts_with(prefix) && pattern.ends_with('}') {
+            let inner = &pattern[prefix.len()..pattern.len() - 1];
+            return match kind {
+                "text" => Ok(Value::Text(check_string(value.to_string())?)),
+                "num" => parse_numeric_result(value),
+                "date" => parse_date_result(inner, value),
+                "time" => parse_time_result(inner, value),
+                "datetime" => parse_datetime_result(inner, value),
+                _ => unreachable!(),
+            };
+        }
+    }
+    if pattern.is_empty() {
+        return match parse_numeric_value(value) {
+            Some(number) => numeric_value(number),
+            None => Ok(Value::Text(check_string(value.to_string())?)),
+        };
+    }
+    let time_like = pattern
+        .chars()
+        .any(|ch| matches!(ch, 'H' | 'h' | 'K' | 'k'))
+        && !pattern.contains('9')
+        && !pattern.contains('$');
+    if time_like {
+        return parse_time_result(pattern, value);
+    }
+    let date_like = pattern
+        .chars()
+        .any(|ch| matches!(ch, 'Y' | 'D') || (ch == 'M' && pattern.matches('M').count() > 1))
+        && !pattern.contains('9')
+        && !pattern.contains('$');
+    if date_like {
+        return parse_date_result(pattern, value);
+    }
+    parse_numeric_result(value)
+}
+
+fn parse_date_result(pattern: &str, value: &str) -> Result<Value, String> {
+    let serial = date_to_serial(value, Some(pattern));
+    if serial < 1 || serial > max_date_serial() {
+        return Ok(Value::Text(String::new()));
+    }
+    let (year, month, day) = serial_to_date(serial);
+    Ok(Value::Text(format!("{year:04}-{month:02}-{day:02}")))
+}
+
+fn parse_time_result(pattern: &str, value: &str) -> Result<Value, String> {
+    let Some(millis) = time_to_millis(value, Some(pattern)) else {
+        return Ok(Value::Text(String::new()));
+    };
+    Ok(Value::Text(format_time("HH:MM:SS", millis)?))
+}
+
+fn parse_datetime_result(pattern: &str, value: &str) -> Result<Value, String> {
+    let Some((date_pattern, time_pattern)) = pattern.split_once('T') else {
+        return Ok(Value::Text(String::new()));
+    };
+    if date_pattern.is_empty() || time_pattern.is_empty() {
+        return Ok(Value::Text(String::new()));
+    }
+    let Some((date_value, time_value)) = value.split_once('T') else {
+        return Ok(Value::Text(String::new()));
+    };
+    let serial = date_to_serial(date_value, Some(date_pattern));
+    let Some(millis) = time_to_millis(time_value, Some(time_pattern)) else {
+        return Ok(Value::Text(String::new()));
+    };
+    if serial < 1 || serial > max_date_serial() {
+        return Ok(Value::Text(String::new()));
+    }
+    let (year, month, day) = serial_to_date(serial);
+    Ok(Value::Text(format!(
+        "{year:04}-{month:02}-{day:02}T{}",
+        format_time("HH:MM:SS", millis)?
+    )))
+}
+
+fn parse_numeric_result(value: &str) -> Result<Value, String> {
+    match parse_numeric_value(value) {
+        Some(number) => numeric_value(number),
+        None => Ok(Value::Text(String::new())),
+    }
+}
+
+fn parse_numeric_value(value: &str) -> Option<f64> {
+    let chars: Vec<char> = value.trim().chars().collect();
+    let mut index = 0usize;
+    let mut negative = false;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch.is_ascii_digit() || ch == '.' {
+            break;
+        }
+        if ch == '-' {
+            negative = true;
+        }
+        index += 1;
+    }
+    if index >= chars.len() {
+        return None;
+    }
+    let mut cleaned = String::new();
+    if negative {
+        cleaned.push('-');
+    }
+    let mut seen_digit = false;
+    let mut seen_dot = false;
+    let mut seen_exponent = false;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch.is_ascii_digit() {
+            seen_digit = true;
+            cleaned.push(ch);
+        } else if ch == ',' {
+        } else if ch == '.' && !seen_dot && !seen_exponent {
+            seen_dot = true;
+            cleaned.push('.');
+        } else if (ch == '-' || ch == '+')
+            && seen_exponent
+            && matches!(cleaned.chars().last(), Some('e') | Some('E'))
+        {
+            cleaned.push(ch);
+        } else if (ch == 'e' || ch == 'E') && seen_digit && !seen_exponent {
+            seen_exponent = true;
+            cleaned.push('e');
+            if index + 1 < chars.len() && matches!(chars[index + 1], '+' | '-') {
+                index += 1;
+                cleaned.push(chars[index]);
+            }
+        } else {
+            break;
+        }
+        index += 1;
+    }
+    if !seen_digit {
+        return None;
+    }
+    let number: f64 = cleaned.parse().ok()?;
+    number.is_finite().then_some(number)
 }
 
 fn numeric_value(value: f64) -> Result<Value, String> {

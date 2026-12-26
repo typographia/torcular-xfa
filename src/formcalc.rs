@@ -11,6 +11,9 @@ pub(crate) const MAX_XFA_FORMCALC_DEPTH: usize = 32;
 pub(crate) const MAX_XFA_FORMCALC_STRING_BYTES: usize = 256 * 1024;
 pub(crate) const MAX_XFA_FORMCALC_HOST_CALLS: usize = 8;
 pub(crate) const MAX_XFA_FORMCALC_HOST_ARGS_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_XFA_FORMCALC_EVAL_DEPTH: usize = 8;
+pub(crate) const MAX_XFA_FORMCALC_LOOP_ITERATIONS: usize = 1024;
+pub(crate) const MAX_XFA_FORMCALC_LOCALS: usize = 256;
 
 #[derive(Clone, Debug)]
 pub(crate) struct FormCalcOutcome {
@@ -131,14 +134,22 @@ pub(crate) fn format_number(value: f64) -> String {
     if value.fract() == 0.0 && value.abs() < 1e15 {
         return format!("{}", value as i64);
     }
-    let mut text = format!("{value:.10}");
-    while text.ends_with('0') {
-        text.pop();
+    let integer_digits = format!("{:.0}", value.abs().trunc()).len();
+    let decimals = 15usize.saturating_sub(integer_digits).min(12);
+    let mut text = format!("{value:.decimals$}");
+    if text.contains('.') {
+        while text.ends_with('0') {
+            text.pop();
+        }
+        if text.ends_with('.') {
+            text.pop();
+        }
     }
-    if text.ends_with('.') {
-        text.pop();
+    if text == "-0" {
+        "0".to_string()
+    } else {
+        text
     }
-    text
 }
 
 pub(crate) fn check_string(value: String) -> Result<String, String> {
@@ -150,16 +161,17 @@ pub(crate) fn check_string(value: String) -> Result<String, String> {
     Ok(value)
 }
 
-fn tokenize(source: &str) -> Result<Vec<Token>, String> {
+fn tokenize(source: &str, tokens_used: &mut usize) -> Result<Vec<Token>, String> {
     let chars: Vec<char> = source.chars().collect();
     let mut index = 0usize;
     let mut tokens = Vec::new();
-    let push = |tokens: &mut Vec<Token>, token: Token| -> Result<(), String> {
-        if tokens.len() >= MAX_XFA_FORMCALC_TOKENS {
+    let mut push = |tokens: &mut Vec<Token>, token: Token| -> Result<(), String> {
+        if *tokens_used >= MAX_XFA_FORMCALC_TOKENS {
             return Err(format!(
                 "script exceeds {MAX_XFA_FORMCALC_TOKENS} FormCalc tokens"
             ));
         }
+        *tokens_used += 1;
         tokens.push(token);
         Ok(())
     };
@@ -323,6 +335,10 @@ struct Context<'a, 'h> {
     clock: crate::XfaFormCalcClock,
     host_call: &'h mut dyn FnMut(&str, &[String]) -> Result<String, String>,
     host_calls: usize,
+    steps: usize,
+    tokens_used: usize,
+    eval_depth: usize,
+    uuid_counter: u64,
 }
 
 impl Context<'_, '_> {
@@ -430,6 +446,7 @@ impl Context<'_, '_> {
             clock: self.clock,
             call: &mut *self.host_call,
             calls: &mut self.host_calls,
+            uuid_counter: &mut self.uuid_counter,
         }
     }
 }
@@ -445,12 +462,19 @@ fn sort_path_key(path: &str) -> Vec<(String, usize)> {
         .unwrap_or_else(|_| vec![(path.to_string(), usize::MAX)])
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Flow {
+    Break,
+    Continue,
+}
+
 struct Interpreter<'a, 'b, 'h> {
     tokens: Vec<Token>,
     pos: usize,
     ctx: &'a mut Context<'b, 'h>,
-    steps: usize,
     depth: usize,
+    locals: BTreeMap<String, Value>,
+    flow: Option<Flow>,
 }
 
 impl Interpreter<'_, '_, '_> {
@@ -526,8 +550,8 @@ impl Interpreter<'_, '_, '_> {
     }
 
     fn step(&mut self) -> Result<(), String> {
-        self.steps += 1;
-        if self.steps > MAX_XFA_FORMCALC_STEPS {
+        self.ctx.steps += 1;
+        if self.ctx.steps > MAX_XFA_FORMCALC_STEPS {
             return Err(format!(
                 "script exceeds {MAX_XFA_FORMCALC_STEPS} FormCalc steps"
             ));
@@ -554,23 +578,45 @@ impl Interpreter<'_, '_, '_> {
         self.skip_separators();
         while self.peek().is_some() {
             self.step()?;
-            if self.looks_like_if_statement() {
-                let value = self.parse_if()?;
-                if value.is_some() {
-                    last = value;
-                }
-            } else if self.looks_like_reset_call() {
-                self.consume_reset_call()?;
-            } else if self.looks_like_assignment() {
-                let value = self.parse_assignment()?;
+            if let Some(value) = self.parse_statement()? {
                 last = Some(value);
-            } else {
-                let value = self.expression()?;
-                last = Some(value);
+            }
+            if self.flow.is_some() {
+                break;
             }
             self.skip_separators();
         }
+        if self.flow.is_some() {
+            return Err("break or continue outside a loop".to_string());
+        }
         Ok(last)
+    }
+
+    fn parse_statement(&mut self) -> Result<Option<Value>, String> {
+        if self.looks_like_if_statement() {
+            self.parse_if()
+        } else if self.peek_keyword("while") {
+            self.parse_while()
+        } else if self.peek_keyword("for") {
+            self.parse_for()
+        } else if self.peek_keyword("var") {
+            self.parse_var()
+        } else if self.peek_keyword("break") {
+            self.bump();
+            self.flow = Some(Flow::Break);
+            Ok(None)
+        } else if self.peek_keyword("continue") {
+            self.bump();
+            self.flow = Some(Flow::Continue);
+            Ok(None)
+        } else if self.looks_like_reset_call() {
+            self.consume_reset_call()?;
+            Ok(None)
+        } else if self.looks_like_assignment() {
+            Ok(Some(self.parse_assignment()?))
+        } else {
+            Ok(Some(self.expression()?))
+        }
     }
 
     fn looks_like_reset_call(&self) -> bool {
@@ -625,7 +671,25 @@ impl Interpreter<'_, '_, '_> {
         };
         if matches!(
             first.to_ascii_lowercase().as_str(),
-            "if" | "then" | "else" | "endif" | "and" | "or" | "not" | "true" | "false" | "null"
+            "if" | "then"
+                | "else"
+                | "elseif"
+                | "endif"
+                | "and"
+                | "or"
+                | "not"
+                | "true"
+                | "false"
+                | "null"
+                | "while"
+                | "for"
+                | "var"
+                | "do"
+                | "upto"
+                | "downto"
+                | "step"
+                | "endwhile"
+                | "endfor"
         ) {
             return false;
         }
@@ -789,6 +853,12 @@ impl Interpreter<'_, '_, '_> {
         };
         self.bump_symbol("=")?;
         let value = self.expression()?;
+        if !is_resolve_call && !raw.contains('.') && !raw.contains('[') {
+            if self.locals.contains_key(&raw) {
+                self.locals.insert(raw, value.clone());
+                return Ok(value);
+            }
+        }
         self.ctx.write_reference(&raw, value)
     }
 
@@ -799,56 +869,99 @@ impl Interpreter<'_, '_, '_> {
                 return Err("expected if".to_string());
             }
             let condition = self.expression()?;
+            self.skip_newlines();
             if !self.bump_keyword("then") {
                 return Err("expected then".to_string());
             }
-            let selected = condition.truthy();
-            let then_value = if selected {
-                self.parse_block(&["else", "endif"])?
-            } else {
-                self.skip_block(&["else", "endif"])?;
-                None
-            };
-            let else_value = if selected {
-                if self.bump_keyword("else") {
+            let mut selected = condition.truthy();
+            let mut value = None;
+            if selected {
+                value = self.parse_block(&["elseif", "else", "endif"])?;
+                if self.flow.is_some() {
                     self.skip_block(&["endif"])?;
+                    if !self.bump_keyword("endif") {
+                        return Err("expected endif".to_string());
+                    }
+                    return Ok(value);
                 }
-                None
-            } else if self.bump_keyword("else") {
-                self.parse_block(&["endif"])?
             } else {
-                None
-            };
+                self.skip_block(&["elseif", "else", "endif"])?;
+            }
+            while self.bump_keyword("elseif") {
+                let condition = self.expression()?;
+                self.skip_newlines();
+                if !self.bump_keyword("then") {
+                    return Err("expected then".to_string());
+                }
+                if selected {
+                    self.skip_block(&["elseif", "else", "endif"])?;
+                    continue;
+                }
+                if condition.truthy() {
+                    selected = true;
+                    value = self.parse_block(&["elseif", "else", "endif"])?;
+                    if self.flow.is_some() {
+                        self.skip_block(&["endif"])?;
+                        if !self.bump_keyword("endif") {
+                            return Err("expected endif".to_string());
+                        }
+                        return Ok(value);
+                    }
+                } else {
+                    self.skip_block(&["elseif", "else", "endif"])?;
+                }
+            }
+            if self.bump_keyword("else") {
+                if selected {
+                    self.skip_block(&["endif"])?;
+                } else {
+                    value = self.parse_block(&["endif"])?;
+                    if self.flow.is_some() {
+                        self.skip_block(&["endif"])?;
+                    }
+                }
+            }
             if !self.bump_keyword("endif") {
                 return Err("expected endif".to_string());
             }
-            Ok(if selected { then_value } else { else_value })
+            Ok(value)
         })();
         self.leave();
         result
     }
 
     fn skip_block(&mut self, stops: &[&str]) -> Result<(), String> {
-        let mut nested_if = 0usize;
+        let mut blocks: Vec<&'static str> = Vec::new();
         self.skip_separators();
         while self.peek().is_some() {
-            if nested_if == 0 && stops.iter().any(|keyword| self.peek_keyword(keyword)) {
+            if blocks.is_empty() && stops.iter().any(|keyword| self.peek_keyword(keyword)) {
                 break;
             }
             if self.looks_like_if_statement() {
-                nested_if += 1;
+                blocks.push("endif");
                 self.step()?;
                 self.bump();
                 continue;
             }
-            if self.peek_keyword("endif") {
-                if nested_if == 0 {
-                    break;
-                }
-                nested_if -= 1;
+            if self.peek_keyword("while") {
+                blocks.push("endwhile");
                 self.step()?;
                 self.bump();
                 continue;
+            }
+            if self.peek_keyword("for") {
+                blocks.push("endfor");
+                self.step()?;
+                self.bump();
+                continue;
+            }
+            if let Some(end) = blocks.last().copied() {
+                if self.peek_keyword(end) {
+                    blocks.pop();
+                    self.step()?;
+                    self.bump();
+                    continue;
+                }
             }
             self.step()?;
             self.bump();
@@ -861,23 +974,250 @@ impl Interpreter<'_, '_, '_> {
         self.skip_separators();
         while self.peek().is_some() && !stops.iter().any(|keyword| self.peek_keyword(keyword)) {
             self.step()?;
-            if self.looks_like_if_statement() {
-                let value = self.parse_if()?;
-                if value.is_some() {
-                    last = value;
-                }
-            } else if self.looks_like_reset_call() {
-                self.consume_reset_call()?;
-            } else if self.looks_like_assignment() {
-                let value = self.parse_assignment()?;
+            if let Some(value) = self.parse_statement()? {
                 last = Some(value);
-            } else {
-                let value = self.expression()?;
-                last = Some(value);
+            }
+            if self.flow.is_some() {
+                break;
             }
             self.skip_separators();
         }
         Ok(last)
+    }
+
+    fn parse_var(&mut self) -> Result<Option<Value>, String> {
+        if !self.bump_keyword("var") {
+            return Err("expected var".to_string());
+        }
+        let Some(Token::Ident(name)) = self.bump() else {
+            return Err("expected variable name after var".to_string());
+        };
+        let value = if self.peek_symbol("=") {
+            self.bump();
+            self.expression()?
+        } else {
+            Value::Null
+        };
+        self.declare_local(&name, value.clone())?;
+        Ok(Some(value))
+    }
+
+    fn declare_local(&mut self, name: &str, value: Value) -> Result<(), String> {
+        if !self.locals.contains_key(name) && self.locals.len() >= MAX_XFA_FORMCALC_LOCALS {
+            return Err(format!(
+                "script exceeds {MAX_XFA_FORMCALC_LOCALS} FormCalc local variables"
+            ));
+        }
+        self.locals.insert(name.to_string(), value);
+        Ok(())
+    }
+
+    fn local_number(&self, name: &str) -> Result<f64, String> {
+        let Some(value) = self.locals.get(name) else {
+            return Err(format!("unknown FormCalc local {name:?}"));
+        };
+        let number = value.number()?;
+        if !number.is_finite() {
+            return Err("non-finite loop value".to_string());
+        }
+        Ok(number)
+    }
+
+    fn skip_newlines(&mut self) {
+        while matches!(self.peek(), Some(Token::Newline)) {
+            self.pos += 1;
+        }
+    }
+
+    fn for_loop(
+        &mut self,
+        name: String,
+        start: f64,
+        limit: f64,
+        step: f64,
+        upto: bool,
+        body_start: usize,
+    ) -> Result<Option<Value>, String> {
+        self.declare_local(&name, Value::Number(start))?;
+        let mut last = None;
+        let mut iterations = 0usize;
+        loop {
+            let current = self.local_number(&name)?;
+            let condition = if upto {
+                current <= limit
+            } else {
+                current >= limit
+            };
+            if !condition {
+                if !self.peek_keyword("endfor") {
+                    self.pos = body_start;
+                    self.skip_block(&["endfor"])?;
+                }
+                break;
+            }
+            if iterations >= MAX_XFA_FORMCALC_LOOP_ITERATIONS {
+                return Err(format!(
+                    "loop exceeds {MAX_XFA_FORMCALC_LOOP_ITERATIONS} FormCalc iterations"
+                ));
+            }
+            iterations += 1;
+            self.step()?;
+            self.pos = body_start;
+            if let Some(value) = self.parse_block(&["endfor"])? {
+                last = Some(value);
+            }
+            if let Some(flow) = self.flow.take() {
+                if !self.peek_keyword("endfor") {
+                    self.skip_block(&["endfor"])?;
+                }
+                if flow == Flow::Break {
+                    break;
+                }
+            }
+            let current = self.local_number(&name)?;
+            let next = if upto { current + step } else { current - step };
+            if !next.is_finite() {
+                return Err("for loop counter is out of range".to_string());
+            }
+            self.declare_local(&name, Value::Number(next))?;
+        }
+        if !self.bump_keyword("endfor") {
+            return Err("expected endfor".to_string());
+        }
+        Ok(last)
+    }
+
+    fn parse_for(&mut self) -> Result<Option<Value>, String> {
+        self.enter()?;
+        let result = (|| {
+            if !self.bump_keyword("for") {
+                return Err("expected for".to_string());
+            }
+            let Some(Token::Ident(name)) = self.bump() else {
+                return Err("expected loop variable after for".to_string());
+            };
+            self.bump_symbol("=")?;
+            let start_value = self.expression()?;
+            self.skip_newlines();
+            let upto = if self.bump_keyword("upto") {
+                true
+            } else if self.bump_keyword("downto") {
+                false
+            } else {
+                return Err("expected upto or downto".to_string());
+            };
+            let limit_value = self.expression()?;
+            self.skip_newlines();
+            let step_value = if self.bump_keyword("step") {
+                let value = self.expression()?;
+                self.skip_newlines();
+                value
+            } else {
+                Value::Number(1.0)
+            };
+            if !self.bump_keyword("do") {
+                return Err("expected do in for loop".to_string());
+            }
+            let start = start_value.number()?;
+            let limit = limit_value.number()?;
+            let step = step_value.number()?.abs();
+            if !start.is_finite() || !limit.is_finite() || !step.is_finite() || step <= 0.0 {
+                return Err("for loop bounds must be finite and step positive".to_string());
+            }
+            let body_start = self.pos;
+            self.for_loop(name, start, limit, step, upto, body_start)
+        })();
+        self.leave();
+        result
+    }
+
+    fn find_while_body_start(&self, header_start: usize) -> Result<usize, String> {
+        if !matches!(self.tokens.get(header_start), Some(Token::Symbol(symbol)) if symbol == "(") {
+            return Err("expected '(' after while".to_string());
+        }
+        let mut depth = 1usize;
+        let mut index = header_start + 1;
+        while let Some(token) = self.tokens.get(index) {
+            match token {
+                Token::Symbol(symbol) if symbol == "(" => depth += 1,
+                Token::Symbol(symbol) if symbol == ")" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        index += 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            index += 1;
+        }
+        if depth != 0 {
+            return Err("unterminated while condition".to_string());
+        }
+        while matches!(self.tokens.get(index), Some(Token::Newline)) {
+            index += 1;
+        }
+        match self.tokens.get(index) {
+            Some(Token::Ident(name)) if name.eq_ignore_ascii_case("do") => Ok(index + 1),
+            _ => Err("expected do after while condition".to_string()),
+        }
+    }
+
+    fn parse_while(&mut self) -> Result<Option<Value>, String> {
+        self.enter()?;
+        let result = (|| {
+            if !self.bump_keyword("while") {
+                return Err("expected while".to_string());
+            }
+            self.skip_newlines();
+            let header_start = self.pos;
+            let body_start = self.find_while_body_start(header_start)?;
+            let mut last = None;
+            let mut iterations = 0usize;
+            loop {
+                self.pos = header_start;
+                self.bump_symbol("(")?;
+                let condition = self.expression()?;
+                self.skip_expression_newlines();
+                self.bump_symbol(")")?;
+                self.skip_newlines();
+                if !self.bump_keyword("do") {
+                    return Err("expected do after while condition".to_string());
+                }
+                if !condition.truthy() {
+                    if !self.peek_keyword("endwhile") {
+                        self.pos = body_start;
+                        self.skip_block(&["endwhile"])?;
+                    }
+                    break;
+                }
+                if iterations >= MAX_XFA_FORMCALC_LOOP_ITERATIONS {
+                    return Err(format!(
+                        "loop exceeds {MAX_XFA_FORMCALC_LOOP_ITERATIONS} FormCalc iterations"
+                    ));
+                }
+                iterations += 1;
+                self.step()?;
+                self.pos = body_start;
+                if let Some(value) = self.parse_block(&["endwhile"])? {
+                    last = Some(value);
+                }
+                if let Some(flow) = self.flow.take() {
+                    if !self.peek_keyword("endwhile") {
+                        self.skip_block(&["endwhile"])?;
+                    }
+                    if flow == Flow::Break {
+                        break;
+                    }
+                }
+            }
+            if !self.bump_keyword("endwhile") {
+                return Err("expected endwhile".to_string());
+            }
+            Ok(last)
+        })();
+        self.leave();
+        result
     }
 
     fn expression(&mut self) -> Result<Value, String> {
@@ -1106,10 +1446,62 @@ impl Interpreter<'_, '_, '_> {
                 ));
             }
             let args = self.parse_args_until_close()?;
+            if lower == "eval" {
+                let value = self.eval_builtin(args)?;
+                return Ok(value);
+            }
             let mut host = self.ctx.builtin_host();
             formcalc_builtins::call(name, args, &mut host)
         })();
         self.leave();
+        result
+    }
+
+    fn eval_builtin(&mut self, args: Vec<Value>) -> Result<Value, String> {
+        if args.len() != 1 {
+            return Err(format!("Eval expects 1..=1 arguments, got {}", args.len()));
+        }
+        if matches!(args[0], Value::Null) {
+            return Ok(Value::Null);
+        }
+        let source = args[0].text()?;
+        if source.len() > MAX_XFA_FORMCALC_STRING_BYTES {
+            return Err(format!(
+                "string value exceeds {MAX_XFA_FORMCALC_STRING_BYTES} bytes"
+            ));
+        }
+        if source.is_empty() {
+            return Ok(Value::Null);
+        }
+        self.eval_nested(&source)
+    }
+
+    fn eval_nested(&mut self, source: &str) -> Result<Value, String> {
+        if self.ctx.eval_depth >= MAX_XFA_FORMCALC_EVAL_DEPTH {
+            return Err(format!(
+                "Eval exceeds {MAX_XFA_FORMCALC_EVAL_DEPTH} nested evaluations"
+            ));
+        }
+        self.ctx.eval_depth += 1;
+        let depth = self.depth;
+        let result = {
+            let ctx = &mut *self.ctx;
+            (|| -> Result<Value, String> {
+                let tokens = tokenize(source, &mut ctx.tokens_used)
+                    .map_err(|error| format!("Eval: {error}"))?;
+                let mut nested = Interpreter {
+                    tokens,
+                    pos: 0,
+                    ctx,
+                    depth,
+                    locals: BTreeMap::new(),
+                    flow: None,
+                };
+                let last = nested.run().map_err(|error| format!("Eval: {error}"))?;
+                Ok(last.unwrap_or(Value::Null))
+            })()
+        };
+        self.ctx.eval_depth -= 1;
         result
     }
 
@@ -1201,6 +1593,11 @@ impl Interpreter<'_, '_, '_> {
                     }
                     return Err(format!("unsupported function {raw}"));
                 }
+                if !raw.contains('.') && !raw.contains('[') {
+                    if let Some(value) = self.locals.get(&raw) {
+                        return Ok(value.clone());
+                    }
+                }
                 // A property suffix such as `A.rawValue` was already folded
                 // into `raw`; reads canonicalise and strip properties.
                 self.ctx.read_reference(&raw)
@@ -1262,7 +1659,8 @@ pub(crate) fn evaluate<'h>(
     clock: crate::XfaFormCalcClock,
     host_call: &'h mut dyn FnMut(&str, &[String]) -> Result<String, String>,
 ) -> Result<FormCalcOutcome, String> {
-    let tokens = tokenize(source)?;
+    let mut tokens_used = 0usize;
+    let tokens = tokenize(source, &mut tokens_used)?;
     let mut ctx = Context {
         entries,
         repeatable_paths,
@@ -1274,13 +1672,18 @@ pub(crate) fn evaluate<'h>(
         clock,
         host_call,
         host_calls: 0,
+        steps: 0,
+        tokens_used,
+        eval_depth: 0,
+        uuid_counter: 0,
     };
     let mut interpreter = Interpreter {
         tokens,
         pos: 0,
         ctx: &mut ctx,
-        steps: 0,
         depth: 0,
+        locals: BTreeMap::new(),
+        flow: None,
     };
     let last = interpreter.run()?;
     let result = match last {
@@ -1779,6 +2182,19 @@ mod tests {
         assert!(error.contains("host calls"), "{error}");
         assert_eq!(count, MAX_XFA_FORMCALC_HOST_CALLS);
 
+        let mut eval_calls = 0usize;
+        let mut eval_host = |_: &str, _: &[String]| {
+            eval_calls += 1;
+            Ok("via-eval".to_string())
+        };
+        let outcome = evaluate_host(
+            r#"Eval("Get(\"http://example.invalid/e\")")"#,
+            &mut eval_host,
+        )
+        .unwrap();
+        assert_eq!(outcome.result.as_deref(), Some("via-eval"));
+        assert_eq!(eval_calls, 1);
+
         let mut denied = |_: &str, _: &[String]| Err("network disabled".to_string());
         let error = evaluate_host("Get(\"http://example.invalid\")", &mut denied).unwrap_err();
         assert!(error.contains("network disabled"), "{error}");
@@ -1786,5 +2202,317 @@ mod tests {
             |_: &str, _: &[String]| Ok("x".repeat(MAX_XFA_FORMCALC_STRING_BYTES + 1));
         let error = evaluate_host("Get(\"http://example.invalid\")", &mut oversized).unwrap_err();
         assert!(error.contains("exceeds"), "{error}");
+    }
+
+    #[test]
+    fn eval_parse_and_encoding_builtins_are_bounded() {
+        assert_eq!(run(r#"Eval("10*3+5*4")"#, "form1.Total").unwrap(), "50");
+        assert_eq!(run("Eval(10 * 3)", "form1.Total").unwrap(), "30");
+        assert_eq!(
+            run(r#"Eval("Concat(\"a\", \"b\")")"#, "form1.Total").unwrap(),
+            "ab"
+        );
+        assert_eq!(
+            run(r#"Eval("Sum(Items[*].V)")"#, "form1.Total").unwrap(),
+            "5"
+        );
+        assert_eq!(
+            run(r#"Eval("this.rawValue = 7")"#, "form1.Total").unwrap(),
+            "7"
+        );
+        assert!(run(r#"Eval("1 +")"#, "form1.Total").is_err());
+        assert_eq!(run("Eval(null)", "form1.Total").unwrap(), "");
+
+        assert_eq!(
+            run(r#"Parse("MMM D, YYYY", "Sep 1, 2002")"#, "form1.Total").unwrap(),
+            "2002-09-01"
+        );
+        assert_eq!(
+            run(r#"Parse("MMM D, YYYY", "Mar 15, 1996")"#, "form1.Total").unwrap(),
+            "1996-03-15"
+        );
+        assert_eq!(
+            run(r#"Parse("$9,999,999.99", "$1,234,567.89")"#, "form1.Total").unwrap(),
+            "1234567.89"
+        );
+        assert_eq!(
+            run(r#"Parse("$9,999,999.99", "-$1,234,567.89")"#, "form1.Total").unwrap(),
+            "-1234567.89"
+        );
+        assert_eq!(
+            run(r#"Parse("$9,999,999.99", "$-1,234,567.89")"#, "form1.Total").unwrap(),
+            "-1234567.89"
+        );
+        assert_eq!(
+            run(r#"Parse("zzz,zz9.99", "1,234.50")"#, "form1.Total").unwrap(),
+            "1234.5"
+        );
+        assert_eq!(
+            run(r#"Parse("HH:MM:SS", "01:02:03")"#, "form1.Total").unwrap(),
+            "01:02:03"
+        );
+        assert_eq!(
+            run(r#"Parse("num{9.99}", "12.50")"#, "form1.Total").unwrap(),
+            "12.5"
+        );
+        assert_eq!(
+            run(r#"Parse("text{...}", "hello")"#, "form1.Total").unwrap(),
+            "hello"
+        );
+        assert_eq!(
+            run(r#"Parse("MMM D, YYYY", "not a date")"#, "form1.Total").unwrap(),
+            ""
+        );
+        assert_eq!(
+            run(
+                r#"Parse("YYYY-MM-DD", "2023-02-30") == null"#,
+                "form1.Total"
+            )
+            .unwrap(),
+            "1"
+        );
+
+        assert_eq!(
+            run(r#"Encode("X/~&^*<=>?|")"#, "form1.Total").unwrap(),
+            "X%2f%7e%26%5e*%3c%3d%3e%3f%7c"
+        );
+        assert_eq!(
+            run(r#"Encode("X/~&^*<=>?|", "url")"#, "form1.Total").unwrap(),
+            "X%2f%7e%26%5e*%3c%3d%3e%3f%7c"
+        );
+        assert_eq!(
+            run(r#"Encode("X/~&^*<=>?|", "xml")"#, "form1.Total").unwrap(),
+            "X/~&amp;^*&lt;=&gt;?|"
+        );
+        assert_eq!(
+            run(r#"Encode("X/~&^*<=>?|", "html")"#, "form1.Total").unwrap(),
+            "X/~&amp;^*&lt;=&gt;?|"
+        );
+        assert_eq!(
+            run(r#"Encode("a b&c", "url")"#, "form1.Total").unwrap(),
+            "a%20b%26c"
+        );
+        assert_eq!(run(r#"Encode("õ", "url")"#, "form1.Total").unwrap(), "%f5");
+        assert_eq!(
+            run(r#"Encode("õ", "xml")"#, "form1.Total").unwrap(),
+            "&#xf5;"
+        );
+        assert_eq!(
+            run(r#"Encode("õ", "html")"#, "form1.Total").unwrap(),
+            "&otilde;"
+        );
+        assert_eq!(run(r#"Encode(null, "url")"#, "form1.Total").unwrap(), "");
+        let error = run(r#"Encode("x", "base64")"#, "form1.Total").unwrap_err();
+        assert!(error.contains("unsupported FormCalc encoding"), "{error}");
+
+        assert_eq!(
+            run(r#"Decode("~%26^&*()_+|`{", "url")"#, "form1.Total").unwrap(),
+            "~&^&*()_+|`{"
+        );
+        assert_eq!(run(r#"Decode("?%", "url")"#, "form1.Total").unwrap(), "");
+        assert_eq!(run(r#"Decode("~%~~")"#, "form1.Total").unwrap(), "");
+        assert_eq!(
+            run(r#"Decode("abc&amp;def", "xml")"#, "form1.Total").unwrap(),
+            "abc&def"
+        );
+        assert_eq!(
+            run(
+                r#"Decode("&#x0041;&AElig;&Aacute;", "html")"#,
+                "form1.Total"
+            )
+            .unwrap(),
+            "AÆÁ"
+        );
+        assert_eq!(
+            run(r#"Decode("&#65;&#x42;", "html")"#, "form1.Total").unwrap(),
+            "AB"
+        );
+        assert_eq!(
+            run(
+                r#"Decode("abc&NoneSuchButVeryLongIndeed;", "html")"#,
+                "form1.Total"
+            )
+            .unwrap(),
+            "abc"
+        );
+        assert_eq!(
+            run(r#"Decode("xyz&#", "html")"#, "form1.Total").unwrap(),
+            "xyz"
+        );
+        assert_eq!(
+            run(r#"Decode("|&zzzzzz;|", "html")"#, "form1.Total").unwrap(),
+            "||"
+        );
+        let error = run(r#"Decode("x", "json")"#, "form1.Total").unwrap_err();
+        assert!(error.contains("unsupported FormCalc encoding"), "{error}");
+    }
+
+    #[test]
+    fn unit_and_uuid_builtins_match_reference_conversions() {
+        assert_eq!(run(r#"UnitType("36 in")"#, "form1.Total").unwrap(), "in");
+        assert_eq!(
+            run(r#"UnitType("2.54centimeters")"#, "form1.Total").unwrap(),
+            "cm"
+        );
+        assert_eq!(run(r#"UnitType("picas")"#, "form1.Total").unwrap(), "pt");
+        assert_eq!(run(r#"UnitType("2.cm")"#, "form1.Total").unwrap(), "cm");
+        assert_eq!(
+            run(r#"UnitType("2.zero cm")"#, "form1.Total").unwrap(),
+            "in"
+        );
+        assert_eq!(
+            run(r#"UnitType("kilometers")"#, "form1.Total").unwrap(),
+            "in"
+        );
+        assert_eq!(run(r#"UnitType("2.5mm")"#, "form1.Total").unwrap(), "mm");
+        assert_eq!(run(r#"UnitType("5mp")"#, "form1.Total").unwrap(), "mp");
+        assert_eq!(run("UnitType(null)", "form1.Total").unwrap(), "");
+
+        assert_close(run_number(r#"UnitValue("2in")"#), 2.0);
+        assert_close(run_number(r#"UnitValue("2in", "cm")"#), 5.08);
+        assert_close(run_number(r#"UnitValue("2in", "mm")"#), 50.8);
+        assert_close(run_number(r#"UnitValue("1in", "points")"#), 72.0);
+        assert_close(run_number(r#"UnitValue("72points", "in")"#), 1.0);
+        assert_close(run_number(r#"UnitValue("25.4millimeters", "inches")"#), 1.0);
+        assert_close(run_number(r#"UnitValue("6", "pt")"#), 432.0);
+        assert_close(run_number(r#"UnitValue("1in", "mp")"#), 72000.0);
+        assert_close(run_number(r#"UnitValue("10mm", "cm")"#), 1.0);
+        assert_close(run_number(r#"UnitValue("1pc", "pt")"#), 12.0);
+        assert_eq!(run("UnitValue(null)", "form1.Total").unwrap(), "");
+
+        let uuid32 = run("Uuid()", "form1.Total").unwrap();
+        assert_eq!(uuid32.len(), 32);
+        assert!(uuid32
+            .chars()
+            .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_lowercase()));
+        assert_eq!(uuid32.as_bytes()[12], b'4');
+        assert_eq!(run("Uuid()", "form1.Total").unwrap(), uuid32);
+        let uuid36 = run("Uuid(1)", "form1.Total").unwrap();
+        assert_eq!(uuid36.len(), 36);
+        assert_eq!(uuid36.matches('-').count(), 4);
+        assert!(uuid36
+            .chars()
+            .filter(|ch| *ch != '-')
+            .all(|ch| ch.is_ascii_hexdigit()));
+        let combined = run(r#"Concat(Uuid(), "|", Uuid())"#, "form1.Total").unwrap();
+        let (left, right) = combined.split_once('|').unwrap();
+        assert_eq!(left.len(), 32);
+        assert_eq!(right.len(), 32);
+        assert_ne!(left, right);
+        assert_eq!(run("Uuid(null)", "form1.Total").unwrap().len(), 32);
+        assert_eq!(run("Uuid(0)", "form1.Total").unwrap().len(), 32);
+    }
+
+    #[test]
+    fn bounded_loops_locals_and_control_flow_work() {
+        assert_eq!(run("var y = 8", "form1.Total").unwrap(), "8");
+        assert_eq!(
+            run(
+                "var s = 0\nfor i = 1 upto 10 step 3 do s = s + i endfor\ns",
+                "form1.Total"
+            )
+            .unwrap(),
+            "22"
+        );
+        assert_eq!(
+            run(
+                "var s = 0\nfor i = 5 downto 1 do\n if (i == 2) then break endif\n s = s + i\nendfor\ns",
+                "form1.Total"
+            )
+            .unwrap(),
+            "12"
+        );
+        assert_eq!(
+            run(
+                "var i = 0\nvar s = 0\nwhile (i < 5) do\n i = i + 1\n if (i == 3) then continue endif\n s = s + i\nendwhile\ns",
+                "form1.Total"
+            )
+            .unwrap(),
+            "12"
+        );
+        assert_eq!(
+            run(
+                "var x = 3\nif (x > 2) then 10 elseif (x > 1) then 20 else 30 endif",
+                "form1.Total"
+            )
+            .unwrap(),
+            "10"
+        );
+        assert_eq!(
+            run(
+                "var x = 1\nif (x > 2) then 10 elseif (x > 0) then 20 else 30 endif",
+                "form1.Total"
+            )
+            .unwrap(),
+            "20"
+        );
+        assert_eq!(
+            run(
+                "var i = 0\nwhile (i < 4) do i = i + 1 endwhile\ni",
+                "form1.Total"
+            )
+            .unwrap(),
+            "4"
+        );
+        assert_eq!(
+            run(
+                "for i = 1 upto 2 do this.rawValue = Concat(this.rawValue, i) endfor",
+                "form1.Total"
+            )
+            .unwrap(),
+            "012"
+        );
+        assert_eq!(
+            run(
+                "var s = 0\nfor i = 1 upto 3 do for j = 1 upto 2 do s = s + i * j endfor endfor\ns",
+                "form1.Total"
+            )
+            .unwrap(),
+            "18"
+        );
+        assert!(run("break", "form1.Total").is_err());
+        assert!(run("continue", "form1.Total").is_err());
+        assert!(run("for i = 1 upto 3 step 0 do i endfor", "form1.Total").is_err());
+        let error = run(
+            "var i = 0\nwhile (i < 2000) do i = i + 1 endwhile\ni",
+            "form1.Total",
+        )
+        .unwrap_err();
+        assert!(error.contains("iterations"), "{error}");
+        let error = run("while (1) do endwhile", "form1.Total").unwrap_err();
+        assert!(error.contains("iterations"), "{error}");
+        let script = (0..=MAX_XFA_FORMCALC_LOCALS)
+            .map(|index| format!("var v{index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let error = run(&script, "form1.Total").unwrap_err();
+        assert!(error.contains("local variables"), "{error}");
+    }
+
+    #[test]
+    fn eval_enforces_recursion_token_and_host_bounds() {
+        let mut nested = "1".to_string();
+        for _ in 0..(MAX_XFA_FORMCALC_EVAL_DEPTH + 2) {
+            nested = format!(
+                "Eval(\"{}\")",
+                nested.replace('\\', "\\\\").replace('"', "\\\"")
+            );
+        }
+        let error = run(&nested, "form1.Total").unwrap_err();
+        assert!(
+            error.contains("Eval") && error.contains("nested"),
+            "{error}"
+        );
+
+        let long = format!("Eval(\"{}\")", "1+".repeat(MAX_XFA_FORMCALC_TOKENS) + "1");
+        let error = run(&long, "form1.Total").unwrap_err();
+        assert!(error.contains("FormCalc tokens"), "{error}");
+
+        let error = run(
+            r#"Eval("Get(\"http://example.invalid/x\")")"#,
+            "form1.Total",
+        )
+        .unwrap_err();
+        assert!(error.contains("host calls are disabled"), "{error}");
     }
 }
