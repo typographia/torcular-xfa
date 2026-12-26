@@ -336,6 +336,54 @@ pub(crate) struct FunctionTable {
     functions: BTreeMap<String, FunctionDef>,
 }
 
+impl FunctionTable {
+    /// Registers top-level `func` declarations from `source` without running it.
+    pub(crate) fn preload_source(&mut self, source: &str) -> Result<(), String> {
+        let mut tokens_used = 0usize;
+        let tokens = tokenize(source, &mut tokens_used)?;
+        let mut index = 0usize;
+        while index < tokens.len() {
+            let is_function = matches!(&tokens[index], Token::Ident(keyword) if keyword.eq_ignore_ascii_case("func"))
+                && !matches!(
+                    tokens.get(index.wrapping_sub(1)),
+                    Some(Token::Symbol(symbol)) if symbol == "." || symbol == "[" || symbol == "!"
+                );
+            if is_function {
+                let (name, params, body_start, body_end) =
+                    Interpreter::scan_function(&tokens, index)?;
+                register_function_definition(
+                    &mut self.functions,
+                    &name,
+                    params,
+                    tokens[body_start..body_end].to_vec(),
+                )?;
+                index = body_end + 1;
+                continue;
+            }
+            index += 1;
+        }
+        Ok(())
+    }
+}
+
+fn register_function_definition(
+    functions: &mut BTreeMap<String, FunctionDef>,
+    name: &str,
+    params: Vec<String>,
+    body: Vec<Token>,
+) -> Result<(), String> {
+    let lower = name.to_ascii_lowercase();
+    let definition = FunctionDef { params, body };
+    if let Some(existing) = functions.get(&lower) {
+        if existing == &definition {
+            return Ok(());
+        }
+        return Err(format!("duplicate FormCalc function {name:?}"));
+    }
+    functions.insert(lower, definition);
+    Ok(())
+}
+
 struct Context<'a, 'h> {
     entries: &'a [PathEntry],
     repeatable_paths: &'a BTreeSet<String>,
@@ -1325,16 +1373,7 @@ impl Interpreter<'_, '_, '_> {
         params: Vec<String>,
         body: Vec<Token>,
     ) -> Result<(), String> {
-        let lower = name.to_ascii_lowercase();
-        let definition = FunctionDef { params, body };
-        if let Some(existing) = self.ctx.functions.get(&lower) {
-            if existing == &definition {
-                return Ok(());
-            }
-            return Err(format!("duplicate FormCalc function {name:?}"));
-        }
-        self.ctx.functions.insert(lower, definition);
-        Ok(())
+        register_function_definition(self.ctx.functions, name, params, body)
     }
 
     fn pre_register_functions(&mut self) -> Result<(), String> {

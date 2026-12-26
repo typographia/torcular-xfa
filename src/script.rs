@@ -429,6 +429,11 @@ impl XfaForm {
         let mut updates: BTreeMap<String, String> = BTreeMap::new();
         let mut skipped_seen: BTreeSet<(String, String, String)> = BTreeSet::new();
         let mut formcalc_functions = formcalc::FunctionTable::default();
+        for script in &scripts {
+            if script.kind == ScriptKind::FormCalc {
+                let _ = formcalc_functions.preload_source(&script.source);
+            }
+        }
         let filter = target_filter.map(|raw| {
             let canonical = canonicalize_path(raw, &entries, "", &repeatable_paths);
             (raw.trim().to_string(), canonical)
@@ -1611,6 +1616,11 @@ xfa.host.resetData()</script>
         let outcome = form.run_load_scripts(&mut host).unwrap();
         assert!(outcome.skipped.is_empty(), "{:?}", outcome.skipped);
         assert_eq!(outcome.value_for("E"), Some("6"));
+        let calculate = form
+            .run_trigger_scripts(XfaScriptActivity::Calculate, "E", &mut host)
+            .unwrap();
+        assert!(calculate.skipped.is_empty(), "{:?}", calculate.skipped);
+        assert_eq!(calculate.value_for("E"), Some("6"));
     }
 
     #[test]
