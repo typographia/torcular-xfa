@@ -333,6 +333,7 @@ struct Context<'a, 'h> {
     defaults: &'a BTreeMap<String, String>,
     reset_data: bool,
     clock: crate::XfaFormCalcClock,
+    timezone_offset_minutes: i32,
     host_call: &'h mut dyn FnMut(&str, &[String]) -> Result<String, String>,
     host_calls: usize,
     steps: usize,
@@ -444,6 +445,7 @@ impl Context<'_, '_> {
     fn builtin_host(&mut self) -> formcalc_builtins::BuiltinHost<'_, '_> {
         formcalc_builtins::BuiltinHost {
             clock: self.clock,
+            timezone_offset_minutes: self.timezone_offset_minutes,
             call: &mut *self.host_call,
             calls: &mut self.host_calls,
             uuid_counter: &mut self.uuid_counter,
@@ -462,10 +464,12 @@ fn sort_path_key(path: &str) -> Vec<(String, usize)> {
         .unwrap_or_else(|_| vec![(path.to_string(), usize::MAX)])
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Flow {
     Break,
     Continue,
+    Return(Option<Value>),
+    Exit,
 }
 
 struct Interpreter<'a, 'b, 'h> {
@@ -586,8 +590,16 @@ impl Interpreter<'_, '_, '_> {
             }
             self.skip_separators();
         }
-        if self.flow.is_some() {
-            return Err("break or continue outside a loop".to_string());
+        if let Some(flow) = self.flow.take() {
+            match flow {
+                Flow::Break | Flow::Continue => {
+                    return Err("break or continue outside a loop".to_string());
+                }
+                Flow::Return(value) => {
+                    last = Some(value.unwrap_or(Value::Null));
+                }
+                Flow::Exit => {}
+            }
         }
         Ok(last)
     }
@@ -599,8 +611,16 @@ impl Interpreter<'_, '_, '_> {
             self.parse_while()
         } else if self.peek_keyword("for") {
             self.parse_for()
+        } else if self.peek_keyword("foreach") {
+            self.parse_foreach()
         } else if self.peek_keyword("var") {
             self.parse_var()
+        } else if self.peek_keyword("return") {
+            self.parse_return()
+        } else if self.peek_keyword("exit") {
+            self.bump();
+            self.flow = Some(Flow::Exit);
+            Ok(None)
         } else if self.peek_keyword("break") {
             self.bump();
             self.flow = Some(Flow::Break);
@@ -683,6 +703,8 @@ impl Interpreter<'_, '_, '_> {
                 | "null"
                 | "while"
                 | "for"
+                | "foreach"
+                | "in"
                 | "var"
                 | "do"
                 | "upto"
@@ -690,6 +712,9 @@ impl Interpreter<'_, '_, '_> {
                 | "step"
                 | "endwhile"
                 | "endfor"
+                | "endforeach"
+                | "return"
+                | "exit"
         ) {
             return false;
         }
@@ -955,6 +980,12 @@ impl Interpreter<'_, '_, '_> {
                 self.bump();
                 continue;
             }
+            if self.peek_keyword("foreach") {
+                blocks.push("endforeach");
+                self.step()?;
+                self.bump();
+                continue;
+            }
             if let Some(end) = blocks.last().copied() {
                 if self.peek_keyword(end) {
                     blocks.pop();
@@ -1070,8 +1101,13 @@ impl Interpreter<'_, '_, '_> {
                 if !self.peek_keyword("endfor") {
                     self.skip_block(&["endfor"])?;
                 }
-                if flow == Flow::Break {
-                    break;
+                match flow {
+                    Flow::Break => break,
+                    Flow::Continue => {}
+                    Flow::Return(_) | Flow::Exit => {
+                        self.flow = Some(flow);
+                        break;
+                    }
                 }
             }
             let current = self.local_number(&name)?;
@@ -1126,6 +1162,130 @@ impl Interpreter<'_, '_, '_> {
             }
             let body_start = self.pos;
             self.for_loop(name, start, limit, step, upto, body_start)
+        })();
+        self.leave();
+        result
+    }
+
+    fn at_statement_end(&self) -> bool {
+        match self.peek() {
+            None | Some(Token::Newline) => true,
+            Some(Token::Symbol(symbol)) if symbol == ";" => true,
+            Some(Token::Ident(name))
+                if matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "elseif" | "else" | "endif" | "endfor" | "endwhile" | "endforeach"
+                ) =>
+            {
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn parse_return(&mut self) -> Result<Option<Value>, String> {
+        if !self.bump_keyword("return") {
+            return Err("expected return".to_string());
+        }
+        if self.at_statement_end() {
+            self.flow = Some(Flow::Return(None));
+            return Ok(None);
+        }
+        let value = self.expression()?;
+        self.flow = Some(Flow::Return(Some(value)));
+        Ok(None)
+    }
+
+    fn flatten_foreach_values(values: Vec<Value>) -> Result<Vec<Value>, String> {
+        let mut out = Vec::new();
+        let mut stack: Vec<Value> = values.into_iter().rev().collect();
+        while let Some(value) = stack.pop() {
+            match value {
+                Value::Series(nested) => {
+                    if stack.len().saturating_add(nested.len()) > MAX_XFA_FORMCALC_LOOP_ITERATIONS {
+                        return Err(format!(
+                            "loop exceeds {MAX_XFA_FORMCALC_LOOP_ITERATIONS} FormCalc iterations"
+                        ));
+                    }
+                    stack.extend(nested.into_iter().rev());
+                }
+                Value::Null => {}
+                other => {
+                    if out.len() >= MAX_XFA_FORMCALC_LOOP_ITERATIONS {
+                        return Err(format!(
+                            "loop exceeds {MAX_XFA_FORMCALC_LOOP_ITERATIONS} FormCalc iterations"
+                        ));
+                    }
+                    out.push(other);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn parse_foreach(&mut self) -> Result<Option<Value>, String> {
+        self.enter()?;
+        let result = (|| {
+            if !self.bump_keyword("foreach") {
+                return Err("expected foreach".to_string());
+            }
+            let Some(Token::Ident(name)) = self.bump() else {
+                return Err("expected loop variable after foreach".to_string());
+            };
+            if !self.bump_keyword("in") {
+                return Err("expected in after foreach variable".to_string());
+            }
+            let source = self.expression()?;
+            self.skip_newlines();
+            if !self.bump_keyword("do") {
+                return Err("expected do in foreach loop".to_string());
+            }
+            let items = match source {
+                Value::Series(values) => Self::flatten_foreach_values(values)?,
+                Value::Null => Vec::new(),
+                other => vec![other],
+            };
+            let body_start = self.pos;
+            let mut last = None;
+            let mut iterations = 0usize;
+            if items.is_empty() {
+                if !self.peek_keyword("endforeach") {
+                    self.pos = body_start;
+                    self.skip_block(&["endforeach"])?;
+                }
+            } else {
+                for item in items {
+                    if iterations >= MAX_XFA_FORMCALC_LOOP_ITERATIONS {
+                        return Err(format!(
+                            "loop exceeds {MAX_XFA_FORMCALC_LOOP_ITERATIONS} FormCalc iterations"
+                        ));
+                    }
+                    iterations += 1;
+                    self.step()?;
+                    self.declare_local(&name, item)?;
+                    self.pos = body_start;
+                    if let Some(value) = self.parse_block(&["endforeach"])? {
+                        last = Some(value);
+                    }
+                    if let Some(flow) = self.flow.take() {
+                        if !self.peek_keyword("endforeach") {
+                            self.skip_block(&["endforeach"])?;
+                        }
+                        match flow {
+                            Flow::Break => break,
+                            Flow::Continue => {}
+                            Flow::Return(_) | Flow::Exit => {
+                                self.flow = Some(flow);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if !self.bump_keyword("endforeach") {
+                return Err("expected endforeach".to_string());
+            }
+            Ok(last)
         })();
         self.leave();
         result
@@ -1206,8 +1366,13 @@ impl Interpreter<'_, '_, '_> {
                     if !self.peek_keyword("endwhile") {
                         self.skip_block(&["endwhile"])?;
                     }
-                    if flow == Flow::Break {
-                        break;
+                    match flow {
+                        Flow::Break => break,
+                        Flow::Continue => {}
+                        Flow::Return(_) | Flow::Exit => {
+                            self.flow = Some(flow);
+                            break;
+                        }
                     }
                 }
             }
@@ -1648,6 +1813,7 @@ fn compare(left: &Value, right: &Value, operator: &str) -> Result<bool, String> 
     })
 }
 
+#[cfg(test)]
 pub(crate) fn evaluate<'h>(
     source: &str,
     entries: &[PathEntry],
@@ -1659,6 +1825,35 @@ pub(crate) fn evaluate<'h>(
     clock: crate::XfaFormCalcClock,
     host_call: &'h mut dyn FnMut(&str, &[String]) -> Result<String, String>,
 ) -> Result<FormCalcOutcome, String> {
+    evaluate_with_timezone(
+        source,
+        entries,
+        repeatable_paths,
+        target_path,
+        state,
+        writes,
+        defaults,
+        clock,
+        0,
+        host_call,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_with_timezone<'h>(
+    source: &str,
+    entries: &[PathEntry],
+    repeatable_paths: &BTreeSet<String>,
+    target_path: &str,
+    state: &mut BTreeMap<String, String>,
+    writes: &mut BTreeMap<String, String>,
+    defaults: &BTreeMap<String, String>,
+    clock: crate::XfaFormCalcClock,
+    timezone_offset_minutes: i32,
+    host_call: &'h mut dyn FnMut(&str, &[String]) -> Result<String, String>,
+) -> Result<FormCalcOutcome, String> {
+    let timezone_offset_minutes =
+        formcalc_builtins::validate_timezone_offset_minutes(timezone_offset_minutes)?;
     let mut tokens_used = 0usize;
     let tokens = tokenize(source, &mut tokens_used)?;
     let mut ctx = Context {
@@ -1670,6 +1865,7 @@ pub(crate) fn evaluate<'h>(
         defaults,
         reset_data: false,
         clock,
+        timezone_offset_minutes,
         host_call,
         host_calls: 0,
         steps: 0,
@@ -1725,6 +1921,15 @@ mod tests {
         target_path: &str,
         clock: crate::XfaFormCalcClock,
     ) -> Result<String, String> {
+        run_with_clock_and_offset(source, target_path, clock, 0)
+    }
+
+    fn run_with_clock_and_offset(
+        source: &str,
+        target_path: &str,
+        clock: crate::XfaFormCalcClock,
+        timezone_offset_minutes: i32,
+    ) -> Result<String, String> {
         let entries = entries();
         let repeats = BTreeSet::from(["form1.Items".to_string()]);
         let mut state: BTreeMap<String, String> = BTreeMap::from([
@@ -1736,7 +1941,7 @@ mod tests {
         let mut writes = BTreeMap::new();
         let mut host_call =
             |_: &str, _: &[String]| Err("host calls are disabled in this test".to_string());
-        let outcome = evaluate(
+        let outcome = evaluate_with_timezone(
             source,
             &entries,
             &repeats,
@@ -1745,6 +1950,7 @@ mod tests {
             &mut writes,
             &defaults,
             clock,
+            timezone_offset_minutes,
             &mut host_call,
         )?;
         Ok(outcome.result.unwrap_or_default())
@@ -2117,6 +2323,208 @@ mod tests {
             run("Date2Num(\"Ma\", \"MMM\")", "form1.Total").unwrap(),
             "0"
         );
+    }
+
+    #[test]
+    fn timezone_offset_drives_local_clock_rollover_and_zoned_formatting() {
+        let late = crate::XfaFormCalcClock {
+            date_serial: 35139,
+            time_millis: 23 * 3_600_000 + 30 * 60_000,
+        };
+        assert_eq!(
+            run_with_clock_and_offset("Date()", "form1.Total", late, 90).unwrap(),
+            "35140"
+        );
+        assert_eq!(
+            run_with_clock_and_offset("Time()", "form1.Total", late, 90).unwrap(),
+            "3600000"
+        );
+        assert_eq!(
+            run_with_clock_and_offset("Date()", "form1.Total", late, -60).unwrap(),
+            "35139"
+        );
+        assert_eq!(
+            run_with_clock_and_offset("Time()", "form1.Total", late, -60).unwrap(),
+            "81000000"
+        );
+        let early = crate::XfaFormCalcClock {
+            date_serial: 35139,
+            time_millis: 30 * 60_000,
+        };
+        assert_eq!(
+            run_with_clock_and_offset("Date()", "form1.Total", early, -60).unwrap(),
+            "35138"
+        );
+        assert_eq!(
+            run_with_clock_and_offset("Time()", "form1.Total", early, -60).unwrap(),
+            "84600000"
+        );
+
+        let utc_0100 = crate::XfaFormCalcClock {
+            date_serial: 35139,
+            time_millis: 3_600_001,
+        };
+        assert_eq!(
+            run_with_clock_and_offset(
+                "Num2Time(Time(), \"HH:MM:SS Z\")",
+                "form1.Total",
+                utc_0100,
+                330
+            )
+            .unwrap(),
+            "06:30:00 GMT+05:30"
+        );
+        assert_eq!(
+            run_with_clock_and_offset(
+                "Num2GMTime(Time(), \"HH:MM:SS Z\")",
+                "form1.Total",
+                utc_0100,
+                330
+            )
+            .unwrap(),
+            "01:00:00 GMT"
+        );
+        assert_eq!(
+            run_with_clock_and_offset("Num2Time(1, \"HH:MM:SS Z\")", "form1.Total", utc_0100, -240)
+                .unwrap(),
+            "00:00:00 GMT-04:00"
+        );
+        assert_eq!(
+            run_with_clock_and_offset(
+                "Time2Num(\"01:00:00 GMT\", \"HH:MM:SS Z\")",
+                "form1.Total",
+                utc_0100,
+                330
+            )
+            .unwrap(),
+            "23400001"
+        );
+        assert_eq!(
+            run_with_clock_and_offset(
+                "Time2Num(\"06:30:00\", \"HH:MM:SS Z\")",
+                "form1.Total",
+                utc_0100,
+                330
+            )
+            .unwrap(),
+            "23400001"
+        );
+        assert_eq!(
+            run_with_clock_and_offset(
+                "Time2Num(\"01:00:00 GMT+02:00\", \"HH:MM:SS\")",
+                "form1.Total",
+                utc_0100,
+                330
+            )
+            .unwrap(),
+            "16200001"
+        );
+        assert_eq!(
+            run_with_clock_and_offset(
+                "IsoTime2Num(\"19960315T01:00:00Z\")",
+                "form1.Total",
+                utc_0100,
+                330
+            )
+            .unwrap(),
+            "23400001"
+        );
+        for source in [
+            "01:00:00 GMT+25:00",
+            "01:00:00 GMT+05:99",
+            "01:00:00 GMT+ab",
+            "01:00:00 +99",
+        ] {
+            let script = format!("Time2Num(\"{source}\", \"HH:MM:SS\")");
+            assert_eq!(
+                run_with_clock_and_offset(&script, "form1.Total", utc_0100, 330).unwrap(),
+                "0",
+                "{source}"
+            );
+        }
+
+        assert_eq!(
+            run_with_clock_and_offset("Date()", "form1.Total", late, 840).unwrap(),
+            "35140"
+        );
+        for bad in [841, -841, 900, -1440, i32::MAX, i32::MIN] {
+            let error =
+                run_with_clock_and_offset("Date()", "form1.Total", utc_0100, bad).unwrap_err();
+            assert!(error.contains("timezone offset"), "{bad}: {error}");
+        }
+    }
+
+    #[test]
+    fn bounded_foreach_return_and_exit_work() {
+        assert_eq!(
+            run(
+                "var s = 0\nforeach v in Items[*].V do s = s + v endforeach\ns",
+                "form1.Total"
+            )
+            .unwrap(),
+            "5"
+        );
+        assert_eq!(
+            run(
+                "var s = 0\nforeach v in Items.V do s = s + v endforeach\ns",
+                "form1.Total"
+            )
+            .unwrap(),
+            "5"
+        );
+        assert_eq!(
+            run(
+                "var s = 0\nforeach v in form1.Items[0].V do s = s + v endforeach\ns",
+                "form1.Total"
+            )
+            .unwrap(),
+            "2"
+        );
+        assert_eq!(
+            run(
+                "var s = 0\nforeach v in Items[*].V do if (v == 3) then continue endif s = s + v endforeach\ns",
+                "form1.Total"
+            )
+            .unwrap(),
+            "2"
+        );
+        assert_eq!(
+            run(
+                "var s = 0\nforeach v in Items[*].V do if (v == 3) then break endif s = s + v endforeach\ns",
+                "form1.Total"
+            )
+            .unwrap(),
+            "2"
+        );
+        assert_eq!(
+            run(
+                "foreach v in Items[*].V do return v endforeach\n0",
+                "form1.Total"
+            )
+            .unwrap(),
+            "2"
+        );
+        assert_eq!(
+            run(
+                "for i = 1 upto 5 do if (i == 3) then return i * 10 endif endfor\n0",
+                "form1.Total"
+            )
+            .unwrap(),
+            "30"
+        );
+        assert_eq!(run("return 42", "form1.Total").unwrap(), "42");
+        assert_eq!(run("return", "form1.Total").unwrap(), "");
+        assert_eq!(
+            run(
+                "var s = 0\nforeach v in Items[*].V do s = s + v endforeach\nexit\ns + 100",
+                "form1.Total"
+            )
+            .unwrap(),
+            "5"
+        );
+        assert_eq!(run("exit", "form1.Total").unwrap(), "");
+        assert!(run("foreach v in Missing do v endforeach", "form1.Total").is_err());
+        assert!(run("foreach v in Items[*].V do v", "form1.Total").is_err());
     }
 
     #[test]

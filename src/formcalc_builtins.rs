@@ -19,12 +19,39 @@ use crate::XfaFormCalcClock;
 const FINANCE_PRECISION: f64 = 0.00000001;
 const MAX_FINANCE_PERIODS: usize = 1_000_000;
 const MAX_FINANCE_ITERATIONS: usize = 64;
+pub(crate) const MAX_XFA_FORMCALC_TIMEZONE_OFFSET_MINUTES: i32 = 14 * 60;
+const DAY_MILLIS: i64 = 86_400_000;
 
 pub(crate) struct BuiltinHost<'a, 'b> {
     pub(crate) clock: XfaFormCalcClock,
+    pub(crate) timezone_offset_minutes: i32,
     pub(crate) call: &'a mut dyn FnMut(&str, &[String]) -> Result<String, String>,
     pub(crate) calls: &'b mut usize,
     pub(crate) uuid_counter: &'b mut u64,
+}
+
+pub(crate) fn validate_timezone_offset_minutes(offset: i32) -> Result<i32, String> {
+    if offset < -MAX_XFA_FORMCALC_TIMEZONE_OFFSET_MINUTES
+        || offset > MAX_XFA_FORMCALC_TIMEZONE_OFFSET_MINUTES
+    {
+        return Err(format!(
+            "FormCalc timezone offset {offset} minutes is outside -{MAX_XFA_FORMCALC_TIMEZONE_OFFSET_MINUTES}..={MAX_XFA_FORMCALC_TIMEZONE_OFFSET_MINUTES}"
+        ));
+    }
+    Ok(offset)
+}
+
+fn timezone_offset_millis(offset_minutes: i32) -> i64 {
+    i64::from(offset_minutes) * 60_000
+}
+
+fn local_clock_parts(clock: XfaFormCalcClock, offset_minutes: i32) -> (i64, i64) {
+    let shifted = clock
+        .time_millis
+        .saturating_add(timezone_offset_millis(offset_minutes));
+    let day_delta = shifted.div_euclid(DAY_MILLIS);
+    let local_millis = shifted.rem_euclid(DAY_MILLIS);
+    (clock.date_serial.saturating_add(day_delta), local_millis)
 }
 
 fn expect_args(args: &[Value], min: usize, max: usize, name: &str) -> Result<(), String> {
@@ -580,11 +607,13 @@ pub(crate) fn call(
         }
         "date" => {
             expect_args(&args, 0, 0, name)?;
-            Ok(Value::Number(host.clock.date_serial as f64))
+            let (serial, _) = local_clock_parts(host.clock, host.timezone_offset_minutes);
+            Ok(Value::Number(serial as f64))
         }
         "time" => {
             expect_args(&args, 0, 0, name)?;
-            Ok(Value::Number(host.clock.time_millis as f64))
+            let (_, millis) = local_clock_parts(host.clock, host.timezone_offset_minutes);
+            Ok(Value::Number(millis as f64))
         }
         "date2num" => {
             expect_args(&args, 1, 3, name)?;
@@ -659,7 +688,7 @@ pub(crate) fn call(
             } else {
                 None
             };
-            match time_to_millis(&source, format.as_deref()) {
+            match time_to_local_millis(&source, format.as_deref(), host.timezone_offset_minutes) {
                 Some(millis) => Ok(Value::Number(millis as f64 + 1.0)),
                 None => Ok(Value::Number(0.0)),
             }
@@ -678,7 +707,7 @@ pub(crate) fn call(
             if time.is_empty() {
                 return Ok(Value::Number(0.0));
             }
-            match time_to_millis(time, Some("HH:MM:SS")) {
+            match time_to_local_millis(time, Some("HH:MM:SS"), host.timezone_offset_minutes) {
                 Some(millis) => Ok(Value::Number(millis as f64 + 1.0)),
                 None => Ok(Value::Number(0.0)),
             }
@@ -706,7 +735,18 @@ pub(crate) fn call(
             } else {
                 "HH:MM:SS".to_string()
             };
-            Ok(Value::Text(format_time(&format, millis)?))
+            let gm = lower == "num2gmtime";
+            let display_millis = if gm {
+                millis.saturating_sub(timezone_offset_millis(host.timezone_offset_minutes))
+            } else {
+                millis
+            };
+            let zone_offset = if gm { 0 } else { host.timezone_offset_minutes };
+            Ok(Value::Text(format_time(
+                &format,
+                display_millis,
+                zone_offset,
+            )?))
         }
         "datefmt" | "localdatefmt" => {
             expect_args(&args, 0, 2, name)?;
@@ -1450,10 +1490,8 @@ fn decode_hex(source: &str) -> Result<String, String> {
     }
     let mut out = Vec::with_capacity(bytes.len() / 2);
     for pair in bytes.chunks_exact(2) {
-        let high = hex_digit(pair[0])
-            .ok_or_else(|| "Decode: invalid hex digit".to_string())?;
-        let low =
-            hex_digit(pair[1]).ok_or_else(|| "Decode: invalid hex digit".to_string())?;
+        let high = hex_digit(pair[0]).ok_or_else(|| "Decode: invalid hex digit".to_string())?;
+        let low = hex_digit(pair[1]).ok_or_else(|| "Decode: invalid hex digit".to_string())?;
         out.push((high << 4) | low);
     }
     String::from_utf8(out).map_err(|_| "Decode: hex input is not valid UTF-8".to_string())
@@ -1524,7 +1562,8 @@ fn decode_base64(source: &str) -> Result<String, String> {
         if (chunk[2] == b'=' && chunk[3] != b'=') || (pad == 2 && chunk[2] != b'=') {
             return Err("Decode: invalid base64 padding".to_string());
         }
-        let group = (u32::from(a) << 18) | (u32::from(b) << 12) | (u32::from(c) << 6) | u32::from(d);
+        let group =
+            (u32::from(a) << 18) | (u32::from(b) << 12) | (u32::from(c) << 6) | u32::from(d);
         out.push(((group >> 16) & 0xff) as u8);
         if chunk[2] != b'=' {
             out.push(((group >> 8) & 0xff) as u8);
@@ -1964,10 +2003,10 @@ fn parse_date_result(pattern: &str, value: &str) -> Result<Value, String> {
 }
 
 fn parse_time_result(pattern: &str, value: &str) -> Result<Value, String> {
-    let Some(millis) = time_to_millis(value, Some(pattern)) else {
+    let Some(millis) = wall_time_millis(value, Some(pattern)) else {
         return Ok(Value::Text(String::new()));
     };
-    Ok(Value::Text(format_time("HH:MM:SS", millis)?))
+    Ok(Value::Text(format_time("HH:MM:SS", millis, 0)?))
 }
 
 fn parse_datetime_result(pattern: &str, value: &str) -> Result<Value, String> {
@@ -1981,7 +2020,7 @@ fn parse_datetime_result(pattern: &str, value: &str) -> Result<Value, String> {
         return Ok(Value::Text(String::new()));
     };
     let serial = date_to_serial(date_value, Some(date_pattern));
-    let Some(millis) = time_to_millis(time_value, Some(time_pattern)) else {
+    let Some(millis) = wall_time_millis(time_value, Some(time_pattern)) else {
         return Ok(Value::Text(String::new()));
     };
     if serial < 1 || serial > max_date_serial() {
@@ -1990,7 +2029,7 @@ fn parse_datetime_result(pattern: &str, value: &str) -> Result<Value, String> {
     let (year, month, day) = serial_to_date(serial);
     Ok(Value::Text(format!(
         "{year:04}-{month:02}-{day:02}T{}",
-        format_time("HH:MM:SS", millis)?
+        format_time("HH:MM:SS", millis, 0)?
     )))
 }
 
@@ -2646,23 +2685,106 @@ fn format_date(
     Ok(out)
 }
 
-fn parse_time_parts(source: &str) -> Option<(i64, i64, i64, i64)> {
-    let source = source.trim();
-    let source = source
-        .trim_end_matches("GMT")
-        .trim_end_matches("UTC")
-        .trim_end_matches('Z')
-        .trim();
-    let (clock, meridiem) = if let Some(rest) = source.strip_suffix(" AM") {
-        (rest, Some(false))
-    } else if let Some(rest) = source.strip_suffix(" PM") {
-        (rest, Some(true))
-    } else if let Some(rest) = source.strip_suffix("AM") {
-        (rest, Some(false))
-    } else if let Some(rest) = source.strip_suffix("PM") {
-        (rest, Some(true))
+fn parse_offset_minutes(raw: &str) -> Option<i64> {
+    let bytes = raw.as_bytes();
+    let sign = match bytes.first().copied()? {
+        b'+' => 1i64,
+        b'-' => -1i64,
+        _ => return None,
+    };
+    let rest = &raw[1..];
+    let (hour_text, minute_text) = if let Some((hours, minutes)) = rest.split_once(':') {
+        if hours.is_empty()
+            || hours.len() > 2
+            || minutes.len() != 2
+            || !hours.bytes().all(|byte| byte.is_ascii_digit())
+            || !minutes.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return None;
+        }
+        (hours, minutes)
+    } else if rest.len() == 4 && rest.bytes().all(|byte| byte.is_ascii_digit()) {
+        (&rest[..2], &rest[2..])
+    } else if !rest.is_empty() && rest.len() <= 2 && rest.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        (rest, "00")
     } else {
-        (source, None)
+        return None;
+    };
+    let hours = hour_text.parse::<i64>().ok()?;
+    let minutes = minute_text.parse::<i64>().ok()?;
+    if minutes >= 60 {
+        return None;
+    }
+    let total = hours.checked_mul(60)?.checked_add(minutes)?;
+    if total > i64::from(MAX_XFA_FORMCALC_TIMEZONE_OFFSET_MINUTES) {
+        return None;
+    }
+    Some(sign * total)
+}
+
+fn strip_zone_name(text: &str) -> Option<&str> {
+    let trimmed = text.trim_end();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with("gmt") {
+        Some(&trimmed[..trimmed.len() - 3])
+    } else if lower.ends_with("utc") {
+        Some(&trimmed[..trimmed.len() - 3])
+    } else {
+        None
+    }
+}
+
+fn split_time_zone(source: &str) -> Option<(String, Option<i64>)> {
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        return Some((String::new(), None));
+    }
+    if let Some((index, last)) = trimmed.char_indices().next_back() {
+        if last == 'Z' || last == 'z' {
+            return Some((trimmed[..index].trim().to_string(), Some(0)));
+        }
+    }
+    let mut rest = trimmed;
+    let mut zone = None;
+    if let Some(position) = trimmed.rfind(['+', '-']) {
+        if position > 0 {
+            let candidate = &trimmed[position..];
+            if candidate
+                .as_bytes()
+                .get(1)
+                .is_some_and(|byte| byte.is_ascii_digit())
+            {
+                zone = Some(parse_offset_minutes(candidate)?);
+                rest = trimmed[..position].trim_end();
+            } else if strip_zone_name(&trimmed[..position]).is_some() {
+                return None;
+            }
+        }
+    }
+    if let Some(prefix) = strip_zone_name(rest) {
+        rest = prefix.trim_end();
+        if zone.is_none() {
+            zone = Some(0);
+        }
+    }
+    Some((rest.to_string(), zone))
+}
+
+fn parse_time_parts(source: &str) -> Option<(i64, i64, i64, i64, Option<i64>)> {
+    let (clock_source, zone) = split_time_zone(source)?;
+    let trimmed = clock_source.trim();
+    let upper = trimmed.to_ascii_uppercase();
+    let (clock, meridiem) = if let Some(rest) = upper.strip_suffix(" AM") {
+        (&trimmed[..rest.len()], Some(false))
+    } else if let Some(rest) = upper.strip_suffix(" PM") {
+        (&trimmed[..rest.len()], Some(true))
+    } else if let Some(rest) = upper.strip_suffix("AM") {
+        (&trimmed[..rest.len()], Some(false))
+    } else if let Some(rest) = upper.strip_suffix("PM") {
+        (&trimmed[..rest.len()], Some(true))
+    } else {
+        (trimmed, None)
     };
     let mut parts = clock.split([':', '.']);
     let mut hour = parts.next()?.trim().parse::<i64>().ok()?;
@@ -2694,31 +2816,60 @@ fn parse_time_parts(source: &str) -> Option<(i64, i64, i64, i64)> {
     if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=59).contains(&second) {
         return None;
     }
-    Some((hour, minute, second, millis))
+    Some((hour, minute, second, millis, zone))
 }
 
-fn time_to_millis(source: &str, format: Option<&str>) -> Option<i64> {
-    if let Some(format) = format {
-        let tokens = pattern_tokens(format);
-        let wants_clock = tokens.iter().any(|token| {
-            !token.literal
-                && token
-                    .text
-                    .chars()
-                    .all(|ch| matches!(ch, 'H' | 'h' | 'K' | 'k' | 'M' | 'm' | 'S' | 's'))
-        });
-        if !wants_clock {
-            return None;
-        }
+fn wants_clock_format(format: Option<&str>) -> bool {
+    let Some(format) = format else {
+        return true;
+    };
+    let tokens = pattern_tokens(format);
+    tokens.iter().any(|token| {
+        !token.literal
+            && token
+                .text
+                .chars()
+                .all(|ch| matches!(ch, 'H' | 'h' | 'K' | 'k' | 'M' | 'm' | 'S' | 's'))
+    })
+}
+
+fn wall_time_millis(source: &str, format: Option<&str>) -> Option<i64> {
+    if !wants_clock_format(format) {
+        return None;
     }
-    parse_time_parts(source).map(|(hour, minute, second, millis)| {
+    parse_time_parts(source).map(|(hour, minute, second, millis, _)| {
         hour * 3_600_000 + minute * 60_000 + second * 1000 + millis
     })
 }
 
-fn format_time(pattern: &str, millis: i64) -> Result<String, String> {
+fn time_to_local_millis(source: &str, format: Option<&str>, host_offset: i32) -> Option<i64> {
+    if !wants_clock_format(format) {
+        return None;
+    }
+    let (hour, minute, second, millis, zone) = parse_time_parts(source)?;
+    let wall = hour * 3_600_000 + minute * 60_000 + second * 1000 + millis;
+    let local = match zone {
+        Some(zone_offset) => wall
+            .saturating_sub(zone_offset.saturating_mul(60_000))
+            .saturating_add(timezone_offset_millis(host_offset)),
+        None => wall,
+    };
+    Some(local.rem_euclid(DAY_MILLIS))
+}
+
+fn timezone_label(offset_minutes: i32) -> String {
+    if offset_minutes == 0 {
+        return "GMT".to_string();
+    }
+    let absolute = i64::from(offset_minutes).abs();
+    let sign = if offset_minutes > 0 { '+' } else { '-' };
+    format!("GMT{sign}{:02}:{:02}", absolute / 60, absolute % 60)
+}
+
+fn format_time(pattern: &str, millis: i64, zone_offset_minutes: i32) -> Result<String, String> {
     let total = millis.rem_euclid(86_400_000);
     let hour24 = total / 3_600_000;
+    let zone_label = timezone_label(zone_offset_minutes);
     let hour12 = match hour24 % 12 {
         0 => 12,
         hour => hour,
@@ -2745,7 +2896,7 @@ fn format_time(pattern: &str, millis: i64) -> Result<String, String> {
             "FFF" => out.push_str(&format!("{millis_part:03}")),
             "A" | "AM" => out.push_str(if hour24 < 12 { "AM" } else { "PM" }),
             "a" | "am" => out.push_str(if hour24 < 12 { "am" } else { "pm" }),
-            "Z" | "z" => out.push_str("GMT"),
+            "Z" | "z" => out.push_str(&zone_label),
             other => out.push_str(other),
         }
     }

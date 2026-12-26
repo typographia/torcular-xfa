@@ -205,6 +205,14 @@ pub trait XfaScriptHost {
     fn formcalc_clock(&mut self) -> XfaFormCalcClock {
         crate::formcalc_builtins::default_clock()
     }
+
+    /// Local timezone offset in minutes east of UTC for FormCalc date/time
+    /// builtins (`Date()`, `Time()`, `Num2Time`, `Time2Num`, and zone labels).
+    /// The default is `0` (UTC).  Values outside `-840..=840` (UTC-14:00 to
+    /// UTC+14:00) are rejected when a FormCalc script runs.
+    fn formcalc_timezone_offset_minutes(&mut self) -> i32 {
+        0
+    }
 }
 
 impl<F> XfaScriptHost for F
@@ -917,12 +925,13 @@ fn execute_script<H: XfaScriptHost + ?Sized>(
         let before = state.clone();
         let mut script_writes: BTreeMap<String, String> = BTreeMap::new();
         let clock = host.formcalc_clock();
+        let timezone_offset_minutes = host.formcalc_timezone_offset_minutes();
         let calculated = {
             let mut host_call = |function: &str, args: &[String]| -> Result<String, String> {
                 host.formcalc_host_call(function, args)
                     .map_err(|error| error.to_string())
             };
-            formcalc::evaluate(
+            formcalc::evaluate_with_timezone(
                 &script.source,
                 entries,
                 repeatable_paths,
@@ -931,6 +940,7 @@ fn execute_script<H: XfaScriptHost + ?Sized>(
                 &mut script_writes,
                 defaults,
                 clock,
+                timezone_offset_minutes,
                 &mut host_call,
             )
         };
@@ -1930,6 +1940,7 @@ xfa.host.resetData()</script>
     fn formcalc_clock_and_network_follow_the_script_host_policy() {
         struct PolicyHost {
             clock: XfaFormCalcClock,
+            timezone_offset_minutes: i32,
             calls: Vec<(String, Vec<String>)>,
         }
         impl XfaScriptHost for PolicyHost {
@@ -1946,6 +1957,9 @@ xfa.host.resetData()</script>
             }
             fn formcalc_clock(&mut self) -> XfaFormCalcClock {
                 self.clock
+            }
+            fn formcalc_timezone_offset_minutes(&mut self) -> i32 {
+                self.timezone_offset_minutes
             }
         }
         const TEMPLATE: &str = r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
@@ -1982,6 +1996,7 @@ xfa.host.resetData()</script>
                 date_serial: 35139,
                 time_millis: 3_600_001,
             },
+            timezone_offset_minutes: 0,
             calls: Vec::new(),
         };
         let outcome = form
@@ -2000,6 +2015,42 @@ xfa.host.resetData()</script>
                 vec!["http://example.invalid/x".to_string()]
             )]
         );
+
+        let mut zoned = PolicyHost {
+            clock: XfaFormCalcClock {
+                date_serial: 35139,
+                time_millis: 23 * 3_600_000 + 30 * 60_000,
+            },
+            timezone_offset_minutes: 90,
+            calls: Vec::new(),
+        };
+        let outcome = form
+            .run_scripts(&[XfaScriptActivity::Initialize], &mut zoned)
+            .unwrap();
+        assert!(outcome.skipped.is_empty(), "{:?}", outcome.skipped);
+        assert_eq!(
+            outcome.value_for("A"),
+            Some("35140:3600000:Get:http://example.invalid/x")
+        );
+        assert_eq!(outcome.value_for("B"), Some("35140"));
+
+        let mut malformed = PolicyHost {
+            clock: XfaFormCalcClock {
+                date_serial: 35139,
+                time_millis: 0,
+            },
+            timezone_offset_minutes: 1441,
+            calls: Vec::new(),
+        };
+        let outcome = form
+            .run_scripts(&[XfaScriptActivity::Initialize], &mut malformed)
+            .unwrap();
+        assert!(outcome.updates.is_empty());
+        assert_eq!(outcome.skipped.len(), 2);
+        assert!(outcome
+            .skipped
+            .iter()
+            .all(|skip| skip.reason.contains("timezone offset")));
 
         let outcome = form
             .run_scripts(&[XfaScriptActivity::Initialize], &mut ())
