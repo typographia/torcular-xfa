@@ -28,6 +28,11 @@ use std::sync::Arc;
 
 pub mod image;
 pub mod layout;
+pub mod script;
+pub use script::{
+    XfaScriptActivity, XfaScriptError, XfaScriptExecution, XfaScriptHost, XfaScriptOutcome,
+    XfaScriptRequest, XfaScriptSkip,
+};
 
 use quick_xml::events::Event;
 use quick_xml::reader::Reader;
@@ -196,6 +201,9 @@ pub struct XfaForm {
     /// pdfium resolves `image href` against this tree before opening a linked
     /// file (CXFA_FFDoc::GetPDFNamedImage, cxfa_ffdoc.cpp:291-330).
     named_images: BTreeMap<String, Arc<Vec<u8>>>,
+    /// Runtime field values (e.g. updates produced by XFA scripts).  These
+    /// override the template value and datasets during layout.
+    runtime_values: BTreeMap<String, String>,
 }
 
 impl XfaForm {
@@ -242,7 +250,30 @@ impl XfaForm {
         Ok(Some(Self {
             packets,
             named_images,
+            runtime_values: BTreeMap::new(),
         }))
+    }
+
+    /// Runtime field values overlaid on the template/datasets during layout.
+    pub fn runtime_values(&self) -> &BTreeMap<String, String> {
+        &self.runtime_values
+    }
+
+    /// Returns a copy of the form with runtime field overrides (keyed by SOM
+    /// path, e.g. `form1.page1.TextField1`, or by a unique leaf name).
+    pub fn with_field_values(&self, values: impl IntoIterator<Item = (String, String)>) -> Self {
+        let mut form = self.clone();
+        form.runtime_values.extend(values);
+        form
+    }
+
+    /// Returns a copy of the form with script/dataset-style updates applied.
+    pub fn with_updates(&self, updates: &[XfaFieldValue]) -> Self {
+        self.with_field_values(
+            updates
+                .iter()
+                .map(|update| (update.path.clone(), update.value.clone())),
+        )
     }
 
     /// Decoded bytes of a `/Names /XFAImages` entry, by exact name.

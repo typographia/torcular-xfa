@@ -656,11 +656,11 @@ fn new_builder<'a>(
 // XML tree
 
 #[derive(Clone, Debug)]
-struct El {
-    name: String,
-    attrs: Vec<(String, String)>,
-    text: String,
-    children: Vec<El>,
+pub(crate) struct El {
+    pub(crate) name: String,
+    pub(crate) attrs: Vec<(String, String)>,
+    pub(crate) text: String,
+    pub(crate) children: Vec<El>,
     /// Font resolved from this node's own <font> plus its ancestors; filled by
     /// [inherit_fonts] before layout so inheritable XFA font properties reach
     /// every leaf.
@@ -668,18 +668,18 @@ struct El {
 }
 
 impl El {
-    fn attr(&self, name: &str) -> Option<&str> {
+    pub(crate) fn attr(&self, name: &str) -> Option<&str> {
         self.attrs
             .iter()
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.as_str())
     }
 
-    fn child(&self, name: &str) -> Option<&El> {
+    pub(crate) fn child(&self, name: &str) -> Option<&El> {
         self.children.iter().find(|child| child.name == name)
     }
 
-    fn kids<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a El> + 'a {
+    pub(crate) fn kids<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a El> + 'a {
         self.children.iter().filter(move |child| child.name == name)
     }
 
@@ -699,7 +699,7 @@ impl El {
         None
     }
 
-    fn all_text(&self) -> String {
+    pub(crate) fn all_text(&self) -> String {
         let mut out = self.text.clone();
         for child in &self.children {
             out.push_str(&child.all_text());
@@ -727,7 +727,7 @@ fn element_attrs(event: &quick_xml::events::BytesStart<'_>) -> Vec<(String, Stri
         .collect()
 }
 
-fn parse_xml(xml: &str) -> Result<El, XfaError> {
+pub(crate) fn parse_xml(xml: &str) -> Result<El, XfaError> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
     let mut stack: Vec<El> = Vec::new();
@@ -3285,7 +3285,9 @@ impl<'a> Builder<'a> {
                 item.ui = Some("comboButton".to_string());
                 self.items.push(item);
             }
-            if check_ui && check_state(node) {
+            if check_ui
+                && check_state_with(node, self.runtime_value(node).or_else(|| raw_value(node)))
+            {
                 let mut item = XfaItem::border(&name, to_pdf(content_box, self.page_height));
                 item.edge = Some(XfaEdgeStyle::Solid);
                 item.edge_thickness = 1.0;
@@ -4038,6 +4040,25 @@ impl<'a> Builder<'a> {
         })
     }
 
+    /// Runtime field value (script update) for this node, matched by exact
+    /// leaf name or shortest SOM suffix, mirroring datasets binding.
+    fn runtime_value(&self, node: &El) -> Option<String> {
+        let name = node.attr("name")?.trim();
+        if name.is_empty() {
+            return None;
+        }
+        if let Some(value) = self.form.runtime_values.get(name) {
+            return Some(value.clone());
+        }
+        let suffix = format!(".{name}");
+        self.form
+            .runtime_values
+            .iter()
+            .filter(|(path, _)| path.ends_with(&suffix))
+            .min_by_key(|(path, _)| path.len())
+            .map(|(_, value)| value.clone())
+    }
+
     /// Value text as the widget displays it: date/time values use the
     /// locale display picture (CXFA_Node::GetPictureContent, cxfa_node.cpp:
     /// 5013-5095), password edits show one bullet per character, and every
@@ -4050,6 +4071,9 @@ impl<'a> Builder<'a> {
                 .into_iter()
                 .find(|name| value.child(name).is_some())
         });
+        if let Some(raw) = self.runtime_value(node) {
+            return self.dataset_display(node, temporal, raw);
+        }
         if let Some(raw) = self.dataset_value(node) {
             return self.dataset_display(node, temporal, raw);
         }
@@ -4295,7 +4319,9 @@ impl<'a> Builder<'a> {
                     .collect()
             })
             .unwrap_or_default();
-        let selected = raw_value(node)
+        let selected = self
+            .runtime_value(node)
+            .or_else(|| raw_value(node))
             .and_then(|value| items.iter().position(|item| item.trim() == value.trim()));
         let inner = content_box.deflate(thickness, thickness, thickness, thickness);
         let bottom = inner.y + inner.h;
@@ -4423,8 +4449,8 @@ fn check_button_style(node: &El) -> (bool, &'static str) {
 /// (CXFA_Node::GetCheckState, cxfa_node.cpp:4217-4240).  A nil or empty
 /// value is off, and the second item is the neutral state, which the golden
 /// paints as nothing when allowNeutral is absent.
-fn check_state(node: &El) -> bool {
-    let Some(raw) = raw_value(node) else {
+fn check_state_with(node: &El, raw: Option<String>) -> bool {
+    let Some(raw) = raw else {
         return false;
     };
     let Some(items) = node.child("items") else {
@@ -5150,7 +5176,7 @@ pub fn image_format(data: &[u8]) -> XfaImageFormat {
     }
 }
 
-fn resolve_value(node: &El) -> Option<String> {
+pub(crate) fn resolve_value(node: &El) -> Option<String> {
     let value = node.child("value")?;
     for name in [
         "text", "date", "time", "dateTime", "integer", "float", "decimal", "boolean",
