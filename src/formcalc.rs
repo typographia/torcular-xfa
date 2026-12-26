@@ -3091,8 +3091,23 @@ mod tests {
             run(r#"Decode("68697E", "hex")"#, "form1.Total").unwrap(),
             "hi~"
         );
-        let error = run(r#"Encode("x", "json")"#, "form1.Total").unwrap_err();
-        assert!(error.contains("unsupported FormCalc encoding"), "{error}");
+        assert_eq!(
+            run(r#"Encode("a \"b\" \\ \n\t", "json")"#, "form1.Total").unwrap(),
+            "a \\\"b\\\" \\\\ \\n\\t"
+        );
+        assert_eq!(
+            run(r#"Decode("a \\\"b\\\" \\\\ \\n\\t", "json")"#, "form1.Total")
+                .unwrap(),
+            "a \"b\" \\ \n\t"
+        );
+        assert_eq!(
+            run(r#"Decode("\\u0041", "json")"#, "form1.Total").unwrap(),
+            "A"
+        );
+        assert_eq!(
+            run(r#"Decode("\\ud83d\\ude00", "json")"#, "form1.Total").unwrap(),
+            "😀"
+        );
 
         assert_eq!(
             run(r#"Decode("~%26^&*()_+|`{", "url")"#, "form1.Total").unwrap(),
@@ -3132,8 +3147,7 @@ mod tests {
             run(r#"Decode("|&zzzzzz;|", "html")"#, "form1.Total").unwrap(),
             "||"
         );
-        let error = run(r#"Decode("x", "json")"#, "form1.Total").unwrap_err();
-        assert!(error.contains("unsupported FormCalc encoding"), "{error}");
+        assert_eq!(run(r#"Decode("x", "json")"#, "form1.Total").unwrap(), "x");
     }
 
     #[test]

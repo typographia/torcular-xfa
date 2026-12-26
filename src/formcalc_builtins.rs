@@ -1101,6 +1101,7 @@ pub(crate) fn call(
                     TextEncoding::Xml => encode_xml(&source)?,
                     TextEncoding::Base64 => encode_base64(&source)?,
                     TextEncoding::Hex => encode_hex(&source)?,
+                    TextEncoding::Json => encode_json(&source)?,
                 }
             } else {
                 match encoding {
@@ -1109,6 +1110,7 @@ pub(crate) fn call(
                     TextEncoding::Xml => decode_markup(&source, false)?,
                     TextEncoding::Base64 => decode_base64(&source)?,
                     TextEncoding::Hex => decode_hex(&source)?,
+                    TextEncoding::Json => decode_json(&source)?,
                 }
             };
             Ok(Value::Text(check_string(output)?))
@@ -1178,6 +1180,7 @@ enum TextEncoding {
     Xml,
     Base64,
     Hex,
+    Json,
 }
 
 fn text_encoding(value: Option<&Value>) -> Result<TextEncoding, String> {
@@ -1191,6 +1194,7 @@ fn text_encoding(value: Option<&Value>) -> Result<TextEncoding, String> {
         "xml" => Ok(TextEncoding::Xml),
         "base64" | "b64" => Ok(TextEncoding::Base64),
         "hex" => Ok(TextEncoding::Hex),
+        "json" => Ok(TextEncoding::Json),
         other => Err(format!("unsupported FormCalc encoding {other:?}")),
     }
 }
@@ -1642,6 +1646,98 @@ fn encode_xml(source: &str) -> Result<String, String> {
         }
     }
     Ok(out)
+}
+
+fn encode_json(source: &str) -> Result<String, String> {
+    let mut out = String::new();
+    for ch in source.chars() {
+        match ch {
+            '"' => bounded_push(&mut out, "\\\"")?,
+            '\\' => bounded_push(&mut out, "\\\\")?,
+            '\u{08}' => bounded_push(&mut out, "\\b")?,
+            '\u{0c}' => bounded_push(&mut out, "\\f")?,
+            '\n' => bounded_push(&mut out, "\\n")?,
+            '\r' => bounded_push(&mut out, "\\r")?,
+            '\t' => bounded_push(&mut out, "\\t")?,
+            other if (other as u32) < 0x20 => {
+                bounded_push(&mut out, &format!("\\u{:04x}", other as u32))?;
+            }
+            other => bounded_push_char(&mut out, other)?,
+        }
+    }
+    Ok(out)
+}
+
+fn decode_json(source: &str) -> Result<String, String> {
+    let chars: Vec<char> = source.chars().collect();
+    let mut out = String::new();
+    let mut index = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch != '\\' {
+            bounded_push_char(&mut out, ch)?;
+            index += 1;
+            continue;
+        }
+        index += 1;
+        if index >= chars.len() {
+            break;
+        }
+        let escape = chars[index];
+        index += 1;
+        match escape {
+            '"' => bounded_push_char(&mut out, '"')?,
+            '\\' => bounded_push_char(&mut out, '\\')?,
+            '/' => bounded_push_char(&mut out, '/')?,
+            'b' => bounded_push_char(&mut out, '\u{08}')?,
+            'f' => bounded_push_char(&mut out, '\u{0c}')?,
+            'n' => bounded_push_char(&mut out, '\n')?,
+            'r' => bounded_push_char(&mut out, '\r')?,
+            't' => bounded_push_char(&mut out, '\t')?,
+            'u' => {
+                let Some(unit) = decode_hex_unit(&chars, &mut index) else {
+                    break;
+                };
+                let code = if (0xd800..=0xdbff).contains(&unit)
+                    && chars.get(index) == Some(&'\\')
+                    && chars.get(index + 1) == Some(&'u')
+                {
+                    let mut next_index = index + 2;
+                    let Some(low) = decode_hex_unit(&chars, &mut next_index) else {
+                        break;
+                    };
+                    if (0xdc00..=0xdfff).contains(&low) {
+                        index = next_index;
+                        0x10000 + ((u32::from(unit) - 0xd800) << 10)
+                            + (u32::from(low) - 0xdc00)
+                    } else {
+                        break;
+                    }
+                } else {
+                    u32::from(unit)
+                };
+                let Some(decoded) = char::from_u32(code) else {
+                    break;
+                };
+                bounded_push_char(&mut out, decoded)?;
+            }
+            other => bounded_push_char(&mut out, other)?,
+        }
+    }
+    Ok(out)
+}
+
+fn decode_hex_unit(chars: &[char], index: &mut usize) -> Option<u16> {
+    if *index + 4 > chars.len() {
+        return None;
+    }
+    let mut unit = 0u16;
+    for offset in 0..4 {
+        let digit = chars[*index + offset].to_digit(16)?;
+        unit = (unit << 4) | digit as u16;
+    }
+    *index += 4;
+    Some(unit)
 }
 
 fn decode_url(source: &str) -> Result<String, String> {
