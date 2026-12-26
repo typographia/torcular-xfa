@@ -3186,6 +3186,17 @@ fn format_value(pattern: &str, value: &Value, locale: &str) -> Result<String, St
         return format_date(pattern, year, month, day, locale);
     }
     let mut numeric = number(value);
+    let sections: Vec<&str> = pattern.split(';').collect();
+    let (pattern, explicit_negative) = if numeric < 0.0 && sections.len() >= 2 {
+        (sections[1], true)
+    } else if numeric == 0.0 && sections.len() >= 3 {
+        (sections[2], false)
+    } else {
+        (sections[0], false)
+    };
+    if explicit_negative {
+        numeric = numeric.abs();
+    }
     if pattern.contains('%') {
         numeric *= 100.0;
     }

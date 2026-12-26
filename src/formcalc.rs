@@ -2344,6 +2344,14 @@ mod tests {
             run("Format(\"0.0%\", -0.125)", "form1.Total").unwrap(),
             "-12.5%"
         );
+        assert_eq!(
+            run("Format(\"$#,##0.00;($#,##0.00)\", -1234.56)", "form1.Total").unwrap(),
+            "($1,234.56)"
+        );
+        assert_eq!(
+            run("Format(\"0.0;(0.0)\", 12.34)", "form1.Total").unwrap(),
+            "12.3"
+        );
     }
 
     #[test]
