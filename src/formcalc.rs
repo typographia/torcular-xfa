@@ -627,6 +627,8 @@ impl Interpreter<'_, '_, '_> {
             self.parse_for()
         } else if self.peek_keyword("foreach") {
             self.parse_foreach()
+        } else if self.peek_keyword("do") {
+            self.parse_do_block()
         } else if self.peek_keyword("func") {
             self.parse_function()
         } else if self.peek_keyword("var") {
@@ -1197,6 +1199,22 @@ impl Interpreter<'_, '_, '_> {
             }
             _ => false,
         }
+    }
+
+    fn parse_do_block(&mut self) -> Result<Option<Value>, String> {
+        self.enter()?;
+        let result = (|| {
+            if !self.bump_keyword("do") {
+                return Err("expected do".to_string());
+            }
+            let value = self.parse_block(&["end"])?;
+            if !self.bump_keyword("end") {
+                return Err("expected end".to_string());
+            }
+            Ok(value)
+        })();
+        self.leave();
+        result
     }
 
     fn parse_return(&mut self) -> Result<Option<Value>, String> {
@@ -2336,6 +2354,22 @@ mod tests {
             )
             .unwrap(),
             "1"
+        );
+        assert_eq!(
+            run(
+                "do\n  form1.Total = 4\n  form1.Total = form1.Total + 3\nend",
+                "form1.Total"
+            )
+            .unwrap(),
+            "7"
+        );
+        assert_eq!(
+            run(
+                "if (false) then do form1.Total = 99 end endif\ndo form1.Total = 8 end",
+                "form1.Total"
+            )
+            .unwrap(),
+            "8"
         );
     }
 
