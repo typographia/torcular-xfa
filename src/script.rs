@@ -1238,6 +1238,9 @@ fn build_program(
     program.push_str(&js_string_literal(&script.target_path));
     program.push_str("] || null;\n");
     program.push_str(
+        "if (__xfa_target) { xfa.event.target = __xfa_target; xfa.event.fullText = __xfa_get(__xfa_target.path); xfa.event.prevText = xfa.event.fullText; }\n",
+    );
+    program.push_str(
         "var __xfa_result = (function () { return eval(__xfa_source); }).call(__xfa_target);\n",
     );
     if capture_result {
