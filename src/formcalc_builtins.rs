@@ -3157,6 +3157,23 @@ fn format_time(pattern: &str, millis: i64, zone_offset_minutes: i32) -> Result<S
 }
 
 fn format_value(pattern: &str, value: &Value, locale: &str) -> Result<String, String> {
+    let time_like = !pattern.contains('9')
+        && !pattern.contains('$')
+        && !pattern.contains('Y')
+        && !pattern.contains('D')
+        && pattern
+            .chars()
+            .any(|ch| matches!(ch, 'H' | 'h' | 'K' | 'k'))
+        && pattern
+            .chars()
+            .any(|ch| matches!(ch, 'M' | 'm' | 'S' | 's'));
+    if time_like {
+        let millis = match value {
+            Value::Number(number) => number.trunc() as i64,
+            other => other.text()?.trim().parse::<f64>().map(|v| v.trunc() as i64).unwrap_or(0),
+        };
+        return format_time(pattern, millis, 0);
+    }
     let date_like = pattern
         .chars()
         .any(|ch| matches!(ch, 'Y' | 'D') || (ch == 'M' && pattern.matches('M').count() > 1))

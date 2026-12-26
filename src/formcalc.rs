@@ -2355,6 +2355,14 @@ mod tests {
             run("Format(\"0.0;(0.0)\", 12.34)", "form1.Total").unwrap(),
             "12.3"
         );
+        assert_eq!(
+            run("Format(\"HH:MM:SS\", 3661000)", "form1.Total").unwrap(),
+            "01:01:01"
+        );
+        assert_eq!(
+            run("Format(\"h:MM A\", 46800000)", "form1.Total").unwrap(),
+            "1:00 PM"
+        );
     }
 
     #[test]
