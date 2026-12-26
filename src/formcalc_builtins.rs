@@ -1059,12 +1059,16 @@ pub(crate) fn call(
                     TextEncoding::Url => encode_url(&source)?,
                     TextEncoding::Html => encode_html(&source)?,
                     TextEncoding::Xml => encode_xml(&source)?,
+                    TextEncoding::Base64 => encode_base64(&source)?,
+                    TextEncoding::Hex => encode_hex(&source)?,
                 }
             } else {
                 match encoding {
                     TextEncoding::Url => decode_url(&source)?,
                     TextEncoding::Html => decode_markup(&source, true)?,
                     TextEncoding::Xml => decode_markup(&source, false)?,
+                    TextEncoding::Base64 => decode_base64(&source)?,
+                    TextEncoding::Hex => decode_hex(&source)?,
                 }
             };
             Ok(Value::Text(check_string(output)?))
@@ -1132,6 +1136,8 @@ enum TextEncoding {
     Url,
     Html,
     Xml,
+    Base64,
+    Hex,
 }
 
 fn text_encoding(value: Option<&Value>) -> Result<TextEncoding, String> {
@@ -1143,6 +1149,8 @@ fn text_encoding(value: Option<&Value>) -> Result<TextEncoding, String> {
         "" | "url" => Ok(TextEncoding::Url),
         "html" => Ok(TextEncoding::Html),
         "xml" => Ok(TextEncoding::Xml),
+        "base64" | "b64" => Ok(TextEncoding::Base64),
+        "hex" => Ok(TextEncoding::Hex),
         other => Err(format!("unsupported FormCalc encoding {other:?}")),
     }
 }
@@ -1414,6 +1422,118 @@ fn html_entity_code(name: &str) -> Option<u32> {
         .iter()
         .find(|&&(_, entity_name)| entity_name == name)
         .map(|&(code, _)| code)
+}
+
+fn encode_hex(source: &str) -> Result<String, String> {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(source.len().saturating_mul(2));
+    for byte in source.as_bytes() {
+        bounded_push_char(&mut out, char::from(DIGITS[usize::from(byte >> 4)]))?;
+        bounded_push_char(&mut out, char::from(DIGITS[usize::from(byte & 0x0f)]))?;
+    }
+    Ok(out)
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_hex(source: &str) -> Result<String, String> {
+    let bytes = source.as_bytes();
+    if bytes.len() % 2 != 0 {
+        return Err("Decode: hex input has an odd number of digits".to_string());
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let high = hex_digit(pair[0])
+            .ok_or_else(|| "Decode: invalid hex digit".to_string())?;
+        let low =
+            hex_digit(pair[1]).ok_or_else(|| "Decode: invalid hex digit".to_string())?;
+        out.push((high << 4) | low);
+    }
+    String::from_utf8(out).map_err(|_| "Decode: hex input is not valid UTF-8".to_string())
+}
+
+fn encode_base64(source: &str) -> Result<String, String> {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let group = (u32::from(chunk[0]) << 16)
+            | (u32::from(chunk.get(1).copied().unwrap_or(0)) << 8)
+            | u32::from(chunk.get(2).copied().unwrap_or(0));
+        bounded_push_char(&mut out, char::from(TABLE[((group >> 18) & 63) as usize]))?;
+        bounded_push_char(&mut out, char::from(TABLE[((group >> 12) & 63) as usize]))?;
+        if chunk.len() > 1 {
+            bounded_push_char(&mut out, char::from(TABLE[((group >> 6) & 63) as usize]))?;
+        } else {
+            bounded_push_char(&mut out, '=')?;
+        }
+        if chunk.len() > 2 {
+            bounded_push_char(&mut out, char::from(TABLE[(group & 63) as usize]))?;
+        } else {
+            bounded_push_char(&mut out, '=')?;
+        }
+    }
+    Ok(out)
+}
+
+fn base64_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn decode_base64(source: &str) -> Result<String, String> {
+    let cleaned: Vec<u8> = source
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
+    if cleaned.len() % 4 != 0 {
+        return Err("Decode: base64 length must be a multiple of four".to_string());
+    }
+    let mut out = Vec::with_capacity(cleaned.len() / 4 * 3);
+    for (index, chunk) in cleaned.chunks_exact(4).enumerate() {
+        let last = index + 1 == cleaned.len() / 4;
+        let pad = chunk.iter().filter(|byte| **byte == b'=').count();
+        if pad > 2 || (pad > 0 && !last) {
+            return Err("Decode: invalid base64 padding".to_string());
+        }
+        let a = base64_digit(chunk[0]).ok_or_else(|| "Decode: invalid base64 byte".to_string())?;
+        let b = base64_digit(chunk[1]).ok_or_else(|| "Decode: invalid base64 byte".to_string())?;
+        let c = if chunk[2] == b'=' {
+            0
+        } else {
+            base64_digit(chunk[2]).ok_or_else(|| "Decode: invalid base64 byte".to_string())?
+        };
+        let d = if chunk[3] == b'=' {
+            0
+        } else {
+            base64_digit(chunk[3]).ok_or_else(|| "Decode: invalid base64 byte".to_string())?
+        };
+        if (chunk[2] == b'=' && chunk[3] != b'=') || (pad == 2 && chunk[2] != b'=') {
+            return Err("Decode: invalid base64 padding".to_string());
+        }
+        let group = (u32::from(a) << 18) | (u32::from(b) << 12) | (u32::from(c) << 6) | u32::from(d);
+        out.push(((group >> 16) & 0xff) as u8);
+        if chunk[2] != b'=' {
+            out.push(((group >> 8) & 0xff) as u8);
+        }
+        if chunk[3] != b'=' {
+            out.push((group & 0xff) as u8);
+        }
+    }
+    String::from_utf8(out).map_err(|_| "Decode: base64 input is not valid UTF-8".to_string())
 }
 
 fn encode_url(source: &str) -> Result<String, String> {

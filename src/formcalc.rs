@@ -2302,7 +2302,23 @@ mod tests {
             "&otilde;"
         );
         assert_eq!(run(r#"Encode(null, "url")"#, "form1.Total").unwrap(), "");
-        let error = run(r#"Encode("x", "base64")"#, "form1.Total").unwrap_err();
+        assert_eq!(
+            run(r#"Encode("hello", "base64")"#, "form1.Total").unwrap(),
+            "aGVsbG8="
+        );
+        assert_eq!(
+            run(r#"Decode("aGVsbG8=", "base64")"#, "form1.Total").unwrap(),
+            "hello"
+        );
+        assert_eq!(
+            run(r#"Encode("hi~", "hex")"#, "form1.Total").unwrap(),
+            "68697e"
+        );
+        assert_eq!(
+            run(r#"Decode("68697E", "hex")"#, "form1.Total").unwrap(),
+            "hi~"
+        );
+        let error = run(r#"Encode("x", "json")"#, "form1.Total").unwrap_err();
         assert!(error.contains("unsupported FormCalc encoding"), "{error}");
 
         assert_eq!(
