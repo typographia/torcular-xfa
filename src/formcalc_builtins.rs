@@ -2056,7 +2056,7 @@ fn parse_formatted(pattern: &str, value: &str) -> Result<Value, String> {
             let inner = &pattern[prefix.len()..pattern.len() - 1];
             return match kind {
                 "text" => Ok(Value::Text(check_string(value.to_string())?)),
-                "num" => parse_numeric_result(value),
+                "num" => parse_numeric_pattern(inner, value),
                 "date" => parse_date_result(inner, value),
                 "time" => parse_time_result(inner, value),
                 "datetime" => parse_datetime_result(inner, value),
@@ -2098,7 +2098,21 @@ fn parse_formatted(pattern: &str, value: &str) -> Result<Value, String> {
     if date_like {
         return parse_date_result(pattern, value);
     }
-    parse_numeric_result(value)
+    parse_numeric_pattern(pattern, value)
+}
+
+fn parse_numeric_pattern(pattern: &str, value: &str) -> Result<Value, String> {
+    match parse_numeric_value(value) {
+        Some(number) => {
+            let scaled = if pattern.contains('%') {
+                number / 100.0
+            } else {
+                number
+            };
+            numeric_value(scaled)
+        }
+        None => Ok(Value::Text(String::new())),
+    }
 }
 
 fn parse_date_result(pattern: &str, value: &str) -> Result<Value, String> {
@@ -3091,7 +3105,10 @@ fn format_value(pattern: &str, value: &Value, locale: &str) -> Result<String, St
         let (year, month, day) = serial_to_date(serial);
         return format_date(pattern, year, month, day, locale);
     }
-    let numeric = number(value);
+    let mut numeric = number(value);
+    if pattern.contains('%') {
+        numeric *= 100.0;
+    }
     if !pattern.chars().any(|ch| ch.is_ascii_digit())
         && !pattern.contains('#')
         && !pattern.contains('$')

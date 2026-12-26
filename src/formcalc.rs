@@ -2336,6 +2336,14 @@ mod tests {
             run("Format(\"$9,999,999.99\", 1234567.89)", "form1.Total").unwrap(),
             "$1,234,567.89"
         );
+        assert_eq!(
+            run("Format(\"0.00%\", 0.5)", "form1.Total").unwrap(),
+            "50.00%"
+        );
+        assert_eq!(
+            run("Format(\"0.0%\", -0.125)", "form1.Total").unwrap(),
+            "-12.5%"
+        );
     }
 
     #[test]
@@ -3033,6 +3041,14 @@ mod tests {
         assert_eq!(
             run(r#"Parse("$9,999,999.99", "$1,234,567.89")"#, "form1.Total").unwrap(),
             "1234567.89"
+        );
+        assert_eq!(
+            run(r#"Parse("0.00%", "50.00%")"#, "form1.Total").unwrap(),
+            "0.5"
+        );
+        assert_eq!(
+            run(r#"Parse("num{0.0%}", "-12.5%")"#, "form1.Total").unwrap(),
+            "-0.125"
         );
         assert_eq!(
             run(r#"Parse("$9,999,999.99", "-$1,234,567.89")"#, "form1.Total").unwrap(),
