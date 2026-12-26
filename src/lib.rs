@@ -26,9 +26,11 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
+mod formcalc;
 pub mod image;
 pub mod layout;
 pub mod script;
+mod som;
 pub use script::{
     XfaScriptActivity, XfaScriptError, XfaScriptExecution, XfaScriptHost, XfaScriptOutcome,
     XfaScriptRequest, XfaScriptSkip,

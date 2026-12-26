@@ -17,12 +17,14 @@
 //! exposes PDF user space (bottom-left, y up, points), so a painter can push
 //! the boxes straight into a display list.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use quick_xml::events::Event;
 use quick_xml::reader::Reader;
 use quick_xml::XmlVersion;
 
+use crate::som::{canonicalize_path, format_som_path, unindexed_path, PathEntry, PathSegment};
 use crate::{XfaDatasetNode, XfaError, XfaForm};
 
 /// XFA default font size (cxfa_font.cpp:40, GetFontSize falls back to 10).
@@ -649,7 +651,96 @@ fn new_builder<'a>(
         pending_table: None,
         pending_repeat: None,
         pending_fragment: None,
+        runtime_values: BTreeMap::new(),
+        repeatable_paths: BTreeSet::new(),
+        path: Vec::new(),
+        excl_values: Vec::new(),
     }
+}
+
+fn collect_template_paths(
+    node: &El,
+    parent_path: &str,
+    entries: &mut Vec<PathEntry>,
+    seen: &mut BTreeSet<String>,
+    repeatable: &mut BTreeSet<String>,
+) {
+    let own_name = node.attr("name").map(str::trim).unwrap_or("");
+    let path = if own_name.is_empty() {
+        parent_path.to_string()
+    } else if parent_path.is_empty() {
+        own_name.to_string()
+    } else {
+        format!("{parent_path}.{own_name}")
+    };
+    if !own_name.is_empty()
+        && !path.is_empty()
+        && matches!(
+            node.name.as_str(),
+            "field" | "draw" | "subform" | "exclGroup"
+        )
+        && seen.insert(path.clone())
+    {
+        entries.push(PathEntry::new(path.clone(), own_name.to_string()));
+    }
+    if node.name == "subform"
+        && !own_name.is_empty()
+        && !path.is_empty()
+        && repeated_occur(node).is_some()
+    {
+        repeatable.insert(path.clone());
+    }
+    for child in &node.children {
+        collect_template_paths(child, &path, entries, seen, repeatable);
+    }
+}
+
+fn find_node_path(el: &El, target: &El, path: &mut Vec<PathSegment>) -> bool {
+    let own_name = el.attr("name").map(str::trim).unwrap_or("");
+    let pushed = if own_name.is_empty() {
+        false
+    } else {
+        path.push(PathSegment {
+            name: own_name.to_string(),
+            index: None,
+        });
+        true
+    };
+    if std::ptr::eq(el, target) {
+        return true;
+    }
+    for child in &el.children {
+        if find_node_path(child, target, path) {
+            return true;
+        }
+    }
+    if pushed {
+        path.pop();
+    }
+    false
+}
+
+fn node_path_prefix(template: &El, target: &El) -> Vec<PathSegment> {
+    let mut path = Vec::new();
+    if find_node_path(template, target, &mut path) {
+        path
+    } else {
+        Vec::new()
+    }
+}
+
+fn normalize_runtime_values(
+    raw: &BTreeMap<String, String>,
+    entries: &[PathEntry],
+    repeatable: &BTreeSet<String>,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (key, value) in raw {
+        if let Some(canonical) = canonicalize_path(key, entries, "", repeatable) {
+            out.insert(canonical, value.clone());
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -763,6 +854,18 @@ pub(crate) fn parse_xml(xml: &str) -> Result<El, XfaError> {
             Ok(Event::CData(text)) => {
                 if let Some(current) = stack.last_mut() {
                     current.text.push_str(text.into_inner().as_ref());
+                }
+            }
+            Ok(Event::GeneralRef(reference)) => {
+                if let Some(current) = stack.last_mut() {
+                    match reference.resolve_char_ref() {
+                        Ok(Some(character)) => current.text.push(character),
+                        _ => {
+                            current.text.push('&');
+                            current.text.push_str(reference.as_ref());
+                            current.text.push(';');
+                        }
+                    }
                 }
             }
             Ok(Event::End(_)) => {
@@ -1026,6 +1129,13 @@ struct Occur {
 
 /// Occurrence of a subform that may repeat: more than one instance is allowed
 /// (`max != 1`) or more than one is created up front (`initial > 1`).
+/// Whether a template subform carries an `<occur>` that permits or creates
+/// more than one instance.  Shared with script path resolution so indexed
+/// SOM paths bind to repeated containers.
+pub(crate) fn node_is_repeatable_subform(subform: &El) -> bool {
+    repeated_occur(subform).is_some()
+}
+
 fn repeated_occur(subform: &El) -> Option<Occur> {
     let occur = subform.child("occur")?;
     let number = |attr: &str| {
@@ -1137,6 +1247,14 @@ struct Builder<'a> {
     /// boundary; it continues before any remaining whole instance.  Only the
     /// body flow sets it.
     pending_fragment: Option<PendingFragment>,
+    /// Runtime values normalized to canonical indexed SOM paths.
+    runtime_values: BTreeMap<String, String>,
+    /// Canonical paths of template nodes that carry an `<occur>` repeat.
+    repeatable_paths: BTreeSet<String>,
+    /// SOM path of the node currently being laid out.
+    path: Vec<PathSegment>,
+    /// Runtime rawValue of enclosing exclGroup containers, if any.
+    excl_values: Vec<Option<String>>,
 }
 
 /// One row kept for a table fragment: the element plus the column widths
@@ -1155,6 +1273,7 @@ struct PendingTable {
     table_name: String,
     rows: Vec<TableRowPlan>,
     scope: Option<XfaDatasetNode>,
+    path: Vec<PathSegment>,
 }
 
 /// The tail of a repeated subform that continues on the next page.  Each
@@ -1164,6 +1283,7 @@ struct PendingTable {
 #[derive(Clone, Debug)]
 struct PendingRepeat {
     subform: El,
+    path: Vec<PathSegment>,
     /// Flow geometry of the subform: x and width are reused, y is the first
     /// page's start (continuation pages restart at the content area top).
     pos: Tr,
@@ -1181,6 +1301,7 @@ struct PendingRepeat {
 #[derive(Clone, Debug)]
 struct PendingFragment {
     subform: El,
+    path: Vec<PathSegment>,
     /// Instance flow geometry: x and width are reused, y is unused (the
     /// continuation restarts at the content area top).
     pos: Tr,
@@ -1191,7 +1312,44 @@ struct PendingFragment {
 }
 
 impl<'a> Builder<'a> {
+    fn prepare_template(&mut self, template: &El) {
+        let mut entries = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut repeatable = BTreeSet::new();
+        collect_template_paths(template, "", &mut entries, &mut seen, &mut repeatable);
+        self.runtime_values = normalize_runtime_values(&self.form.runtime_values, &entries, &repeatable);
+        self.repeatable_paths = repeatable;
+    }
+
+    fn push_path(&mut self, name: &str) -> bool {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        self.path.push(PathSegment {
+            name: trimmed.to_string(),
+            index: None,
+        });
+        true
+    }
+
+    fn pop_path(&mut self) {
+        self.path.pop();
+    }
+
+    fn set_top_index(&mut self, index: Option<usize>) -> Option<usize> {
+        match self.path.last_mut() {
+            Some(segment) => std::mem::replace(&mut segment.index, index),
+            None => None,
+        }
+    }
+
+    fn current_indexed_path(&self) -> String {
+        format_som_path(&self.path)
+    }
+
     fn run(&mut self, template: &El, page_number: u32, page_count: u32) -> Result<(), XfaError> {
+        self.prepare_template(template);
         let page_set = template
             .find("pageSet", 4)
             .ok_or_else(|| XfaError::Malformed("template has no pageSet".to_string()))?;
@@ -1269,13 +1427,17 @@ impl<'a> Builder<'a> {
                 w: cw,
                 h: ch,
             };
+            self.path = node_path_prefix(template, area);
             self.walk_container(area, furniture_area);
+            self.path.clear();
         }
 
         // Body flow is only laid out on page 1: splitting it at breakBefore
         // and continuing on later pages is the next pagination slice.
         if page_number <= 1 {
+            self.path = node_path_prefix(template, body);
             self.walk_container(body, body_area);
+            self.path.clear();
         } else {
             self.warn(format!(
                 "page {page_number} of {page_count}: body content is not paginated; only the pageArea's own children are laid out"
@@ -1292,6 +1454,7 @@ impl<'a> Builder<'a> {
     /// child is never split.  Pages past the template count reuse a rest/any/
     /// last area and warn.
     fn run_pages(&mut self, template: &El) -> Result<Vec<XfaLayoutPage>, XfaError> {
+        self.prepare_template(template);
         let page_set = template
             .find("pageSet", 4)
             .ok_or_else(|| XfaError::Malformed("template has no pageSet".to_string()))?;
@@ -1354,6 +1517,7 @@ impl<'a> Builder<'a> {
                 .unwrap_or(0.0)
         };
 
+        let body_prefix = node_path_prefix(template, body);
         let mut pages = Vec::new();
         let mut page_number = 1u32;
         let mut next_child = 0usize;
@@ -1410,8 +1574,11 @@ impl<'a> Builder<'a> {
                     w: cw,
                     h: ch,
                 };
+                self.path = node_path_prefix(template, area);
                 self.walk_container(area, furniture_area);
+                self.path.clear();
             }
+            self.path = body_prefix.clone();
 
             let flow = Tr {
                 x: cx,
@@ -1427,6 +1594,7 @@ impl<'a> Builder<'a> {
             );
 
             if !paginate && page_number == 1 {
+                self.path = body_prefix.clone();
                 self.walk_container(body, flow);
             }
 
@@ -1615,6 +1783,21 @@ impl<'a> Builder<'a> {
     /// behaviour, `table` and `row` own their child geometry, and a layout
     /// this slice does not implement falls back to `tb` with a warning.
     fn walk_container(&mut self, container: &El, area: Tr) -> f64 {
+        let pushed = if container.name == "exclGroup" {
+            let value = self.runtime_lookup_path(&self.current_indexed_path());
+            self.excl_values.push(value);
+            true
+        } else {
+            false
+        };
+        let result = self.walk_container_inner(container, area);
+        if pushed {
+            self.excl_values.pop();
+        }
+        result
+    }
+
+    fn walk_container_inner(&mut self, container: &El, area: Tr) -> f64 {
         match container.attr("layout") {
             None | Some("tb") => {}
             Some("table") => return self.layout_table(container, area, false, false),
@@ -1636,6 +1819,31 @@ impl<'a> Builder<'a> {
     /// table split at row boundaries and a repeated instance split at its
     /// direct-child boundaries.
     fn walk_tb_child(
+        &mut self,
+        child: &El,
+        area: Tr,
+        cursor_y: f64,
+        split_flow: bool,
+        at_flow_top: bool,
+        paginate_repeat: bool,
+    ) -> (f64, f64) {
+        let pushed = if matches!(
+            child.name.as_str(),
+            "field" | "draw" | "subform" | "exclGroup"
+        ) {
+            self.push_path(child.attr("name").unwrap_or(""))
+        } else {
+            false
+        };
+        let result =
+            self.walk_tb_child_inner(child, area, cursor_y, split_flow, at_flow_top, paginate_repeat);
+        if pushed {
+            self.pop_path();
+        }
+        result
+    }
+
+    fn walk_tb_child_inner(
         &mut self,
         child: &El,
         area: Tr,
@@ -1979,7 +2187,7 @@ impl<'a> Builder<'a> {
     /// pictures), mirroring the branches in [Self::layout_leaf].
     fn leaf_value_text(&mut self, node: &El) -> Option<String> {
         if node.name == "draw" {
-            resolve_value(node)
+            self.runtime_value(node).or_else(|| resolve_value(node))
         } else {
             self.display_value(node)
         }
@@ -2088,7 +2296,7 @@ impl<'a> Builder<'a> {
                     ..pos
                 }
             };
-            self.place_repeat_instance(subform, instance, instances.get(index).cloned());
+            self.place_repeat_instance(subform, instance, instances.get(index).cloned(), index);
         }
         total
     }
@@ -2099,11 +2307,14 @@ impl<'a> Builder<'a> {
         subform: &El,
         rect: Tr,
         data: Option<crate::XfaDatasetNode>,
+        index: usize,
     ) {
         let saved = std::mem::replace(&mut self.data_scope, data);
+        let saved_index = self.set_top_index(Some(index));
         self.instance_depth += 1;
         self.walk_container(subform, rect);
         self.instance_depth -= 1;
+        self.set_top_index(saved_index);
         self.data_scope = saved;
     }
 
@@ -2158,6 +2369,7 @@ impl<'a> Builder<'a> {
                     subform,
                     Tr { y, h: pitch, ..pos },
                     instances.get(index).cloned(),
+                    index,
                 );
                 y += pitch;
                 index += 1;
@@ -2175,12 +2387,18 @@ impl<'a> Builder<'a> {
                 0,
                 limit,
                 pos.y <= area.y + 1e-6,
+                Some(index),
             );
             y = cursor;
             index += 1;
             if next_child < child_count {
+                let mut fragment_path = self.path.clone();
+                if let Some(last) = fragment_path.last_mut() {
+                    last.index = Some(index - 1);
+                }
                 self.pending_fragment = Some(PendingFragment {
                     subform: subform.clone(),
+                    path: fragment_path,
                     pos,
                     data: instances.get(index - 1).cloned(),
                     next_child,
@@ -2207,6 +2425,7 @@ impl<'a> Builder<'a> {
                     ..pos
                 },
                 instances.first().cloned(),
+                0,
             );
             y = pos.y + pitch;
             index = 1;
@@ -2215,6 +2434,7 @@ impl<'a> Builder<'a> {
         if index < count {
             self.pending_repeat = Some(PendingRepeat {
                 subform: subform.clone(),
+                path: self.path.clone(),
                 pos,
                 instances,
                 count,
@@ -2242,7 +2462,9 @@ impl<'a> Builder<'a> {
         start: usize,
         limit: f64,
         force_first: bool,
+        instance_index: Option<usize>,
     ) -> (f64, usize) {
+        let saved_top_index = instance_index.map(|index| self.set_top_index(Some(index)));
         let children = flow_children(subform);
         // Mirror walk_tb: the instance margin insets its child area.
         let margin = subform.child("margin");
@@ -2300,6 +2522,9 @@ impl<'a> Builder<'a> {
         }
         self.instance_depth -= 1;
         self.data_scope = saved;
+        if let Some(saved_index) = saved_top_index {
+            self.set_top_index(saved_index);
+        }
         (cursor, index)
     }
 
@@ -2327,6 +2552,7 @@ impl<'a> Builder<'a> {
             .map(|value| area.x + value)
             .unwrap_or(area.x);
         let w = measure_attr(child, "w").unwrap_or(area.w);
+        let pushed = self.push_path(child.attr("name").unwrap_or(""));
         let height = self.walk_container(
             child,
             Tr {
@@ -2336,6 +2562,9 @@ impl<'a> Builder<'a> {
                 h: (limit - area.y).max(0.0),
             },
         );
+        if pushed {
+            self.pop_path();
+        }
         self.items.truncate(items);
         self.warnings.truncate(warnings);
         Some(height.max(0.0))
@@ -2347,6 +2576,7 @@ impl<'a> Builder<'a> {
         let Some(pending) = self.pending_fragment.take() else {
             return (start_y, true);
         };
+        let saved_path = std::mem::replace(&mut self.path, pending.path.clone());
         let limit = area.y + area.h;
         let total = flow_children(&pending.subform).len();
         let (y, next_child) = self.place_instance_slice(
@@ -2359,15 +2589,19 @@ impl<'a> Builder<'a> {
             pending.next_child,
             limit,
             start_y <= area.y + 1e-6,
+            None,
         );
-        if next_child < total {
+        let result = if next_child < total {
             self.pending_fragment = Some(PendingFragment {
                 next_child,
                 ..pending
             });
-            return (y, false);
-        }
-        (y, true)
+            (y, false)
+        } else {
+            (y, true)
+        };
+        self.path = saved_path;
+        result
     }
 
     /// Places the queued instances from `start_y` down.  Returns the new
@@ -2379,86 +2613,101 @@ impl<'a> Builder<'a> {
         let Some(mut pending) = self.pending_repeat.take() else {
             return (start_y, true, false);
         };
-        let limit = area.y + area.h;
-        let mut y = start_y;
-        let mut placed = 0usize;
-        while pending.next < pending.count {
-            if y + pending.pitch <= limit + 1e-6 {
-                self.place_repeat_instance(
-                    &pending.subform,
-                    Tr {
-                        y,
-                        h: pending.pitch,
-                        ..pending.pos
-                    },
-                    pending.instances.get(pending.next).cloned(),
-                );
-                pending.next += 1;
-                y += pending.pitch;
-                placed += 1;
-                continue;
-            }
-            if split && instance_splittable(&pending.subform) {
-                let total = flow_children(&pending.subform).len();
-                let instance = pending.instances.get(pending.next).cloned();
-                let (cursor, next_child) = self.place_instance_slice(
-                    &pending.subform,
-                    Tr { y, ..pending.pos },
-                    instance.clone(),
-                    0,
-                    limit,
-                    y <= area.y + 1e-6,
-                );
-                y = cursor;
-                pending.next += 1;
-                placed += 1;
-                if next_child < total {
-                    self.pending_fragment = Some(PendingFragment {
-                        subform: pending.subform.clone(),
-                        pos: pending.pos,
-                        data: instance,
-                        next_child,
-                    });
-                    // The rest of the stack waits behind the split instance.
-                    self.pending_repeat = Some(pending);
-                    return (y, false, true);
+        let saved_path = std::mem::replace(&mut self.path, pending.path.clone());
+        let result = (|| {
+            let limit = area.y + area.h;
+            let mut y = start_y;
+            let mut placed = 0usize;
+            while pending.next < pending.count {
+                if y + pending.pitch <= limit + 1e-6 {
+                    let next_index = pending.next;
+                    self.place_repeat_instance(
+                        &pending.subform,
+                        Tr {
+                            y,
+                            h: pending.pitch,
+                            ..pending.pos
+                        },
+                        pending.instances.get(next_index).cloned(),
+                        next_index,
+                    );
+                    pending.next += 1;
+                    y += pending.pitch;
+                    placed += 1;
+                    continue;
                 }
-                continue;
-            }
-            break;
-        }
-        if pending.next < pending.count {
-            if placed == 0 {
-                if start_y > area.y + 1e-6 {
-                    // The space left below an earlier fragment cannot hold a
-                    // whole instance; continue it on the next page.
-                    self.pending_repeat = Some(pending);
-                    return (start_y, false, true);
+                if split && instance_splittable(&pending.subform) {
+                    let total = flow_children(&pending.subform).len();
+                    let next_index = pending.next;
+                    let instance = pending.instances.get(next_index).cloned();
+                    let (cursor, next_child) = self.place_instance_slice(
+                        &pending.subform,
+                        Tr { y, ..pending.pos },
+                        instance.clone(),
+                        0,
+                        limit,
+                        y <= area.y + 1e-6,
+                        Some(next_index),
+                    );
+                    y = cursor;
+                    pending.next += 1;
+                    placed += 1;
+                    if next_child < total {
+                        let mut fragment_path = pending.path.clone();
+                        if let Some(last) = fragment_path.last_mut() {
+                            last.index = Some(next_index);
+                        }
+                        self.pending_fragment = Some(PendingFragment {
+                            subform: pending.subform.clone(),
+                            path: fragment_path,
+                            pos: pending.pos,
+                            data: instance,
+                            next_child,
+                        });
+                        self.pending_repeat = Some(pending);
+                        return (y, false, true);
+                    }
+                    continue;
                 }
-                // Taller than a whole page and not splittable: place it alone
-                // with a warning.
-                self.place_repeat_instance(
-                    &pending.subform,
-                    Tr {
-                        y: area.y,
-                        h: pending.pitch,
-                        ..pending.pos
-                    },
-                    pending.instances.get(pending.next).cloned(),
-                );
-                pending.next += 1;
-                self.warn(format!(
-                    "body item \"{}\" is {:.2}pt tall, taller than the {:.2}pt content area; placed without splitting",
-                    pending.subform.attr("name").unwrap_or(""),
-                    pending.pitch,
-                    area.h
-                ));
-                return (area.y + pending.pitch, pending.next >= pending.count, true);
+                break;
             }
-            self.pending_repeat = Some(pending);
-            return (y, false, true);
-        }
-        (y, true, false)
+            if pending.next < pending.count {
+                if placed == 0 {
+                    if start_y > area.y + 1e-6 {
+                        self.pending_repeat = Some(pending);
+                        return (start_y, false, true);
+                    }
+                    let next_index = pending.next;
+                    self.place_repeat_instance(
+                        &pending.subform,
+                        Tr {
+                            y: area.y,
+                            h: pending.pitch,
+                            ..pending.pos
+                        },
+                        pending.instances.get(next_index).cloned(),
+                        next_index,
+                    );
+                    pending.next += 1;
+                    self.warn(format!(
+                        "body item \"{}\" is {:.2}pt tall, taller than the {:.2}pt content area; placed without splitting",
+                        pending.subform.attr("name").unwrap_or(""),
+                        pending.pitch,
+                        area.h
+                    ));
+                    return (
+                        area.y + pending.pitch,
+                        pending.next >= pending.count,
+                        true,
+                    );
+                }
+                self.pending_repeat = Some(pending);
+                return (y, false, true);
+            }
+            (y, true, false)
+        })();
+        self.path = saved_path;
+        result
     }
 
     /// Number of instances to create: the datasets element count wins over
@@ -2502,6 +2751,7 @@ impl<'a> Builder<'a> {
         let items = self.items.len();
         let warnings = self.warnings.len();
         let saved = std::mem::replace(&mut self.data_scope, data.cloned());
+        let saved_index = self.set_top_index(Some(0));
         self.instance_depth += 1;
         let consumed = self.walk_container(
             subform,
@@ -2511,6 +2761,7 @@ impl<'a> Builder<'a> {
             },
         );
         self.instance_depth -= 1;
+        self.set_top_index(saved_index);
         self.data_scope = saved;
         self.items.truncate(items);
         self.warnings.truncate(warnings);
@@ -2613,6 +2864,7 @@ impl<'a> Builder<'a> {
                     table_name,
                     rows: planned,
                     scope: self.data_scope.clone(),
+                    path: self.path.clone(),
                 });
             }
             return height;
@@ -2631,6 +2883,7 @@ impl<'a> Builder<'a> {
                 table_name,
                 rows: planned,
                 scope: self.data_scope.clone(),
+                path: self.path.clone(),
             });
         }
         if placed == 0 {
@@ -2675,6 +2928,7 @@ impl<'a> Builder<'a> {
     }
 
     fn place_table_row(&mut self, plan: &TableRowPlan, area: Tr, y: f64, height: f64) {
+        let pushed = self.push_path(plan.row.attr("name").unwrap_or(""));
         let cells = row_cells(&plan.row);
         self.place_row(
             &cells,
@@ -2686,6 +2940,9 @@ impl<'a> Builder<'a> {
                 h: height,
             },
         );
+        if pushed {
+            self.pop_path();
+        }
     }
 
     /// Lays a fragmented table's tail at the top of the area, returning the
@@ -2696,45 +2953,46 @@ impl<'a> Builder<'a> {
         let Some(mut pending) = self.pending_table.take() else {
             return (area.y, true);
         };
-        let saved = std::mem::replace(&mut self.data_scope, pending.scope.clone());
-        let mut y = area.y;
-        let mut used = 0.0;
-        let mut placed = 0usize;
-        while placed < pending.rows.len() {
-            let height = self.table_row_height(&pending.table_name, &pending.rows[placed]);
-            if used + height > area.h + 0.001 {
-                break;
+        let saved_path = std::mem::replace(&mut self.path, pending.path.clone());
+        let saved_scope = std::mem::replace(&mut self.data_scope, pending.scope.clone());
+        let result = (|| {
+            let mut y = area.y;
+            let mut used = 0.0;
+            let mut placed = 0usize;
+            while placed < pending.rows.len() {
+                let height = self.table_row_height(&pending.table_name, &pending.rows[placed]);
+                if used + height > area.h + 0.001 {
+                    break;
+                }
+                self.place_table_row(&pending.rows[placed], area, y, height);
+                y += height;
+                used += height;
+                placed += 1;
             }
-            self.place_table_row(&pending.rows[placed], area, y, height);
-            y += height;
-            used += height;
-            placed += 1;
-        }
-        if placed == 0 && !pending.rows.is_empty() {
-            // A row taller than the whole page: place it alone and warn.
-            let height = self.table_row_height(&pending.table_name, &pending.rows[0]);
-            self.warn(format!(
-                "{}: row \"{}\" is {height:.2}pt tall, taller than the {:.2}pt content area; placed without splitting",
-                pending.table_name,
-                pending.rows[0].row.attr("name").unwrap_or(""),
-                area.h
-            ));
-            self.place_table_row(&pending.rows[0], area, area.y, height);
-            y = area.y + height;
-            placed = 1;
-        }
-        self.data_scope = saved;
-        pending.rows.drain(..placed);
-        let done = pending.rows.is_empty();
-        if !done {
-            self.pending_table = Some(pending);
-        }
-        (y, done)
+            if placed == 0 && !pending.rows.is_empty() {
+                let height = self.table_row_height(&pending.table_name, &pending.rows[0]);
+                self.warn(format!(
+                    "{}: row \"{}\" is {height:.2}pt tall, taller than the {:.2}pt content area; placed without splitting",
+                    pending.table_name,
+                    pending.rows[0].row.attr("name").unwrap_or(""),
+                    area.h
+                ));
+                self.place_table_row(&pending.rows[0], area, area.y, height);
+                y = area.y + height;
+                placed = 1;
+            }
+            pending.rows.drain(..placed);
+            let done = pending.rows.is_empty();
+            if !done {
+                self.pending_table = Some(pending);
+            }
+            (y, done)
+        })();
+        self.data_scope = saved_scope;
+        self.path = saved_path;
+        result
     }
 
-    /// A standalone row subform: the cells take the column widths supplied
-    /// by the surrounding table, else the row's own columnWidths, else equal
-    /// widths.  Returns the row height.
     fn layout_row(&mut self, row: &El, area: Tr, columns: Option<&[f64]>) -> f64 {
         let row_name = row.attr("name").unwrap_or("row").to_string();
         let cells = row_cells(row);
@@ -2846,6 +3104,21 @@ impl<'a> Builder<'a> {
     }
 
     fn layout_cell(&mut self, cell: &El, pos: Tr) {
+        let pushed = if matches!(
+            cell.name.as_str(),
+            "field" | "draw" | "subform" | "exclGroup"
+        ) {
+            self.push_path(cell.attr("name").unwrap_or(""))
+        } else {
+            false
+        };
+        self.layout_cell_inner(cell, pos);
+        if pushed {
+            self.pop_path();
+        }
+    }
+
+    fn layout_cell_inner(&mut self, cell: &El, pos: Tr) {
         let cell_name = cell.attr("name").unwrap_or("");
         if let Some(span) = cell.attr("colSpan") {
             if span.trim() != "1" {
@@ -3056,7 +3329,7 @@ impl<'a> Builder<'a> {
         }
 
         if node.name == "draw" {
-            if let Some(value) = resolve_value(node) {
+            if let Some(value) = self.runtime_value(node).or_else(|| resolve_value(node)) {
                 if !value.is_empty() {
                     let mut font = node_font(node);
                     if apply_rich_text(&mut font, node) {
@@ -3285,9 +3558,15 @@ impl<'a> Builder<'a> {
                 item.ui = Some("comboButton".to_string());
                 self.items.push(item);
             }
-            if check_ui
-                && check_state_with(node, self.runtime_value(node).or_else(|| raw_value(node)))
-            {
+            let group_value = self.excl_values.last().cloned().flatten();
+            let check_raw = if group_value.is_some() {
+                group_value
+            } else {
+                self.runtime_value(node)
+                    .or_else(|| self.dataset_value(node))
+                    .or_else(|| raw_value(node))
+            };
+            if check_ui && check_state_with(node, check_raw) {
                 let mut item = XfaItem::border(&name, to_pdf(content_box, self.page_height));
                 item.edge = Some(XfaEdgeStyle::Solid);
                 item.edge_thickness = 1.0;
@@ -4040,23 +4319,33 @@ impl<'a> Builder<'a> {
         })
     }
 
-    /// Runtime field value (script update) for this node, matched by exact
-    /// leaf name or shortest SOM suffix, mirroring datasets binding.
+    /// Runtime field value (script update) for this node, matched by its
+    /// canonical indexed SOM path first and the unindexed template path as a
+    /// wildcard for every repeated instance.  Ambiguous leaf names are resolved
+    /// once when the runtime map is normalized, so same-named fields in other
+    /// branches never receive each other's writes.
     fn runtime_value(&self, node: &El) -> Option<String> {
         let name = node.attr("name")?.trim();
         if name.is_empty() {
             return None;
         }
-        if let Some(value) = self.form.runtime_values.get(name) {
+        self.runtime_lookup_path(&self.current_indexed_path())
+    }
+
+    fn runtime_lookup_path(&self, indexed: &str) -> Option<String> {
+        if indexed.is_empty() {
+            return None;
+        }
+        if let Some(value) = self.runtime_values.get(indexed) {
             return Some(value.clone());
         }
-        let suffix = format!(".{name}");
-        self.form
-            .runtime_values
-            .iter()
-            .filter(|(path, _)| path.ends_with(&suffix))
-            .min_by_key(|(path, _)| path.len())
-            .map(|(_, value)| value.clone())
+        let template = unindexed_path(indexed);
+        if template != indexed {
+            if let Some(value) = self.runtime_values.get(&template) {
+                return Some(value.clone());
+            }
+        }
+        None
     }
 
     /// Value text as the widget displays it: date/time values use the
@@ -4321,6 +4610,7 @@ impl<'a> Builder<'a> {
             .unwrap_or_default();
         let selected = self
             .runtime_value(node)
+            .or_else(|| self.dataset_value(node))
             .or_else(|| raw_value(node))
             .and_then(|value| items.iter().position(|item| item.trim() == value.trim()));
         let inner = content_box.deflate(thickness, thickness, thickness, thickness);
@@ -5490,7 +5780,7 @@ fn select_overflow_area<'a>(areas: &'a [&El]) -> Option<(&'a El, bool)> {
     areas.first().map(|area| (*area, false))
 }
 
-fn unescape(text: &str) -> String {
+pub(crate) fn unescape(text: &str) -> String {
     text.trim()
         .replace("&lt;", "<")
         .replace("&gt;", ">")
@@ -5983,6 +6273,53 @@ mod tests {
             .find(|item| item.ui.as_deref() == Some("checkMark:circle"))
             .unwrap();
         assert!((mark.rect.width() - border.rect.width()).abs() < 0.01);
+    }
+
+    #[test]
+    fn runtime_excl_group_value_selects_the_radio_child() {
+        let template = page_template(
+            r#"<exclGroup name="Radio" x="20mm" y="20mm" w="40mm" h="20mm">
+              <field x="0mm" y="0mm" w="28mm" h="6mm">
+                <ui><checkButton shape="round"><border><edge stroke="lowered"/></border></checkButton></ui>
+                <value><text xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:nil="true"/></value>
+                <items><integer>1</integer></items>
+              </field>
+              <field x="0mm" y="12mm" w="28mm" h="6mm">
+                <ui><checkButton shape="round"><border><edge stroke="lowered"/></border></checkButton></ui>
+                <value><text>2</text></value>
+                <items><integer>2</integer></items>
+              </field>
+            </exclGroup>"#,
+        );
+        let form = form(&template);
+        let page = layout(&form).unwrap();
+        let buttons: Vec<_> = page
+            .items
+            .iter()
+            .filter(|item| item.ui.as_deref() == Some("checkButton:round"))
+            .collect();
+        assert_eq!(buttons.len(), 2);
+        let mark = page
+            .items
+            .iter()
+            .find(|item| item.ui.as_deref() == Some("checkMark:circle"))
+            .unwrap();
+        assert!((mark.rect.top - buttons[1].rect.top).abs() < 0.01);
+
+        let updated = form.with_field_values([("form1.Radio".to_string(), "1".to_string())]);
+        let page = layout(&updated).unwrap();
+        let buttons: Vec<_> = page
+            .items
+            .iter()
+            .filter(|item| item.ui.as_deref() == Some("checkButton:round"))
+            .collect();
+        let marks: Vec<_> = page
+            .items
+            .iter()
+            .filter(|item| item.ui.as_deref() == Some("checkMark:circle"))
+            .collect();
+        assert_eq!(marks.len(), 1);
+        assert!((marks[0].rect.top - buttons[0].rect.top).abs() < 0.01);
     }
 
     #[test]
@@ -8946,5 +9283,110 @@ mod tests {
             "{:?}",
             page.warnings
         );
+    }
+
+    fn layout_texts(page: &XfaLayoutPage) -> Vec<&str> {
+        page.items
+            .iter()
+            .filter_map(|item| item.text.as_ref().map(|run| run.text.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn runtime_updates_cover_controls_draws_and_distinct_same_named_fields() {
+        let template = page_template(
+            r#"<field name="Check" x="20pt" y="20pt" w="40pt" h="18pt">
+              <ui><checkButton><border><edge stroke="lowered"/></border></checkButton></ui>
+              <value><integer>0</integer></value>
+              <items><integer>1</integer><integer>0</integer></items>
+            </field>
+            <field name="List" x="20pt" y="50pt" w="80pt" h="45pt">
+              <ui><choiceList open="always"><border><edge stroke="lowered"/></border></choiceList></ui>
+              <value><text>a</text></value>
+              <items><text>a</text><text>b</text></items>
+            </field>
+            <draw name="Label" x="20pt" y="105pt" w="120pt" h="16pt">
+              <font typeface="Helvetica"/>
+              <value><text>old label</text></value>
+            </draw>
+            <subform name="Left" x="20pt" y="130pt" w="120pt" h="20pt">
+              <field name="A" x="0pt" y="0pt" w="80pt" h="16pt">
+                <ui><textEdit/></ui><font typeface="Helvetica"/>
+                <value><text>left-old</text></value>
+              </field>
+            </subform>
+            <subform name="Right" x="160pt" y="130pt" w="120pt" h="20pt">
+              <field name="A" x="0pt" y="0pt" w="80pt" h="16pt">
+                <ui><textEdit/></ui><font typeface="Helvetica"/>
+                <value><text>right-old</text></value>
+              </field>
+            </subform>"#,
+        );
+        let form = form(&template);
+        let updated = form.with_field_values([
+            ("form1.Check".to_string(), "1".to_string()),
+            ("form1.List".to_string(), "b".to_string()),
+            ("form1.Label".to_string(), "new label".to_string()),
+            ("form1.Left.A".to_string(), "left-new".to_string()),
+            ("form1.Right.A".to_string(), "right-new".to_string()),
+        ]);
+        let page = layout(&updated).unwrap();
+        let texts = layout_texts(&page);
+        assert!(texts.contains(&"new label"), "{texts:?}");
+        assert!(texts.contains(&"left-new"), "{texts:?}");
+        assert!(texts.contains(&"right-new"), "{texts:?}");
+        assert!(texts.contains(&"b"), "{texts:?}");
+        assert!(texts.contains(&"a"), "{texts:?}");
+        assert!(page
+            .items
+            .iter()
+            .any(|item| item.ui.as_deref() == Some("checkMark:cross")));
+        assert!(page
+            .items
+            .iter()
+            .any(|item| item.ui.as_deref() == Some("choiceRow")));
+
+        let one = form.with_field_values([("form1.Left.A".to_string(), "only-left".to_string())]);
+        let one_page = layout(&one).unwrap();
+        let texts = layout_texts(&one_page);
+        assert!(texts.contains(&"only-left"), "{texts:?}");
+        assert!(texts.contains(&"right-old"), "{texts:?}");
+
+        let ambiguous = form.with_field_values([("A".to_string(), "wrong".to_string())]);
+        let ambiguous_page = layout(&ambiguous).unwrap();
+        let texts = layout_texts(&ambiguous_page);
+        assert!(texts.contains(&"left-old"), "{texts:?}");
+        assert!(texts.contains(&"right-old"), "{texts:?}");
+        assert!(!texts.contains(&"wrong"), "{texts:?}");
+    }
+
+    #[test]
+    fn repeated_instance_runtime_updates_use_indexed_or_leaf_indexed_paths() {
+        let template = page_template(
+            r#"<subform name="Items" layout="tb" x="20pt" y="20pt" w="180pt">
+              <occur initial="2" max="-1"/>
+              <field name="V" x="0pt" y="0pt" w="100pt" h="16pt">
+                <ui><textEdit/></ui><font typeface="Helvetica"/>
+                <value><text>old</text></value>
+              </field>
+            </subform>"#,
+        );
+        let form = form(&template);
+        let updated = form.with_field_values([
+            ("form1.Items[0].V".to_string(), "first".to_string()),
+            ("form1.Items[1].V".to_string(), "second".to_string()),
+        ]);
+        let updated_page = layout(&updated).unwrap();
+        let texts = layout_texts(&updated_page);
+        assert!(texts.contains(&"first"), "{texts:?}");
+        assert!(texts.contains(&"second"), "{texts:?}");
+        assert!(!texts.contains(&"old"), "{texts:?}");
+
+        let one = form.with_field_values([("form1.Items.V[1]".to_string(), "only-second".to_string())]);
+        let one_page = layout(&one).unwrap();
+        let texts = layout_texts(&one_page);
+        assert!(texts.contains(&"old"), "{texts:?}");
+        assert!(texts.contains(&"only-second"), "{texts:?}");
+        assert!(!texts.contains(&"first"), "{texts:?}");
     }
 }
