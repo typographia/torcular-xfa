@@ -330,6 +330,12 @@ struct FunctionDef {
     body: Vec<Token>,
 }
 
+/// FormCalc function definitions shared across scripts in one XFA run.
+#[derive(Default)]
+pub(crate) struct FunctionTable {
+    functions: BTreeMap<String, FunctionDef>,
+}
+
 struct Context<'a, 'h> {
     entries: &'a [PathEntry],
     repeatable_paths: &'a BTreeSet<String>,
@@ -346,7 +352,7 @@ struct Context<'a, 'h> {
     tokens_used: usize,
     eval_depth: usize,
     uuid_counter: u64,
-    functions: BTreeMap<String, FunctionDef>,
+    functions: &'a mut BTreeMap<String, FunctionDef>,
 }
 
 impl Context<'_, '_> {
@@ -2037,6 +2043,36 @@ pub(crate) fn evaluate_with_timezone<'h>(
     timezone_offset_minutes: i32,
     host_call: &'h mut dyn FnMut(&str, &[String]) -> Result<String, String>,
 ) -> Result<FormCalcOutcome, String> {
+    let mut functions = FunctionTable::default();
+    evaluate_with_timezone_and_functions(
+        source,
+        entries,
+        repeatable_paths,
+        target_path,
+        state,
+        writes,
+        defaults,
+        clock,
+        timezone_offset_minutes,
+        host_call,
+        &mut functions,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_with_timezone_and_functions<'h>(
+    source: &str,
+    entries: &[PathEntry],
+    repeatable_paths: &BTreeSet<String>,
+    target_path: &str,
+    state: &mut BTreeMap<String, String>,
+    writes: &mut BTreeMap<String, String>,
+    defaults: &BTreeMap<String, String>,
+    clock: crate::XfaFormCalcClock,
+    timezone_offset_minutes: i32,
+    host_call: &'h mut dyn FnMut(&str, &[String]) -> Result<String, String>,
+    functions: &mut FunctionTable,
+) -> Result<FormCalcOutcome, String> {
     let timezone_offset_minutes =
         formcalc_builtins::validate_timezone_offset_minutes(timezone_offset_minutes)?;
     let mut tokens_used = 0usize;
@@ -2057,7 +2093,7 @@ pub(crate) fn evaluate_with_timezone<'h>(
         tokens_used,
         eval_depth: 0,
         uuid_counter: 0,
-        functions: BTreeMap::new(),
+        functions: &mut functions.functions,
     };
     let mut interpreter = Interpreter {
         tokens,

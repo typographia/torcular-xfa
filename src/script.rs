@@ -428,6 +428,7 @@ impl XfaForm {
         let mut outcome = XfaScriptOutcome::default();
         let mut updates: BTreeMap<String, String> = BTreeMap::new();
         let mut skipped_seen: BTreeSet<(String, String, String)> = BTreeSet::new();
+        let mut formcalc_functions = formcalc::FunctionTable::default();
         let filter = target_filter.map(|raw| {
             let canonical = canonicalize_path(raw, &entries, "", &repeatable_paths);
             (raw.trim().to_string(), canonical)
@@ -453,6 +454,7 @@ impl XfaForm {
                             &mut outcome,
                             &mut skipped_seen,
                             host,
+                            &mut formcalc_functions,
                         )?;
                         ran_any |= changed;
                     }
@@ -480,6 +482,7 @@ impl XfaForm {
                     &mut outcome,
                     &mut skipped_seen,
                     host,
+                    &mut formcalc_functions,
                 )?;
             }
         }
@@ -900,6 +903,7 @@ fn apply_reset(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn execute_script<H: XfaScriptHost + ?Sized>(
     script: &ScriptSpec,
     nodes: &[NodeInfo],
@@ -911,6 +915,7 @@ fn execute_script<H: XfaScriptHost + ?Sized>(
     outcome: &mut XfaScriptOutcome,
     skipped_seen: &mut BTreeSet<(String, String, String)>,
     host: &mut H,
+    formcalc_functions: &mut formcalc::FunctionTable,
 ) -> Result<bool, XfaScriptError> {
     if script.kind == ScriptKind::Unsupported {
         record_skip(
@@ -931,7 +936,7 @@ fn execute_script<H: XfaScriptHost + ?Sized>(
                 host.formcalc_host_call(function, args)
                     .map_err(|error| error.to_string())
             };
-            formcalc::evaluate_with_timezone(
+            formcalc::evaluate_with_timezone_and_functions(
                 &script.source,
                 entries,
                 repeatable_paths,
@@ -942,6 +947,7 @@ fn execute_script<H: XfaScriptHost + ?Sized>(
                 clock,
                 timezone_offset_minutes,
                 &mut host_call,
+                formcalc_functions,
             )
         };
         let calculated = match calculated {
@@ -1570,6 +1576,41 @@ xfa.host.resetData()</script>
         let texts = layout_texts(&scripted);
         assert!(texts.contains(&"6".to_string()), "{texts:?}");
         assert!(texts.contains(&"-1".to_string()), "{texts:?}");
+    }
+
+    #[test]
+    fn formcalc_functions_are_shared_across_event_scripts() {
+        let form = XfaForm {
+            packets: vec![XfaPacket {
+                name: "template".to_string(),
+                data: r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+                  <subform name="form1" layout="tb">
+                    <field name="Fn" x="10pt" y="10pt" w="100pt" h="20pt">
+                      <ui><textEdit/></ui><font typeface="Helvetica"/>
+                      <event activity="formReady">
+                        <script contentType="application/x-formcalc">func triple(x) do return x * 3 endfunc</script>
+                      </event>
+                    </field>
+                    <field name="E" x="10pt" y="40pt" w="100pt" h="20pt">
+                      <ui><textEdit/></ui><font typeface="Helvetica"/>
+                      <value><text>0</text></value>
+                      <calculate>
+                        <script contentType="application/x-formcalc">triple(2)</script>
+                      </calculate>
+                    </field>
+                  </subform>
+                </template>"#
+                    .to_string(),
+            }],
+            named_images: BTreeMap::new(),
+            runtime_values: BTreeMap::new(),
+        };
+        let mut host = |_request: &XfaScriptRequest<'_>| -> Result<String, XfaScriptError> {
+            panic!("FormCalc must not call the JavaScript host")
+        };
+        let outcome = form.run_load_scripts(&mut host).unwrap();
+        assert!(outcome.skipped.is_empty(), "{:?}", outcome.skipped);
+        assert_eq!(outcome.value_for("E"), Some("6"));
     }
 
     #[test]
