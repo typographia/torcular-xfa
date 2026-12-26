@@ -2139,6 +2139,64 @@ xfa.host.resetData()</script>
     }
 
     #[test]
+    fn nested_instance_manager_updates_only_its_outer_instance() {
+        const TEMPLATE: &str = r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+          <subform name="form1" layout="tb">
+            <pageSet><pageArea name="Page1"><contentArea x="0" y="0" w="400pt" h="400pt"/><medium short="400pt" long="400pt"/></pageArea></pageSet>
+            <subform name="body" x="0" y="0" w="400pt" h="400pt">
+              <subform name="Outer" layout="tb" x="0" y="0" w="400pt">
+                <occur initial="1" max="-1"/>
+                <field name="V" x="10pt" y="0pt" w="100pt" h="20pt">
+                  <ui><textEdit/></ui><font typeface="Helvetica"/>
+                  <value><text>outer</text></value>
+                </field>
+                <subform name="Inner" layout="tb" x="10pt" y="20pt" w="300pt">
+                  <occur initial="1" max="-1"/>
+                  <field name="W" x="0pt" y="0pt" w="100pt" h="20pt">
+                    <ui><textEdit/></ui><font typeface="Helvetica"/>
+                    <value><text>inner</text></value>
+                  </field>
+                  <event activity="click">
+                    <script contentType="application/x-javascript">this.instanceManager.addInstance(1);</script>
+                  </event>
+                </subform>
+              </subform>
+            </subform>
+          </subform>
+        </template>"#;
+        let form = XfaForm {
+            packets: vec![XfaPacket {
+                name: "template".to_string(),
+                data: TEMPLATE.to_string(),
+            }],
+            named_images: BTreeMap::new(),
+            runtime_values: BTreeMap::new(),
+            runtime_instances: BTreeMap::new(),
+        };
+        let mut seen = Vec::new();
+        let mut host = |request: &XfaScriptRequest<'_>| {
+            seen.push(request.program.to_string());
+            Ok("TJSX1\nreset=0\ni=form1.body.Outer[0].Inner=2\n".to_string())
+        };
+        let outcome = form
+            .run_click_scripts("form1.body.Outer[0].Inner[0]", &mut host)
+            .unwrap();
+        assert!(outcome.skipped.is_empty(), "{:?}", outcome.skipped);
+        assert_eq!(
+            outcome.instance_updates,
+            vec![XfaInstanceUpdate {
+                path: "form1.body.Outer[0].Inner".to_string(),
+                count: 2,
+            }]
+        );
+        assert!(seen[0].contains("\"form1.body.Outer[0].Inner\", 1"));
+        let scripted = form.with_instance_updates(&outcome.instance_updates);
+        let texts = layout_texts(&scripted);
+        assert_eq!(texts.iter().filter(|text| *text == "inner").count(), 2);
+        assert_eq!(texts.iter().filter(|text| *text == "outer").count(), 1);
+    }
+
+    #[test]
     fn invalid_instance_updates_are_skipped() {
         let form = form();
         let mut host = |_request: &XfaScriptRequest<'_>| {
