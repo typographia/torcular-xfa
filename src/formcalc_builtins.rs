@@ -2425,8 +2425,34 @@ fn days_in_month(year: i64, month: i64) -> i64 {
 }
 
 fn month_names(locale: &str, abbreviated: bool) -> ([&'static str; 12], [&'static str; 12]) {
-    let german = locale.to_ascii_lowercase().starts_with("de");
-    if german {
+    let lower = locale.to_ascii_lowercase();
+    if lower.starts_with("fr") {
+        let short = [
+            "janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.",
+            "nov.", "déc.",
+        ];
+        if abbreviated {
+            (short, short)
+        } else {
+            (
+                [
+                    "janvier",
+                    "février",
+                    "mars",
+                    "avril",
+                    "mai",
+                    "juin",
+                    "juillet",
+                    "août",
+                    "septembre",
+                    "octobre",
+                    "novembre",
+                    "décembre",
+                ],
+                short,
+            )
+        }
+    } else if lower.starts_with("de") {
         if abbreviated {
             (
                 [
@@ -2504,8 +2530,20 @@ fn matches_month_name(lower: &str, name: &str) -> bool {
 }
 
 fn weekday_names(locale: &str, abbreviated: bool) -> ([&'static str; 7], [&'static str; 7]) {
-    let german = locale.to_ascii_lowercase().starts_with("de");
-    if german {
+    let lower = locale.to_ascii_lowercase();
+    if lower.starts_with("fr") {
+        let short = ["dim.", "lun.", "mar.", "mer.", "jeu.", "ven.", "sam."];
+        if abbreviated {
+            (short, short)
+        } else {
+            (
+                [
+                    "dimanche", "lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi",
+                ],
+                short,
+            )
+        }
+    } else if lower.starts_with("de") {
         if abbreviated {
             (
                 ["So", "Mo", "Di", "Mi", "Do", "Fr", "Sa"],
@@ -2537,7 +2575,7 @@ fn weekday_names(locale: &str, abbreviated: bool) -> ([&'static str; 7], [&'stat
 
 fn weekday_from_name(text: &str) -> Option<i64> {
     let lower = text.to_ascii_lowercase();
-    for locale in ["en_US", "de_DE"] {
+    for locale in ["en_US", "de_DE", "fr_FR"] {
         for abbreviated in [true, false] {
             let (full, abbr) = weekday_names(locale, abbreviated);
             for names in [&full, &abbr] {
@@ -2556,12 +2594,18 @@ fn month_from_name(text: &str) -> Option<i64> {
     let lower = text.to_ascii_lowercase();
     let (english, _) = month_names("en_US", false);
     let (german, _) = month_names("de_DE", false);
+    let (french, _) = month_names("fr_FR", false);
     for (index, name) in english.iter().enumerate() {
         if matches_month_name(&lower, name) {
             return Some(index as i64 + 1);
         }
     }
     for (index, name) in german.iter().enumerate() {
+        if matches_month_name(&lower, name) {
+            return Some(index as i64 + 1);
+        }
+    }
+    for (index, name) in french.iter().enumerate() {
         if matches_month_name(&lower, name) {
             return Some(index as i64 + 1);
         }
