@@ -143,6 +143,73 @@ pub struct XfaFormCalcClock {
     pub time_millis: i64,
 }
 
+impl XfaFormCalcClock {
+    /// Parses `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM[:SS[.mmm]][Z]` as a UTC
+    /// clock reading.  Fractional seconds are truncated to milliseconds.
+    pub fn from_iso8601(text: &str) -> Option<Self> {
+        let text = text.trim().trim_end_matches(['Z', 'z']);
+        let (date, time) = match text.split_once(['T', ' ']) {
+            Some((date, time)) => (date, Some(time)),
+            None => (text, None),
+        };
+        let mut date_parts = date.split('-');
+        let year = date_parts.next()?.parse::<i64>().ok()?;
+        let month = date_parts.next()?.parse::<i64>().ok()?;
+        let day = date_parts.next()?.parse::<i64>().ok()?;
+        if date_parts.next().is_some() {
+            return None;
+        }
+        let date_serial = crate::formcalc_builtins::serial_from_ymd(year, month, day);
+        if date_serial == 0 {
+            return None;
+        }
+        let time_millis = match time {
+            None => 0,
+            Some(time) => {
+                let (clock, fraction) = match time.split_once('.') {
+                    Some((clock, fraction)) => (clock, Some(fraction)),
+                    None => (time, None),
+                };
+                let mut parts = clock.split(':');
+                let hour = parts.next()?.parse::<i64>().ok()?;
+                let minute = parts.next()?.parse::<i64>().ok()?;
+                let second = match parts.next() {
+                    Some(value) => value.parse::<i64>().ok()?,
+                    None => 0,
+                };
+                if parts.next().is_some()
+                    || !(0..24).contains(&hour)
+                    || !(0..60).contains(&minute)
+                    || !(0..60).contains(&second)
+                {
+                    return None;
+                }
+                let millis = match fraction {
+                    Some(fraction) => {
+                        if fraction.is_empty()
+                            || fraction.len() > 3
+                            || !fraction.bytes().all(|byte| byte.is_ascii_digit())
+                        {
+                            return None;
+                        }
+                        let mut digits: String = fraction.to_string();
+                        while digits.len() < 3 {
+                            digits.push('0');
+                        }
+                        digits.parse::<i64>().ok()?
+                    }
+                    None => 0,
+                };
+                hour * 3_600_000 + minute * 60_000 + second * 1000 + millis
+            }
+        };
+        Some(Self {
+            date_serial,
+            time_millis,
+        })
+    }
+}
+
 /// One element of the static `datasets` tree below `<xfa:data>`.
 ///
 /// Unlike the flat [`XfaFieldValue`] list this keeps source order and

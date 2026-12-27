@@ -3145,6 +3145,18 @@ mod tests {
             "01:02:03"
         );
         assert_eq!(
+            run(r#"Parse("HH-MM-SS", "01-02-03")"#, "form1.Total").unwrap(),
+            "01:02:03"
+        );
+        assert_eq!(
+            run(r#"Parse("h:MM A", "1:02 PM")"#, "form1.Total").unwrap(),
+            "13:02:00"
+        );
+        assert_eq!(
+            run(r#"Parse("HH:MM:SS.f", "01:02:03.4")"#, "form1.Total").unwrap(),
+            "01:02:03"
+        );
+        assert_eq!(
             run(
                 r#"Parse("YYYY-MM-DDTHH:MM:SS", "2002-09-01T12:30:45")"#,
                 "form1.Total"
@@ -3332,6 +3344,22 @@ mod tests {
         assert_ne!(left, right);
         assert_eq!(run("Uuid(null)", "form1.Total").unwrap().len(), 32);
         assert_eq!(run("Uuid(0)", "form1.Total").unwrap().len(), 32);
+    }
+
+    #[test]
+    fn iso8601_clock_parsing_is_validated() {
+        let clock = crate::XfaFormCalcClock::from_iso8601("2002-09-01T12:30:45.5Z").unwrap();
+        assert_eq!(clock.date_serial, 37499);
+        assert_eq!(clock.time_millis, 12 * 3_600_000 + 30 * 60_000 + 45_500);
+        assert_eq!(
+            crate::XfaFormCalcClock::from_iso8601("2002-09-01")
+                .unwrap()
+                .time_millis,
+            0
+        );
+        assert!(crate::XfaFormCalcClock::from_iso8601("2002-02-30").is_none());
+        assert!(crate::XfaFormCalcClock::from_iso8601("2002-09-01T24:00:00").is_none());
+        assert!(crate::XfaFormCalcClock::from_iso8601("2002-09-01T12:00:00.1234").is_none());
     }
 
     #[test]

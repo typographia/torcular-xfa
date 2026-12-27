@@ -2441,7 +2441,7 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (y + i64::from(m <= 2), m, d)
 }
 
-fn serial_from_ymd(year: i64, month: i64, day: i64) -> i64 {
+pub(crate) fn serial_from_ymd(year: i64, month: i64, day: i64) -> i64 {
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return 0;
     }
@@ -3045,10 +3045,16 @@ fn split_time_zone(source: &str) -> Option<(String, Option<i64>)> {
     if let Some(position) = trimmed.rfind(['+', '-']) {
         if position > 0 {
             let candidate = &trimmed[position..];
+            let separated = trimmed[..position]
+                .chars()
+                .last()
+                .is_some_and(char::is_whitespace);
+            let explicit_zone = candidate.contains(':') || candidate.len() == 5 || separated;
             if candidate
                 .as_bytes()
                 .get(1)
                 .is_some_and(|byte| byte.is_ascii_digit())
+                && explicit_zone
             {
                 zone = Some(parse_offset_minutes(candidate)?);
                 rest = trimmed[..position].trim_end();
@@ -3081,8 +3087,8 @@ fn parse_time_parts(source: &str) -> Option<(i64, i64, i64, i64, Option<i64>)> {
     } else {
         (trimmed, None)
     };
-    let mut parts = clock.split([':', '.']);
-    let mut hour = parts.next()?.trim().parse::<i64>().ok()?;
+    let mut parts = clock.split(|ch: char| matches!(ch, ':' | '.' | ',' | '-' | '/' | ' '));
+    let mut hour = parts.next()?.parse::<i64>().ok()?;
     let minute = parts
         .next()
         .and_then(|part| part.parse::<i64>().ok())
