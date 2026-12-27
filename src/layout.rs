@@ -1860,6 +1860,7 @@ impl<'a> Builder<'a> {
             Some("position") => return self.layout_position(container, area),
             Some("lr-tb") => return self.layout_lr_tb(container, area),
             Some("rl-tb") => return self.layout_rl_tb(container, area),
+            Some("tb-rl") => return self.layout_tb_rl(container, area),
             Some(other) => {
                 self.warn(format!(
                     "layout=\"{other}\" is not implemented; laid out as tb without wrapping"
@@ -2078,6 +2079,71 @@ impl<'a> Builder<'a> {
             bottom = bottom.max(child_bottom);
         }
         bottom - area.y + inset_top + inset_bottom
+    }
+
+    fn layout_tb_rl(&mut self, container: &El, area: Tr) -> f64 {
+        let margin = container.child("margin");
+        let inset = |side: &str| margin.and_then(|m| measure_attr(m, side)).unwrap_or(0.0);
+        let inset_top = inset("topInset");
+        let inset_bottom = inset("bottomInset");
+        let area = area.deflate(
+            inset("leftInset"),
+            inset_top,
+            inset("rightInset"),
+            inset_bottom,
+        );
+        let mut column_right = area.x + area.w;
+        let mut cursor_y = area.y;
+        let mut column_width = 0.0f64;
+        let mut total_height = 0.0f64;
+        for child in &container.children {
+            match child.name.as_str() {
+                "field" | "draw" | "subform" | "exclGroup" => {}
+                _ => continue,
+            }
+            let child_width = measure_attr(child, "w").unwrap_or(area.w).max(0.0);
+            let estimated = match child.name.as_str() {
+                "field" | "draw" => measure_attr(child, "h")
+                    .unwrap_or_else(|| self.leaf_content_height(child, child_width)),
+                _ => measure_attr(child, "h").unwrap_or(0.0),
+            };
+            if cursor_y > area.y && cursor_y + estimated > area.y + area.h + 1e-6 {
+                column_right -= column_width;
+                cursor_y = area.y;
+                column_width = 0.0;
+                if column_right < area.x - 1e-6 {
+                    self.warn(format!(
+                        "container \"{}\" tb-rl content exceeds width {:.2}pt",
+                        container.attr("name").unwrap_or(""),
+                        area.w
+                    ));
+                }
+            }
+            let child_area = Tr {
+                x: column_right - child_width,
+                y: cursor_y,
+                w: child_width,
+                h: area.h - (cursor_y - area.y),
+            };
+            let (_, bottom) =
+                self.walk_tb_child(child, child_area, cursor_y, false, false, false);
+            let height = (bottom - cursor_y).max(0.0);
+            cursor_y += height;
+            if child_width > column_width {
+                column_width = child_width;
+            }
+            if cursor_y - area.y > total_height {
+                total_height = cursor_y - area.y;
+            }
+            if cursor_y > area.y + area.h + 1e-6 {
+                self.warn(format!(
+                    "container \"{}\" tb-rl content exceeds height {:.2}pt",
+                    container.attr("name").unwrap_or(""),
+                    area.h
+                ));
+            }
+        }
+        total_height + inset_top + inset_bottom
     }
 
     fn layout_lr_tb(&mut self, container: &El, area: Tr) -> f64 {
@@ -9077,6 +9143,55 @@ mod tests {
         assert!(b.rect.left < a.rect.left);
         assert!(c.rect.top < a.rect.top);
         assert!((c.rect.left - a.rect.left).abs() < 0.01);
+    }
+
+    #[test]
+    fn tb_rl_layout_flows_down_and_wraps_into_left_columns() {
+        let form = form(r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+          <subform name="form1" layout="tb">
+            <pageSet>
+              <pageArea name="A">
+                <medium short="300pt" long="300pt"/>
+                <contentArea x="0pt" y="0pt" w="300pt" h="300pt"/>
+              </pageArea>
+            </pageSet>
+            <subform name="form1body" layout="tb">
+            <subform name="row" layout="tb-rl" w="220pt" h="100pt">
+              <draw name="A" w="100pt" h="40pt">
+                <value><text>A</text></value>
+                <font size="12pt"/>
+              </draw>
+              <draw name="B" w="100pt" h="40pt">
+                <value><text>B</text></value>
+                <font size="12pt"/>
+              </draw>
+              <draw name="C" w="100pt" h="40pt">
+                <value><text>C</text></value>
+                <font size="12pt"/>
+              </draw>
+            </subform>
+            </subform>
+          </subform>
+        </template>"#);
+        let page = layout(&form).unwrap();
+        assert!(
+            page.warnings
+                .iter()
+                .all(|warning| !warning.contains("tb-rl content exceeds")),
+            "{:?}",
+            page.warnings
+        );
+        let item = |name: &str| {
+            page.items
+                .iter()
+                .find(|item| item.name == name)
+                .unwrap_or_else(|| panic!("missing {name}"))
+        };
+        let (a, b, c) = (item("A"), item("B"), item("C"));
+        assert!((a.rect.left - b.rect.left).abs() < 0.01);
+        assert!(b.rect.top < a.rect.top);
+        assert!(c.rect.left < a.rect.left);
+        assert!((c.rect.top - a.rect.top).abs() < 0.01);
     }
 
     #[test]
