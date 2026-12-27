@@ -3329,6 +3329,7 @@ mod tests {
             .chars()
             .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_lowercase()));
         assert_eq!(uuid32.as_bytes()[12], b'4');
+        assert!(matches!(uuid32.as_bytes()[16], b'8' | b'9' | b'A' | b'B'));
         assert_eq!(run("Uuid()", "form1.Total").unwrap(), uuid32);
         let uuid36 = run("Uuid(1)", "form1.Total").unwrap();
         assert_eq!(uuid36.len(), 36);

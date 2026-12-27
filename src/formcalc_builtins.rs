@@ -1186,7 +1186,7 @@ pub(crate) fn call(
             let separator = args
                 .first()
                 .is_some_and(|value| !is_null(value) && (value.lenient_number() as i64) != 0);
-            uuid_value(separator, host.clock, host.uuid_counter)
+            uuid_value(separator, host.uuid_counter)
         }
         "get" => {
             expect_args(&args, 1, 1, name)?;
@@ -2057,15 +2057,11 @@ fn unit_value(source: &str, target: Option<&str>) -> Result<Value, String> {
     Ok(Value::Number(result))
 }
 
-fn uuid_value(
-    separator: bool,
-    clock: XfaFormCalcClock,
-    counter: &mut u64,
-) -> Result<Value, String> {
+fn uuid_value(separator: bool, counter: &mut u64) -> Result<Value, String> {
     *counter = counter.wrapping_add(1);
-    let mut state = (clock.date_serial as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ (clock.time_millis as u64).rotate_left(17)
-        ^ counter.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    let mut state = counter
+        .wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        .rotate_left(17)
         ^ 0x94D0_49BB_1331_11EB;
     if state == 0 {
         state = 0x9E37_79B9_7F4A_7C15;
