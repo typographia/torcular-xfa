@@ -2363,6 +2363,21 @@ mod tests {
             run("Format(\"h:MM A\", 46800000)", "form1.Total").unwrap(),
             "1:00 PM"
         );
+        assert_eq!(run("Round(Pi(), 4)", "form1.Total").unwrap(), "3.1416");
+        assert_eq!(run("Round(Sin(Pi() / 6), 6)", "form1.Total").unwrap(), "0.5");
+        assert_eq!(run("Round(Cos(Pi()), 6)", "form1.Total").unwrap(), "-1");
+        assert_eq!(run("Round(Tan(0), 6)", "form1.Total").unwrap(), "0");
+        assert_eq!(run("Round(Asin(1), 6)", "form1.Total").unwrap(), "1.570796");
+        assert_eq!(run("Round(Acos(-1), 6)", "form1.Total").unwrap(), "3.141593");
+        assert_eq!(run("Round(Atan(1), 6)", "form1.Total").unwrap(), "0.785398");
+        assert_eq!(run("Round(Exp(1), 6)", "form1.Total").unwrap(), "2.718282");
+        assert_eq!(run("Log(Exp(1))", "form1.Total").unwrap(), "1");
+        assert_eq!(run("Sin(Null)", "form1.Total").unwrap(), "");
+        assert!(run("Asin(2)", "form1.Total").is_err());
+        assert!(run("Acos(-2)", "form1.Total").is_err());
+        assert!(run("Log(0)", "form1.Total").is_err());
+        assert!(run("Log(-1)", "form1.Total").is_err());
+        assert!(run("Pi(1)", "form1.Total").is_err());
     }
 
     #[test]
@@ -2832,6 +2847,26 @@ mod tests {
             )
             .unwrap(),
             "23400001"
+        );
+        assert_eq!(
+            run_with_clock_and_offset(
+                "Format(\"HH:MM:SS Z\", Time())",
+                "form1.Total",
+                utc_0100,
+                330
+            )
+            .unwrap(),
+            "06:30:00 GMT+05:30"
+        );
+        assert_eq!(
+            run_with_clock_and_offset(
+                "Format(\"HH:MM:SS Z\", 3600001)",
+                "form1.Total",
+                utc_0100,
+                -240
+            )
+            .unwrap(),
+            "01:00:00 GMT-04:00"
         );
         assert_eq!(
             run_with_clock_and_offset(

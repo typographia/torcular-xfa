@@ -185,6 +185,43 @@ pub(crate) fn call(
             }
             numeric_value(number(&args[0]).powf(number(&args[1])))
         }
+        "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "exp" | "log" => {
+            expect_args(&args, 1, 1, name)?;
+            if is_null(&args[0]) {
+                return Ok(Value::Null);
+            }
+            let value = number(&args[0]);
+            let result = match lower.as_str() {
+                "sin" => value.sin(),
+                "cos" => value.cos(),
+                "tan" => value.tan(),
+                "asin" => {
+                    if !(-1.0..=1.0).contains(&value) {
+                        return Err("asin argument outside -1..=1".to_string());
+                    }
+                    value.asin()
+                }
+                "acos" => {
+                    if !(-1.0..=1.0).contains(&value) {
+                        return Err("acos argument outside -1..=1".to_string());
+                    }
+                    value.acos()
+                }
+                "atan" => value.atan(),
+                "exp" => value.exp(),
+                _ => {
+                    if value <= 0.0 {
+                        return Err("log of a non-positive number".to_string());
+                    }
+                    value.ln()
+                }
+            };
+            numeric_value(result)
+        }
+        "pi" => {
+            expect_args(&args, 0, 0, name)?;
+            Ok(Value::Number(std::f64::consts::PI))
+        }
         "mod" => {
             expect_args(&args, 2, 2, name)?;
             if is_null(&args[0]) || is_null(&args[1]) {
@@ -801,7 +838,12 @@ pub(crate) fn call(
             } else {
                 "en_US".to_string()
             };
-            Ok(Value::Text(format_value(&pattern, &args[1], &locale)?))
+            Ok(Value::Text(format_value(
+                &pattern,
+                &args[1],
+                &locale,
+                host.timezone_offset_minutes,
+            )?))
         }
         "wordnum" => {
             expect_args(&args, 1, 3, name)?;
@@ -3156,7 +3198,12 @@ fn format_time(pattern: &str, millis: i64, zone_offset_minutes: i32) -> Result<S
     Ok(out)
 }
 
-fn format_value(pattern: &str, value: &Value, locale: &str) -> Result<String, String> {
+fn format_value(
+    pattern: &str,
+    value: &Value,
+    locale: &str,
+    timezone_offset_minutes: i32,
+) -> Result<String, String> {
     let time_like = !pattern.contains('9')
         && !pattern.contains('$')
         && !pattern.contains('Y')
@@ -3172,7 +3219,7 @@ fn format_value(pattern: &str, value: &Value, locale: &str) -> Result<String, St
             Value::Number(number) => number.trunc() as i64,
             other => other.text()?.trim().parse::<f64>().map(|v| v.trunc() as i64).unwrap_or(0),
         };
-        return format_time(pattern, millis, 0);
+        return format_time(pattern, millis, timezone_offset_minutes);
     }
     let date_like = pattern
         .chars()
