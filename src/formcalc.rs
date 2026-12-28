@@ -3157,6 +3157,26 @@ mod tests {
             "01:02:03"
         );
         assert_eq!(
+            run(r#"Parse("'at' HH:MM", "at 13:14")"#, "form1.Total").unwrap(),
+            "13:14:00"
+        );
+        assert_eq!(
+            run(r#"Parse("HH:MM:SS 'GMT'", "13:13:13 GMT")"#, "form1.Total").unwrap(),
+            "13:13:13"
+        );
+        assert_eq!(
+            run(r#"Parse("h:MM A", "12:02 AM")"#, "form1.Total").unwrap(),
+            "00:02:00"
+        );
+        assert_eq!(
+            run(r#"Parse("HH:MM Z", "13:14 GMT+05:30")"#, "form1.Total").unwrap(),
+            "13:14:00"
+        );
+        assert_eq!(
+            run(r#"Parse("'at' HH:MM", "13:14")"#, "form1.Total").unwrap(),
+            ""
+        );
+        assert_eq!(
             run(
                 r#"Parse("YYYY-MM-DDTHH:MM:SS", "2002-09-01T12:30:45")"#,
                 "form1.Total"

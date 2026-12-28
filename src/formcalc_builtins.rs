@@ -2167,7 +2167,7 @@ fn parse_date_result(pattern: &str, value: &str) -> Result<Value, String> {
 }
 
 fn parse_time_result(pattern: &str, value: &str) -> Result<Value, String> {
-    let Some(millis) = wall_time_millis(value, Some(pattern)) else {
+    let Some(millis) = parse_time_millis_with_pattern(value, pattern) else {
         return Ok(Value::Text(String::new()));
     };
     Ok(Value::Text(format_time("HH:MM:SS", millis, 0)?))
@@ -2184,7 +2184,7 @@ fn parse_datetime_result(pattern: &str, value: &str) -> Result<Value, String> {
         return Ok(Value::Text(String::new()));
     };
     let serial = date_to_serial(date_value, Some(date_pattern));
-    let Some(millis) = wall_time_millis(time_value, Some(time_pattern)) else {
+    let Some(millis) = parse_time_millis_with_pattern(time_value, time_pattern) else {
         return Ok(Value::Text(String::new()));
     };
     if serial < 1 || serial > max_date_serial() {
@@ -3128,6 +3128,215 @@ fn wants_clock_format(format: Option<&str>) -> bool {
                 .chars()
                 .all(|ch| matches!(ch, 'H' | 'h' | 'K' | 'k' | 'M' | 'm' | 'S' | 's'))
     })
+}
+
+fn parse_time_millis_with_pattern(source: &str, pattern: &str) -> Option<i64> {
+    if let Some(parts) = parse_time_pattern(source, pattern) {
+        let (hour, minute, second, millis, _) = parts;
+        return Some(hour * 3_600_000 + minute * 60_000 + second * 1000 + millis);
+    }
+    let has_word_literal = pattern_tokens(pattern).iter().any(|token| {
+        token.literal && token.text.chars().any(|ch| ch.is_ascii_alphabetic())
+    });
+    if has_word_literal {
+        return None;
+    }
+    wall_time_millis(source, Some(pattern))
+}
+
+fn parse_time_pattern(source: &str, pattern: &str) -> Option<(i64, i64, i64, i64, Option<i64>)> {
+    let tokens = pattern_tokens(pattern);
+    let mut has_time_token = false;
+    for token in &tokens {
+        if token.literal {
+            continue;
+        }
+        let upper = token.text.to_ascii_uppercase();
+        if upper
+            .chars()
+            .all(|ch| matches!(ch, 'H' | 'h' | 'K' | 'k' | 'M' | 'm' | 'S' | 's' | 'F' | 'f' | 'A' | 'a' | 'Z' | 'z'))
+            && upper.chars().any(|ch| matches!(ch, 'H' | 'h' | 'K' | 'k' | 'M' | 'm' | 'S' | 's' | 'F' | 'f'))
+        {
+            has_time_token = true;
+            break;
+        }
+    }
+    if !has_time_token {
+        return None;
+    }
+    let chars: Vec<char> = source.trim().chars().collect();
+    let mut cursor = 0usize;
+    let mut hour = 0i64;
+    let mut minute = 0i64;
+    let mut second = 0i64;
+    let mut millis = 0i64;
+    let mut meridiem: Option<bool> = None;
+    let mut seen_hour = false;
+    let mut seen_minute = false;
+    let mut seen_second = false;
+    let read_digits = |cursor: &mut usize, min: usize, max: usize| -> Option<i64> {
+        while *cursor < chars.len() && chars[*cursor].is_whitespace() {
+            *cursor += 1;
+        }
+        let start = *cursor;
+        while *cursor < chars.len()
+            && chars[*cursor].is_ascii_digit()
+            && *cursor - start < max
+        {
+            *cursor += 1;
+        }
+        if *cursor - start < min {
+            return None;
+        }
+        chars[start..*cursor]
+            .iter()
+            .collect::<String>()
+            .parse::<i64>()
+            .ok()
+    };
+    for token in tokens {
+        if token.literal {
+            for ch in token.text.chars() {
+                if ch == ' ' {
+                    while cursor < chars.len() && chars[cursor].is_whitespace() {
+                        cursor += 1;
+                    }
+                    continue;
+                }
+                let Some(&actual) = chars.get(cursor) else {
+                    if !ch.is_ascii_alphanumeric() {
+                        continue;
+                    }
+                    return None;
+                };
+                if actual == ch || actual.eq_ignore_ascii_case(&ch) {
+                    cursor += 1;
+                } else if !ch.is_ascii_alphanumeric() {
+                    cursor += 1;
+                } else {
+                    return None;
+                }
+            }
+            continue;
+        }
+        let upper = token.text.to_ascii_uppercase();
+        let first = upper.chars().next()?;
+        match first {
+            'H' | 'K' => {
+                let value = read_digits(&mut cursor, 1, 2)?;
+                if !(0..=23).contains(&value) {
+                    return None;
+                }
+                hour = value;
+                seen_hour = true;
+            }
+            'h' | 'k' => {
+                let value = read_digits(&mut cursor, 1, 2)?;
+                if !(0..=12).contains(&value) || value == 0 {
+                    return None;
+                }
+                hour = value;
+                seen_hour = true;
+            }
+            'M' => {
+                minute = read_digits(&mut cursor, 1, 2)?;
+                if minute > 59 {
+                    return None;
+                }
+                seen_minute = true;
+            }
+            'S' => {
+                second = read_digits(&mut cursor, 1, 2)?;
+                if second > 59 {
+                    return None;
+                }
+                seen_second = true;
+            }
+            'F' => {
+                while cursor < chars.len() && chars[cursor].is_whitespace() {
+                    cursor += 1;
+                }
+                if chars.get(cursor).is_some_and(|ch| *ch == '.' || *ch == ',') {
+                    cursor += 1;
+                }
+                let mut digits = String::new();
+                while cursor < chars.len()
+                    && chars[cursor].is_ascii_digit()
+                    && digits.len() < 3
+                {
+                    digits.push(chars[cursor]);
+                    cursor += 1;
+                }
+                if digits.is_empty() {
+                    return None;
+                }
+                while digits.len() < 3 {
+                    digits.push('0');
+                }
+                millis = digits.parse::<i64>().ok()?;
+            }
+            'A' => {
+                while cursor < chars.len() && chars[cursor].is_whitespace() {
+                    cursor += 1;
+                }
+                let start = cursor;
+                while cursor < chars.len() && chars[cursor].is_ascii_alphabetic() {
+                    cursor += 1;
+                }
+                if cursor == start {
+                    return None;
+                }
+                let word: String = chars[start..cursor].iter().collect();
+                if word.eq_ignore_ascii_case("AM") {
+                    meridiem = Some(false);
+                } else if word.eq_ignore_ascii_case("PM") {
+                    meridiem = Some(true);
+                } else {
+                    return None;
+                }
+            }
+            'Z' => {
+                while cursor < chars.len() && chars[cursor].is_whitespace() {
+                    cursor += 1;
+                }
+                if cursor >= chars.len() {
+                    return None;
+                }
+                let start = cursor;
+                while cursor < chars.len() && !chars[cursor].is_whitespace() {
+                    cursor += 1;
+                }
+                let zone: String = chars[start..cursor].iter().collect();
+                let upper_zone = zone.to_ascii_uppercase();
+                if upper_zone == "Z" || upper_zone == "GMT" || upper_zone == "UTC" {
+                } else if let Some(rest) = upper_zone
+                    .strip_prefix("GMT")
+                    .or_else(|| upper_zone.strip_prefix("UTC"))
+                {
+                    parse_offset_minutes(rest)?;
+                } else if upper_zone.starts_with(['+', '-']) {
+                    parse_offset_minutes(&upper_zone)?;
+                } else {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    if !seen_hour && !seen_minute && !seen_second {
+        return None;
+    }
+    if let Some(pm) = meridiem {
+        if pm && hour < 12 {
+            hour += 12;
+        } else if !pm && hour == 12 {
+            hour = 0;
+        }
+        if hour > 23 {
+            return None;
+        }
+    }
+    Some((hour, minute, second, millis, None))
 }
 
 fn wall_time_millis(source: &str, format: Option<&str>) -> Option<i64> {
