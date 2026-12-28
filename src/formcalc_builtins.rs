@@ -663,7 +663,12 @@ pub(crate) fn call(
             }
             let source = text(&args[0])?;
             let format = if args.len() > 1 {
-                Some(text(&args[1])?)
+                let value = text(&args[1])?;
+                if value.is_empty() {
+                    None
+                } else {
+                    Some(value)
+                }
             } else {
                 None
             };
@@ -2144,7 +2149,7 @@ fn parse_formatted(pattern: &str, value: &str) -> Result<Value, String> {
 }
 
 fn parse_numeric_pattern(pattern: &str, value: &str) -> Result<Value, String> {
-    match parse_numeric_value(value) {
+    match parse_numeric_value_with_decimal(value, pattern_decimal_separator(pattern)) {
         Some(number) => {
             let scaled = if pattern.contains('%') {
                 number / 100.0
@@ -2154,6 +2159,48 @@ fn parse_numeric_pattern(pattern: &str, value: &str) -> Result<Value, String> {
             numeric_value(scaled)
         }
         None => Ok(Value::Text(String::new())),
+    }
+}
+
+fn pattern_decimal_separator(pattern: &str) -> Option<char> {
+    let mut last_dot = None;
+    let mut last_comma = None;
+    let mut comma_count = 0usize;
+    let mut in_quote = false;
+    for (index, ch) in pattern.char_indices() {
+        if ch == '\'' {
+            in_quote = !in_quote;
+            continue;
+        }
+        if in_quote {
+            continue;
+        }
+        match ch {
+            '.' => last_dot = Some(index),
+            ',' => {
+                last_comma = Some(index);
+                comma_count += 1;
+            }
+            _ => {}
+        }
+    }
+    match (last_dot, last_comma) {
+        (Some(dot), Some(comma)) => Some(if comma > dot { ',' } else { '.' }),
+        (Some(_), None) => Some('.'),
+        (None, Some(comma)) => {
+            if comma_count == 1 {
+                let after = &pattern[comma + 1..];
+                let digits = after
+                    .chars()
+                    .filter(|ch| matches!(ch, '0' | '9' | '#'))
+                    .count();
+                if (1..=2).contains(&digits) {
+                    return Some(',');
+                }
+            }
+            None
+        }
+        (None, None) => None,
     }
 }
 
@@ -2205,22 +2252,20 @@ fn parse_numeric_result(value: &str) -> Result<Value, String> {
 }
 
 fn parse_numeric_value(value: &str) -> Option<f64> {
+    parse_numeric_value_with_decimal(value, None)
+}
+
+fn parse_numeric_value_with_decimal(value: &str, decimal_pattern: Option<char>) -> Option<f64> {
     let trimmed = value.trim();
-    let (inner, parenthesized) = if trimmed.ends_with(')') {
-        if let Some(rest) = trimmed.strip_prefix('(') {
-            (rest[..rest.len().saturating_sub(1)].trim(), true)
-        } else {
-            (trimmed, false)
-        }
-    } else {
-        (trimmed, false)
-    };
-    let chars: Vec<char> = inner.chars().collect();
+    let parenthesized = parenthesized_negative(trimmed);
+    let decimal = decimal_pattern.unwrap_or('.');
+    let grouping = if decimal == ',' { '.' } else { ',' };
+    let chars: Vec<char> = trimmed.chars().collect();
     let mut index = 0usize;
     let mut negative = parenthesized;
     while index < chars.len() {
         let ch = chars[index];
-        if ch.is_ascii_digit() || ch == '.' {
+        if ch.is_ascii_digit() || ch == decimal {
             break;
         }
         if ch == '-' {
@@ -2236,16 +2281,16 @@ fn parse_numeric_value(value: &str) -> Option<f64> {
         cleaned.push('-');
     }
     let mut seen_digit = false;
-    let mut seen_dot = false;
+    let mut seen_decimal = false;
     let mut seen_exponent = false;
     while index < chars.len() {
         let ch = chars[index];
         if ch.is_ascii_digit() {
             seen_digit = true;
             cleaned.push(ch);
-        } else if ch == ',' {
-        } else if ch == '.' && !seen_dot && !seen_exponent {
-            seen_dot = true;
+        } else if ch == grouping {
+        } else if ch == decimal && !seen_decimal && !seen_exponent {
+            seen_decimal = true;
             cleaned.push('.');
         } else if (ch == '-' || ch == '+')
             && seen_exponent
@@ -2269,6 +2314,24 @@ fn parse_numeric_value(value: &str) -> Option<f64> {
     }
     let number: f64 = cleaned.parse().ok()?;
     number.is_finite().then_some(number)
+}
+
+fn parenthesized_negative(value: &str) -> bool {
+    let Some(open) = value.find('(') else {
+        return false;
+    };
+    let Some(close) = value.rfind(')') else {
+        return false;
+    };
+    if open >= close {
+        return false;
+    }
+    let inside = &value[open + 1..close];
+    let before = &value[..open];
+    let after = &value[close + 1..];
+    inside.chars().any(|ch| ch.is_ascii_digit())
+        && !before.chars().any(|ch| ch.is_alphanumeric())
+        && !after.chars().any(|ch| ch.is_ascii_digit())
 }
 
 fn numeric_value(value: f64) -> Result<Value, String> {
@@ -2560,14 +2623,21 @@ fn month_names(locale: &str, abbreviated: bool) -> ([&'static str; 12], [&'stati
     }
 }
 
+fn normalized_name(text: &str) -> String {
+    text.trim_end_matches('.').to_lowercase()
+}
+
 fn matches_month_name(lower: &str, name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
+    let name = normalized_name(name);
     if lower == name {
         return true;
     }
     let chars: Vec<char> = name.chars().collect();
+    let lower_len = lower.chars().count();
     [3usize, 4].iter().any(|length| {
-        *length <= chars.len() && lower == chars[..*length].iter().collect::<String>()
+        *length == lower_len
+            && *length <= chars.len()
+            && lower == chars[..*length].iter().collect::<String>()
     })
 }
 
@@ -2616,15 +2686,13 @@ fn weekday_names(locale: &str, abbreviated: bool) -> ([&'static str; 7], [&'stat
 }
 
 fn weekday_from_name(text: &str) -> Option<i64> {
-    let lower = text.to_ascii_lowercase();
+    let lower = normalized_name(text);
     for locale in ["en_US", "de_DE", "fr_FR"] {
-        for abbreviated in [true, false] {
-            let (full, abbr) = weekday_names(locale, abbreviated);
-            for names in [&full, &abbr] {
-                for (index, name) in names.iter().enumerate() {
-                    if name.to_ascii_lowercase() == lower {
-                        return Some(index as i64);
-                    }
+        let (full, abbreviated) = weekday_names(locale, false);
+        for names in [&full, &abbreviated] {
+            for (index, name) in names.iter().enumerate() {
+                if normalized_name(name) == lower {
+                    return Some(index as i64);
                 }
             }
         }
@@ -2633,26 +2701,18 @@ fn weekday_from_name(text: &str) -> Option<i64> {
 }
 
 fn month_from_name(text: &str) -> Option<i64> {
-    let lower = text.to_ascii_lowercase();
-    let (english, _) = month_names("en_US", false);
-    let (german, _) = month_names("de_DE", false);
-    let (french, _) = month_names("fr_FR", false);
-    for (index, name) in english.iter().enumerate() {
-        if matches_month_name(&lower, name) {
-            return Some(index as i64 + 1);
+    let lower = normalized_name(text);
+    for locale in ["en_US", "de_DE", "fr_FR"] {
+        let (full, abbreviated) = month_names(locale, false);
+        for names in [&full, &abbreviated] {
+            for (index, name) in names.iter().enumerate() {
+                if matches_month_name(&lower, name) {
+                    return Some(index as i64 + 1);
+                }
+            }
         }
     }
-    for (index, name) in german.iter().enumerate() {
-        if matches_month_name(&lower, name) {
-            return Some(index as i64 + 1);
-        }
-    }
-    for (index, name) in french.iter().enumerate() {
-        if matches_month_name(&lower, name) {
-            return Some(index as i64 + 1);
-        }
-    }
-    if lower == "mrz" || lower == "mär" {
+    if lower == "mär" {
         return Some(3);
     }
     None
@@ -2772,8 +2832,8 @@ fn date_to_serial(source: &str, format: Option<&str>) -> i64 {
 fn parse_date_with_pattern(source: &str, pattern: &str) -> Option<i64> {
     let source = source.trim();
     let tokens = pattern_tokens(pattern);
-    let mut cursor = 0usize;
     let source_chars: Vec<char> = source.chars().collect();
+    let mut cursor = 0usize;
     let mut year = 0i64;
     let mut month = 0i64;
     let mut day = 0i64;
@@ -2782,37 +2842,65 @@ fn parse_date_with_pattern(source: &str, pattern: &str) -> Option<i64> {
     let mut seen_month = false;
     let mut seen_day = false;
     let mut seen_weekday: Option<i64> = None;
-    for token in tokens {
+    let read_digits = |cursor: &mut usize, min: usize, max: usize| -> Option<i64> {
+        let start = *cursor;
+        while *cursor < source_chars.len()
+            && source_chars[*cursor].is_ascii_digit()
+            && *cursor - start < max
+        {
+            *cursor += 1;
+        }
+        if *cursor - start < min {
+            return None;
+        }
+        source_chars[start..*cursor]
+            .iter()
+            .collect::<String>()
+            .parse::<i64>()
+            .ok()
+    };
+    let read_name = |cursor: &mut usize| -> Option<String> {
+        let start = *cursor;
+        while *cursor < source_chars.len() && source_chars[*cursor].is_alphabetic() {
+            *cursor += 1;
+        }
+        if *cursor == start {
+            return None;
+        }
+        Some(source_chars[start..*cursor].iter().collect())
+    };
+    for (token_index, token) in tokens.iter().enumerate() {
         if token.literal {
-            // Skip matching literal characters, or accept any separator for
-            // punctuation so "DD/MM/YYYY" also reads "DD-MM-YYYY".
             for ch in token.text.chars() {
-                if cursor < source_chars.len() && source_chars[cursor] == ch {
+                if ch.is_whitespace() {
+                    if !source_chars
+                        .get(cursor)
+                        .is_some_and(|actual| actual.is_whitespace())
+                    {
+                        return None;
+                    }
+                    while cursor < source_chars.len() && source_chars[cursor].is_whitespace() {
+                        cursor += 1;
+                    }
+                    continue;
+                }
+                let actual = *source_chars.get(cursor)?;
+                if actual == ch
+                    || (ch.is_alphanumeric() && actual.to_lowercase().eq(ch.to_lowercase()))
+                {
                     cursor += 1;
-                } else if !ch.is_ascii_alphanumeric() && cursor < source_chars.len() {
+                } else if !ch.is_alphanumeric() && !actual.is_alphanumeric() {
                     cursor += 1;
+                } else {
+                    return None;
                 }
             }
             continue;
         }
         let upper = token.text.to_ascii_uppercase();
-        let read_digits = |cursor: &mut usize, min: usize, max: usize| -> Option<i64> {
-            let start = *cursor;
-            while *cursor < source_chars.len()
-                && source_chars[*cursor].is_ascii_digit()
-                && *cursor - start < max
-            {
-                *cursor += 1;
-            }
-            if *cursor - start < min {
-                return None;
-            }
-            source_chars[start..*cursor]
-                .iter()
-                .collect::<String>()
-                .parse::<i64>()
-                .ok()
-        };
+        let next_is_literal_dot = tokens
+            .get(token_index + 1)
+            .is_some_and(|next| next.literal && next.text.starts_with('.'));
         match upper.as_str() {
             "YYYY" | "Y" => {
                 if cursor < source_chars.len()
@@ -2837,33 +2925,15 @@ fn parse_date_with_pattern(source: &str, pattern: &str) -> Option<i64> {
                 seen_year = true;
             }
             "MMMM" | "MMM" | "MM" | "M" => {
-                if matches!(upper.as_str(), "MMMM" | "MMM")
-                    || source_chars
-                        .get(cursor)
-                        .is_some_and(|ch| ch.is_ascii_alphabetic())
-                {
-                    let start = cursor;
-                    while cursor < source_chars.len() && source_chars[cursor].is_ascii_alphabetic()
-                    {
-                        cursor += 1;
-                    }
-                    if cursor > start {
-                        let name: String = source_chars[start..cursor].iter().collect();
-                        month = month_from_name(&name)?;
-                    } else {
-                        month = read_digits(&mut cursor, 1, 2)?;
-                    }
-                } else if source_chars
+                if source_chars
                     .get(cursor)
-                    .is_some_and(|ch| ch.is_ascii_alphabetic())
+                    .is_some_and(|ch| ch.is_alphabetic())
                 {
-                    let start = cursor;
-                    while cursor < source_chars.len() && source_chars[cursor].is_ascii_alphabetic()
-                    {
+                    let name = read_name(&mut cursor)?;
+                    month = month_from_name(&name)?;
+                    if !next_is_literal_dot && source_chars.get(cursor) == Some(&'.') {
                         cursor += 1;
                     }
-                    let name: String = source_chars[start..cursor].iter().collect();
-                    month = month_from_name(&name)?;
                 } else {
                     month = read_digits(&mut cursor, 1, 2)?;
                 }
@@ -2874,18 +2944,17 @@ fn parse_date_with_pattern(source: &str, pattern: &str) -> Option<i64> {
                 seen_day = true;
             }
             "E" | "EE" | "EEE" | "EEEE" => {
-                let start = cursor;
-                while cursor < source_chars.len() && source_chars[cursor].is_ascii_alphabetic() {
+                let name = read_name(&mut cursor)?;
+                seen_weekday = Some(weekday_from_name(&name)?);
+                if !next_is_literal_dot && source_chars.get(cursor) == Some(&'.') {
                     cursor += 1;
                 }
-                if cursor == start {
-                    return None;
-                }
-                let name: String = source_chars[start..cursor].iter().collect();
-                seen_weekday = Some(weekday_from_name(&name)?);
             }
             _ => {}
         }
+    }
+    if cursor != source_chars.len() {
+        return None;
     }
     if !seen_year && !seen_month && !seen_day {
         return None;
@@ -2900,6 +2969,9 @@ fn parse_date_with_pattern(source: &str, pattern: &str) -> Option<i64> {
         day = 1;
     }
     let serial = serial_from_ymd(year, month, day);
+    if serial == 0 {
+        return None;
+    }
     if let Some(expected) = seen_weekday {
         if expected != ((serial % 7) + 7) % 7 {
             return None;
@@ -2907,7 +2979,6 @@ fn parse_date_with_pattern(source: &str, pattern: &str) -> Option<i64> {
     }
     Some(serial)
 }
-
 fn format_date(
     pattern: &str,
     year: i64,
@@ -3135,10 +3206,17 @@ fn parse_time_millis_with_pattern(source: &str, pattern: &str) -> Option<i64> {
         let (hour, minute, second, millis, _) = parts;
         return Some(hour * 3_600_000 + minute * 60_000 + second * 1000 + millis);
     }
-    let has_word_literal = pattern_tokens(pattern).iter().any(|token| {
-        token.literal && token.text.chars().any(|ch| ch.is_ascii_alphabetic())
+    let has_word_literal = pattern_tokens(pattern)
+        .iter()
+        .any(|token| token.literal && token.text.chars().any(|ch| ch.is_alphanumeric()));
+    let has_strict_token = pattern_tokens(pattern).iter().any(|token| {
+        !token.literal
+            && token
+                .text
+                .chars()
+                .any(|ch| matches!(ch, 'h' | 'k' | 'a' | 'A' | 'Z' | 'z' | 'F' | 'f'))
     });
-    if has_word_literal {
+    if has_word_literal || has_strict_token {
         return None;
     }
     wall_time_millis(source, Some(pattern))
@@ -3197,21 +3275,24 @@ fn parse_time_pattern(source: &str, pattern: &str) -> Option<(i64, i64, i64, i64
     for token in tokens {
         if token.literal {
             for ch in token.text.chars() {
-                if ch == ' ' {
+                if ch.is_whitespace() {
+                    if !chars
+                        .get(cursor)
+                        .is_some_and(|actual| actual.is_whitespace())
+                    {
+                        return None;
+                    }
                     while cursor < chars.len() && chars[cursor].is_whitespace() {
                         cursor += 1;
                     }
                     continue;
                 }
-                let Some(&actual) = chars.get(cursor) else {
-                    if !ch.is_ascii_alphanumeric() {
-                        continue;
-                    }
-                    return None;
-                };
-                if actual == ch || actual.eq_ignore_ascii_case(&ch) {
+                let actual = *chars.get(cursor)?;
+                if actual == ch
+                    || (ch.is_alphanumeric() && actual.to_lowercase().eq(ch.to_lowercase()))
+                {
                     cursor += 1;
-                } else if !ch.is_ascii_alphanumeric() {
+                } else if !ch.is_alphanumeric() && !actual.is_alphanumeric() {
                     cursor += 1;
                 } else {
                     return None;
@@ -3219,8 +3300,7 @@ fn parse_time_pattern(source: &str, pattern: &str) -> Option<(i64, i64, i64, i64
             }
             continue;
         }
-        let upper = token.text.to_ascii_uppercase();
-        let first = upper.chars().next()?;
+        let first = token.text.chars().next()?;
         match first {
             'H' | 'K' => {
                 let value = read_digits(&mut cursor, 1, 2)?;
@@ -3232,27 +3312,27 @@ fn parse_time_pattern(source: &str, pattern: &str) -> Option<(i64, i64, i64, i64
             }
             'h' | 'k' => {
                 let value = read_digits(&mut cursor, 1, 2)?;
-                if !(0..=12).contains(&value) || value == 0 {
+                if !(1..=12).contains(&value) {
                     return None;
                 }
                 hour = value;
                 seen_hour = true;
             }
-            'M' => {
+            'M' | 'm' => {
                 minute = read_digits(&mut cursor, 1, 2)?;
                 if minute > 59 {
                     return None;
                 }
                 seen_minute = true;
             }
-            'S' => {
+            'S' | 's' => {
                 second = read_digits(&mut cursor, 1, 2)?;
                 if second > 59 {
                     return None;
                 }
                 seen_second = true;
             }
-            'F' => {
+            'F' | 'f' => {
                 while cursor < chars.len() && chars[cursor].is_whitespace() {
                     cursor += 1;
                 }
@@ -3275,12 +3355,12 @@ fn parse_time_pattern(source: &str, pattern: &str) -> Option<(i64, i64, i64, i64
                 }
                 millis = digits.parse::<i64>().ok()?;
             }
-            'A' => {
+            'A' | 'a' => {
                 while cursor < chars.len() && chars[cursor].is_whitespace() {
                     cursor += 1;
                 }
                 let start = cursor;
-                while cursor < chars.len() && chars[cursor].is_ascii_alphabetic() {
+                while cursor < chars.len() && chars[cursor].is_alphabetic() {
                     cursor += 1;
                 }
                 if cursor == start {
@@ -3295,7 +3375,7 @@ fn parse_time_pattern(source: &str, pattern: &str) -> Option<(i64, i64, i64, i64
                     return None;
                 }
             }
-            'Z' => {
+            'Z' | 'z' => {
                 while cursor < chars.len() && chars[cursor].is_whitespace() {
                     cursor += 1;
                 }
@@ -3322,6 +3402,9 @@ fn parse_time_pattern(source: &str, pattern: &str) -> Option<(i64, i64, i64, i64
             }
             _ => {}
         }
+    }
+    if cursor != chars.len() {
+        return None;
     }
     if !seen_hour && !seen_minute && !seen_second {
         return None;

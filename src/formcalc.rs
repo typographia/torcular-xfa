@@ -3311,6 +3311,206 @@ mod tests {
     }
 
     #[test]
+    fn parse_date_patterns_match_names_literals_and_validation() {
+        assert_eq!(
+            run(
+                r#"Parse("date{d MMMM yyyy}", "1 février 2002")"#,
+                "form1.Total"
+            )
+            .unwrap(),
+            "2002-02-01"
+        );
+        assert_eq!(
+            run(r#"Parse("d MMMM yyyy", "1 août 2002")"#, "form1.Total").unwrap(),
+            "2002-08-01"
+        );
+        assert_eq!(
+            run(r#"Parse("d MMMM yyyy", "15 März 2020")"#, "form1.Total").unwrap(),
+            "2020-03-15"
+        );
+        assert_eq!(
+            run(r#"Parse("d MMM yyyy", "1 févr. 2002")"#, "form1.Total").unwrap(),
+            "2002-02-01"
+        );
+        assert_eq!(
+            run(
+                r#"Parse("EEE d MMM yyyy", "dim. 1 septembre 2002")"#,
+                "form1.Total"
+            )
+            .unwrap(),
+            "2002-09-01"
+        );
+        assert_eq!(
+            run(
+                r#"Parse("EEE d MMM yyyy", "lun. 1 septembre 2002")"#,
+                "form1.Total"
+            )
+            .unwrap(),
+            ""
+        );
+        assert_eq!(
+            run(
+                r#"Parse("EE, DD.MM.YYYY", "Sa, 16.03.1996")"#,
+                "form1.Total"
+            )
+            .unwrap(),
+            "1996-03-16"
+        );
+        assert_eq!(
+            run(r#"Parse("date{MM/DD/YY}", "03/15/96")"#, "form1.Total").unwrap(),
+            "1996-03-15"
+        );
+        assert_eq!(
+            run(r#"Parse("date{MM/DD/YY}", "03/15/05")"#, "form1.Total").unwrap(),
+            "2005-03-15"
+        );
+        assert_eq!(
+            run(
+                r#"Parse("d 'of' MMMM yyyy", "1 of September 2002")"#,
+                "form1.Total"
+            )
+            .unwrap(),
+            "2002-09-01"
+        );
+        assert_eq!(
+            run(
+                r#"Parse("d 'of' MMMM yyyy", "1 on September 2002")"#,
+                "form1.Total"
+            )
+            .unwrap(),
+            ""
+        );
+        assert_eq!(
+            run(
+                r#"Parse("YYYY'年'M'月'D'日'", "2020年1月2日")"#,
+                "form1.Total"
+            )
+            .unwrap(),
+            "2020-01-02"
+        );
+        assert_eq!(
+            run(r#"Parse("DD.MM.YYYY", "01/02/2020")"#, "form1.Total").unwrap(),
+            "2020-02-01"
+        );
+        assert_eq!(
+            run(r#"Parse("YYYY-MM-DD", "2020.02.01")"#, "form1.Total").unwrap(),
+            "2020-02-01"
+        );
+        assert_eq!(
+            run(r#"Parse("YYYY-MM-DD", "2020-02-01extra")"#, "form1.Total").unwrap(),
+            ""
+        );
+        assert_eq!(
+            run(r#"Parse("YYYY 'x' MM", "2020 y 02")"#, "form1.Total").unwrap(),
+            ""
+        );
+        assert_eq!(
+            run(
+                r#"Date2Num("2002-09-01", "") == Date2Num("2002-09-01")"#,
+                "form1.Total"
+            )
+            .unwrap(),
+            "1"
+        );
+    }
+
+    #[test]
+    fn parse_numeric_patterns_handle_decimal_commas_signs_and_exponents() {
+        assert_eq!(
+            run(r#"Parse("9.999,99", "1.234,56")"#, "form1.Total").unwrap(),
+            "1234.56"
+        );
+        assert_eq!(
+            run(r#"Parse("0,00", "12,5")"#, "form1.Total").unwrap(),
+            "12.5"
+        );
+        assert_eq!(
+            run(r#"Parse("0,00%", "12,5%")"#, "form1.Total").unwrap(),
+            "0.125"
+        );
+        assert_eq!(
+            run(r#"Parse("num{9.999,99}", "-1.234,5")"#, "form1.Total").unwrap(),
+            "-1234.5"
+        );
+        assert_eq!(
+            run(r#"Parse("$9,999", "$1,234")"#, "form1.Total").unwrap(),
+            "1234"
+        );
+        assert_eq!(
+            run(
+                r#"Parse("$#,##0.00;($#,##0.00)", "($1,234.56)")"#,
+                "form1.Total"
+            )
+            .unwrap(),
+            "-1234.56"
+        );
+        assert_eq!(
+            run(r#"Parse("$#,##0.00", "$(1,234.56)")"#, "form1.Total").unwrap(),
+            "-1234.56"
+        );
+        assert_eq!(
+            run(r#"Parse("$#,##0.00", "(1,234.56) EUR")"#, "form1.Total").unwrap(),
+            "-1234.56"
+        );
+        assert_eq!(
+            run(r#"Parse("0.00", "+12.5")"#, "form1.Total").unwrap(),
+            "12.5"
+        );
+        assert_eq!(
+            run(r#"Parse("0.00E+00", "1.25E+3")"#, "form1.Total").unwrap(),
+            "1250"
+        );
+        assert_eq!(
+            run(r#"Parse("0.00E+00", "2.5e-2")"#, "form1.Total").unwrap(),
+            "0.025"
+        );
+        assert_eq!(
+            run(r#"Parse("0.00E+00", "-1.25E+3")"#, "form1.Total").unwrap(),
+            "-1250"
+        );
+        assert_eq!(
+            run(r#"Parse("$#,##0.00", "$1,234.56")"#, "form1.Total").unwrap(),
+            "1234.56"
+        );
+        assert_eq!(
+            run(r#"Parse("$#,##0.00", "(1,234.56)")"#, "form1.Total").unwrap(),
+            "-1234.56"
+        );
+    }
+
+    #[test]
+    fn parse_time_patterns_enforce_twelve_hour_and_literal_tokens() {
+        assert_eq!(
+            run(r#"Parse("h:MM A", "13:02 PM")"#, "form1.Total").unwrap(),
+            ""
+        );
+        assert_eq!(
+            run(r#"Parse("h:MM A", "0:02 AM")"#, "form1.Total").unwrap(),
+            ""
+        );
+        assert_eq!(
+            run(r#"Parse("h:MM A", "12:00 AM")"#, "form1.Total").unwrap(),
+            "00:00:00"
+        );
+        assert_eq!(
+            run(r#"Parse("h:MM A", "12:00 PM")"#, "form1.Total").unwrap(),
+            "12:00:00"
+        );
+        assert_eq!(
+            run(r#"Parse("h:MM A", "1:02 PM extra")"#, "form1.Total").unwrap(),
+            ""
+        );
+        assert_eq!(
+            run(
+                r#"Parse("HH:MM:SS Z", "13:14:15 GMT-04:00")"#,
+                "form1.Total"
+            )
+            .unwrap(),
+            "13:14:15"
+        );
+    }
+
+    #[test]
     fn unit_and_uuid_builtins_match_reference_conversions() {
         assert_eq!(run(r#"UnitType("36 in")"#, "form1.Total").unwrap(), "in");
         assert_eq!(
