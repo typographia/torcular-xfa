@@ -2091,7 +2091,57 @@ fn uuid_value(separator: bool, counter: &mut u64) -> Result<Value, String> {
     Ok(Value::Text(check_len(out)?))
 }
 
+fn split_pattern_alternatives(pattern: &str) -> Vec<&str> {
+    let mut alternatives = Vec::new();
+    let mut start = 0usize;
+    let mut quoted = false;
+    let mut depth = 0usize;
+    for (index, ch) in pattern.char_indices() {
+        if ch == '\'' {
+            quoted = !quoted;
+            continue;
+        }
+        if quoted {
+            continue;
+        }
+        match ch {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            '|' if depth == 0 => {
+                alternatives.push(&pattern[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    alternatives.push(&pattern[start..]);
+    alternatives
+}
+
 fn parse_formatted(pattern: &str, value: &str, host_offset: i32) -> Result<Value, String> {
+    let alternatives = split_pattern_alternatives(pattern);
+    if alternatives.len() > 1 {
+        let mut last_error = None;
+        for alternative in alternatives {
+            match parse_formatted_single(alternative, value, host_offset) {
+                Ok(Value::Text(text)) if text.is_empty() => {}
+                Ok(value) => return Ok(value),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        return match last_error {
+            Some(error) => Err(error),
+            None => Ok(Value::Text(String::new())),
+        };
+    }
+    parse_formatted_single(pattern, value, host_offset)
+}
+
+fn parse_formatted_single(
+    pattern: &str,
+    value: &str,
+    host_offset: i32,
+) -> Result<Value, String> {
     for (prefix, kind) in [
         ("datetime{", "datetime"),
         ("date{", "date"),
@@ -2101,13 +2151,27 @@ fn parse_formatted(pattern: &str, value: &str, host_offset: i32) -> Result<Value
     ] {
         if pattern.starts_with(prefix) && pattern.ends_with('}') {
             let inner = &pattern[prefix.len()..pattern.len() - 1];
-            return match kind {
-                "text" => Ok(Value::Text(check_string(value.to_string())?)),
-                "num" => parse_numeric_pattern(inner, value),
-                "date" => parse_date_result(inner, value),
-                "time" => parse_time_result(inner, value, host_offset),
-                "datetime" => parse_datetime_result(inner, value, host_offset),
-                _ => unreachable!(),
+            if kind == "text" {
+                return Ok(Value::Text(check_string(value.to_string())?));
+            }
+            let mut last_error = None;
+            for alternative in split_pattern_alternatives(inner) {
+                let parsed = match kind {
+                    "num" => parse_numeric_pattern(alternative, value),
+                    "date" => parse_date_result(alternative, value),
+                    "time" => parse_time_result(alternative, value, host_offset),
+                    "datetime" => parse_datetime_result(alternative, value, host_offset),
+                    _ => unreachable!(),
+                };
+                match parsed {
+                    Ok(Value::Text(text)) if text.is_empty() => {}
+                    Ok(value) => return Ok(value),
+                    Err(error) => last_error = Some(error),
+                }
+            }
+            return match last_error {
+                Some(error) => Err(error),
+                None => Ok(Value::Text(String::new())),
             };
         }
     }
@@ -3513,6 +3577,30 @@ fn format_time(pattern: &str, millis: i64, zone_offset_minutes: i32) -> Result<S
 }
 
 fn format_value(
+    pattern: &str,
+    value: &Value,
+    locale: &str,
+    timezone_offset_minutes: i32,
+) -> Result<String, String> {
+    let alternatives = split_pattern_alternatives(pattern);
+    if alternatives.len() > 1 {
+        let mut last_error = None;
+        for alternative in alternatives {
+            match format_value_single(alternative, value, locale, timezone_offset_minutes) {
+                Ok(text) if !text.is_empty() => return Ok(text),
+                Ok(_) => {}
+                Err(error) => last_error = Some(error),
+            }
+        }
+        return match last_error {
+            Some(error) => Err(error),
+            None => Ok(String::new()),
+        };
+    }
+    format_value_single(pattern, value, locale, timezone_offset_minutes)
+}
+
+fn format_value_single(
     pattern: &str,
     value: &Value,
     locale: &str,

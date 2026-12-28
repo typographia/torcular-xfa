@@ -3196,6 +3196,22 @@ mod tests {
             "1930-01-02"
         );
         assert_eq!(
+            run(r#"Parse("MM/DD/YYYY|DD/MM/YYYY", "31/12/2023")"#, "form1.Total").unwrap(),
+            "2023-12-31"
+        );
+        assert_eq!(
+            run(r#"Parse("date{MM/DD/YYYY|DD/MM/YYYY}", "31/12/2023")"#, "form1.Total").unwrap(),
+            "2023-12-31"
+        );
+        assert_eq!(
+            run(r#"Parse("HH:MM:SS|HH:MM", "12:34")"#, "form1.Total").unwrap(),
+            "12:34:00"
+        );
+        assert_eq!(
+            run(r#"Format("0.00|0.0", 1.25)"#, "form1.Total").unwrap(),
+            "1.25"
+        );
+        assert_eq!(
             run(r#"Parse("'at' HH:MM", "13:14")"#, "form1.Total").unwrap(),
             ""
         );
