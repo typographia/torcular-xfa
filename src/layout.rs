@@ -90,7 +90,8 @@ pub struct XfaBarcode {
     /// `moduleWidth` / `moduleHeight` converted to points.
     pub module_width: Option<f64>,
     pub module_height: Option<f64>,
-    /// `wideNarrowRatio` for Code 39 and Codabar; only 2 and 3 are accepted.
+    /// `wideNarrowRatio` for Code 39, Codabar and the non-interleaved 2 of 5
+    /// symbologies; only 2 and 3 are accepted.
     pub wide_narrow_ratio: Option<i8>,
     /// `startChar` for Codabar (first character of the CData value).
     pub start_char: Option<char>,
@@ -230,6 +231,14 @@ pub enum XfaBarcodeKind {
     Codabar,
     /// Interleaved 2 of 5 (XFA `"code2Of5Interleaved"`), digit pairs.
     Interleaved2Of5,
+    /// Standard 2 of 5 (XFA `"code2Of5Standard"`), five bars with fixed
+    /// eight-module start/stop guards.
+    Standard2Of5,
+    /// Industrial 2 of 5 (XFA `"code2Of5Industrial"`), five bars, two wide.
+    Industrial2Of5,
+    /// Matrix 2 of 5 (XFA `"code2Of5Matrix"`), five alternating elements,
+    /// two wide.
+    Matrix2Of5,
     /// Code 93 (XFA `"code93"`), basic alphabet plus extended ASCII.
     Code93,
     /// Code 11 (XFA `"code11"`), digits and dash with mod-11 checks.
@@ -277,6 +286,12 @@ impl XfaBarcodeKind {
             Self::Codabar
         } else if name.eq_ignore_ascii_case("code2Of5Interleaved") {
             Self::Interleaved2Of5
+        } else if name.eq_ignore_ascii_case("code2Of5Standard") {
+            Self::Standard2Of5
+        } else if name.eq_ignore_ascii_case("code2Of5Industrial") {
+            Self::Industrial2Of5
+        } else if name.eq_ignore_ascii_case("code2Of5Matrix") {
+            Self::Matrix2Of5
         } else if name.eq_ignore_ascii_case("code93") {
             Self::Code93
         } else if name.eq_ignore_ascii_case("code11") {
@@ -3848,6 +3863,9 @@ impl<'a> Builder<'a> {
                 | XfaBarcodeKind::UpcA
                 | XfaBarcodeKind::Codabar
                 | XfaBarcodeKind::Interleaved2Of5
+                | XfaBarcodeKind::Standard2Of5
+                | XfaBarcodeKind::Industrial2Of5
+                | XfaBarcodeKind::Matrix2Of5
                 | XfaBarcodeKind::Code93
                 | XfaBarcodeKind::Code11
                 | XfaBarcodeKind::Code49 => {}
@@ -5725,7 +5743,10 @@ fn barcode_encodable(symbology: XfaBarcodeKind, value: &str) -> bool {
                     .chars()
                     .all(|ch| CODABAR_TEXT_ALPHABET.contains(ch.to_ascii_uppercase()))
         }
-        XfaBarcodeKind::Interleaved2Of5 => (1..=8192).contains(&count) && digits(),
+        XfaBarcodeKind::Interleaved2Of5
+        | XfaBarcodeKind::Standard2Of5
+        | XfaBarcodeKind::Industrial2Of5
+        | XfaBarcodeKind::Matrix2Of5 => (1..=8192).contains(&count) && digits(),
         XfaBarcodeKind::Code93 => {
             (1..=80).contains(&count) && value.chars().all(|ch| (ch as u32) <= 127)
         }
@@ -8541,6 +8562,16 @@ mod tests {
             XfaBarcodeKind::from_name("dataMatrix"),
             XfaBarcodeKind::DataMatrix
         );
+        for (name, expected) in [
+            ("code2Of5Standard", XfaBarcodeKind::Standard2Of5),
+            ("CODE2OF5STANDARD", XfaBarcodeKind::Standard2Of5),
+            ("code2Of5Industrial", XfaBarcodeKind::Industrial2Of5),
+            ("code2of5industrial", XfaBarcodeKind::Industrial2Of5),
+            ("code2Of5Matrix", XfaBarcodeKind::Matrix2Of5),
+            ("CODE2OF5MATRIX", XfaBarcodeKind::Matrix2Of5),
+        ] {
+            assert_eq!(XfaBarcodeKind::from_name(name), expected, "{name}");
+        }
     }
 
     #[test]
@@ -8876,6 +8907,62 @@ mod tests {
             .find_map(|item| item.text.as_ref())
             .expect("ITF label");
         assert_eq!(label.text, "0123");
+    }
+
+    #[test]
+    fn non_interleaved_2of5_fields_map_validate_and_label_their_values() {
+        for (name, value, expected) in [
+            ("code2Of5Standard", "1234", XfaBarcodeKind::Standard2Of5),
+            (
+                "code2Of5Industrial",
+                "12345",
+                XfaBarcodeKind::Industrial2Of5,
+            ),
+            ("code2Of5Matrix", "0", XfaBarcodeKind::Matrix2Of5),
+        ] {
+            let page = barcode_page(&format!(r#"type="{}""#, name), value);
+            let spec = page
+                .items
+                .iter()
+                .find_map(|item| item.barcode.as_ref())
+                .expect("barcode spec");
+            assert_eq!(spec.symbology(), expected, "{name}");
+            assert_eq!(barcode_label(&page).expect(name).text, value, "{name}");
+            assert!(
+                !page
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("not implemented")),
+                "{name} warnings: {:?}",
+                page.warnings
+            );
+        }
+
+        // Non-digit values stay on the widget but get no label; the painter
+        // reports the encoder rejection.
+        for name in ["code2Of5Standard", "code2Of5Industrial", "code2Of5Matrix"] {
+            let page = barcode_page(&format!(r#"type="{}""#, name), "12a");
+            assert_eq!(
+                page.items
+                    .iter()
+                    .find_map(|item| item.barcode.as_ref())
+                    .expect("spec")
+                    .symbology(),
+                XfaBarcodeKind::from_name(name)
+            );
+            assert!(barcode_label(&page).is_none(), "{name}");
+        }
+
+        // wideNarrowRatio is carried for the 2 of 5 encoders too.
+        let page = barcode_page(r#"type="code2Of5Industrial" wideNarrowRatio="2""#, "1234");
+        assert_eq!(
+            page.items
+                .iter()
+                .find_map(|item| item.barcode.as_ref())
+                .expect("spec")
+                .wide_narrow_ratio,
+            Some(2)
+        );
     }
 
     #[test]
