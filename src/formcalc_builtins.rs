@@ -1136,7 +1136,7 @@ pub(crate) fn call(
             }
             let pattern = check_len(text(&args[0])?)?;
             let value = check_len(text(&args[1])?)?;
-            parse_formatted(&pattern, &value)
+            parse_formatted(&pattern, &value, host.timezone_offset_minutes)
         }
         "encode" | "decode" => {
             expect_args(&args, 1, 2, name)?;
@@ -2091,7 +2091,7 @@ fn uuid_value(separator: bool, counter: &mut u64) -> Result<Value, String> {
     Ok(Value::Text(check_len(out)?))
 }
 
-fn parse_formatted(pattern: &str, value: &str) -> Result<Value, String> {
+fn parse_formatted(pattern: &str, value: &str, host_offset: i32) -> Result<Value, String> {
     for (prefix, kind) in [
         ("datetime{", "datetime"),
         ("date{", "date"),
@@ -2105,8 +2105,8 @@ fn parse_formatted(pattern: &str, value: &str) -> Result<Value, String> {
                 "text" => Ok(Value::Text(check_string(value.to_string())?)),
                 "num" => parse_numeric_pattern(inner, value),
                 "date" => parse_date_result(inner, value),
-                "time" => parse_time_result(inner, value),
-                "datetime" => parse_datetime_result(inner, value),
+                "time" => parse_time_result(inner, value, host_offset),
+                "datetime" => parse_datetime_result(inner, value, host_offset),
                 _ => unreachable!(),
             };
         }
@@ -2127,7 +2127,7 @@ fn parse_formatted(pattern: &str, value: &str) -> Result<Value, String> {
         && !pattern.contains('9')
         && !pattern.contains('$');
     if datetime_like {
-        return parse_datetime_result(pattern, value);
+        return parse_datetime_result(pattern, value, host_offset);
     }
     let time_like = pattern
         .chars()
@@ -2135,7 +2135,7 @@ fn parse_formatted(pattern: &str, value: &str) -> Result<Value, String> {
         && !pattern.contains('9')
         && !pattern.contains('$');
     if time_like {
-        return parse_time_result(pattern, value);
+        return parse_time_result(pattern, value, host_offset);
     }
     let date_like = pattern
         .chars()
@@ -2213,14 +2213,19 @@ fn parse_date_result(pattern: &str, value: &str) -> Result<Value, String> {
     Ok(Value::Text(format!("{year:04}-{month:02}-{day:02}")))
 }
 
-fn parse_time_result(pattern: &str, value: &str) -> Result<Value, String> {
-    let Some(millis) = parse_time_millis_with_pattern(value, pattern) else {
+fn parse_time_result(pattern: &str, value: &str, host_offset: i32) -> Result<Value, String> {
+    let Some((millis, zone)) = parse_time_clock_with_pattern(value, pattern) else {
         return Ok(Value::Text(String::new()));
     };
+    let millis = apply_parse_zone(millis, zone, host_offset);
     Ok(Value::Text(format_time("HH:MM:SS", millis, 0)?))
 }
 
-fn parse_datetime_result(pattern: &str, value: &str) -> Result<Value, String> {
+fn parse_datetime_result(
+    pattern: &str,
+    value: &str,
+    host_offset: i32,
+) -> Result<Value, String> {
     let Some((date_pattern, time_pattern)) = pattern.split_once('T') else {
         return Ok(Value::Text(String::new()));
     };
@@ -2231,9 +2236,10 @@ fn parse_datetime_result(pattern: &str, value: &str) -> Result<Value, String> {
         return Ok(Value::Text(String::new()));
     };
     let serial = date_to_serial(date_value, Some(date_pattern));
-    let Some(millis) = parse_time_millis_with_pattern(time_value, time_pattern) else {
+    let Some((millis, zone)) = parse_time_clock_with_pattern(time_value, time_pattern) else {
         return Ok(Value::Text(String::new()));
     };
+    let millis = apply_parse_zone(millis, zone, host_offset);
     if serial < 1 || serial > max_date_serial() {
         return Ok(Value::Text(String::new()));
     }
@@ -2242,6 +2248,16 @@ fn parse_datetime_result(pattern: &str, value: &str) -> Result<Value, String> {
         "{year:04}-{month:02}-{day:02}T{}",
         format_time("HH:MM:SS", millis, 0)?
     )))
+}
+
+fn apply_parse_zone(wall: i64, zone: Option<i64>, host_offset: i32) -> i64 {
+    let local = match zone {
+        Some(zone_offset) => wall
+            .saturating_sub(zone_offset.saturating_mul(60_000))
+            .saturating_add(timezone_offset_millis(host_offset)),
+        None => wall,
+    };
+    local.rem_euclid(DAY_MILLIS)
 }
 
 fn parse_numeric_result(value: &str) -> Result<Value, String> {
@@ -2917,7 +2933,7 @@ fn parse_date_with_pattern(source: &str, pattern: &str) -> Option<i64> {
             }
             "YY" => {
                 let value = read_digits(&mut cursor, 1, 2)?;
-                year = if value < 50 {
+                year = if value <= 29 {
                     2000 + value
                 } else {
                     1900 + value
@@ -3201,10 +3217,12 @@ fn wants_clock_format(format: Option<&str>) -> bool {
     })
 }
 
-fn parse_time_millis_with_pattern(source: &str, pattern: &str) -> Option<i64> {
-    if let Some(parts) = parse_time_pattern(source, pattern) {
-        let (hour, minute, second, millis, _) = parts;
-        return Some(hour * 3_600_000 + minute * 60_000 + second * 1000 + millis);
+fn parse_time_clock_with_pattern(source: &str, pattern: &str) -> Option<(i64, Option<i64>)> {
+    if let Some((hour, minute, second, millis, zone)) = parse_time_pattern(source, pattern) {
+        return Some((
+            hour * 3_600_000 + minute * 60_000 + second * 1000 + millis,
+            zone,
+        ));
     }
     let has_word_literal = pattern_tokens(pattern)
         .iter()
@@ -3219,7 +3237,7 @@ fn parse_time_millis_with_pattern(source: &str, pattern: &str) -> Option<i64> {
     if has_word_literal || has_strict_token {
         return None;
     }
-    wall_time_millis(source, Some(pattern))
+    wall_time_millis(source, Some(pattern)).map(|millis| (millis, None))
 }
 
 fn parse_time_pattern(source: &str, pattern: &str) -> Option<(i64, i64, i64, i64, Option<i64>)> {
@@ -3249,6 +3267,7 @@ fn parse_time_pattern(source: &str, pattern: &str) -> Option<(i64, i64, i64, i64
     let mut second = 0i64;
     let mut millis = 0i64;
     let mut meridiem: Option<bool> = None;
+    let mut zone_offset: Option<i64> = None;
     let mut seen_hour = false;
     let mut seen_minute = false;
     let mut seen_second = false;
@@ -3389,13 +3408,14 @@ fn parse_time_pattern(source: &str, pattern: &str) -> Option<(i64, i64, i64, i64
                 let zone: String = chars[start..cursor].iter().collect();
                 let upper_zone = zone.to_ascii_uppercase();
                 if upper_zone == "Z" || upper_zone == "GMT" || upper_zone == "UTC" {
+                    zone_offset = Some(0);
                 } else if let Some(rest) = upper_zone
                     .strip_prefix("GMT")
                     .or_else(|| upper_zone.strip_prefix("UTC"))
                 {
-                    parse_offset_minutes(rest)?;
+                    zone_offset = Some(parse_offset_minutes(rest)?);
                 } else if upper_zone.starts_with(['+', '-']) {
-                    parse_offset_minutes(&upper_zone)?;
+                    zone_offset = Some(parse_offset_minutes(&upper_zone)?);
                 } else {
                     return None;
                 }
@@ -3419,7 +3439,7 @@ fn parse_time_pattern(source: &str, pattern: &str) -> Option<(i64, i64, i64, i64
             return None;
         }
     }
-    Some((hour, minute, second, millis, None))
+    Some((hour, minute, second, millis, zone_offset))
 }
 
 fn wall_time_millis(source: &str, format: Option<&str>) -> Option<i64> {

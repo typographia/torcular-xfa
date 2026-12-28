@@ -3170,7 +3170,30 @@ mod tests {
         );
         assert_eq!(
             run(r#"Parse("HH:MM Z", "13:14 GMT+05:30")"#, "form1.Total").unwrap(),
-            "13:14:00"
+            "07:44:00"
+        );
+        assert_eq!(
+            run_with_clock_and_offset(
+                r#"Parse("HH:MM Z", "13:14 GMT+05:30")"#,
+                "form1.Total",
+                crate::XfaFormCalcClock { date_serial: 1, time_millis: 0 },
+                120
+            )
+            .unwrap(),
+            "09:44:00"
+        );
+        assert_eq!(
+            run(r#"Parse("YYYY-MM-DDTHH:MM Z", "2002-09-01T13:14 GMT+05:30")"#, "form1.Total")
+                .unwrap(),
+            "2002-09-01T07:44:00"
+        );
+        assert_eq!(
+            run(r#"Parse("YY-MM-DD", "29-01-02")"#, "form1.Total").unwrap(),
+            "2029-01-02"
+        );
+        assert_eq!(
+            run(r#"Parse("YY-MM-DD", "30-01-02")"#, "form1.Total").unwrap(),
+            "1930-01-02"
         );
         assert_eq!(
             run(r#"Parse("'at' HH:MM", "13:14")"#, "form1.Total").unwrap(),
@@ -3506,7 +3529,7 @@ mod tests {
                 "form1.Total"
             )
             .unwrap(),
-            "13:14:15"
+            "17:14:15"
         );
     }
 
