@@ -2765,6 +2765,34 @@ mod tests {
     }
 
     #[test]
+    fn additional_locale_month_and_weekday_names_format_and_parse() {
+        assert_eq!(
+            run(r#"Num2Date(37499, "d MMMM yyyy", "es_ES")"#, "form1.Total").unwrap(),
+            "1 septiembre 2002"
+        );
+        assert_eq!(
+            run(r#"Num2Date(37499, "d MMMM yyyy", "it_IT")"#, "form1.Total").unwrap(),
+            "1 settembre 2002"
+        );
+        assert_eq!(
+            run(r#"Num2Date(37499, "d MMMM yyyy", "pt_BR")"#, "form1.Total").unwrap(),
+            "1 setembro 2002"
+        );
+        assert_eq!(
+            run(r#"Num2Date(37499, "EEE d MMM yy", "nl_NL")"#, "form1.Total").unwrap(),
+            "zo 1 sep 02"
+        );
+        assert_eq!(
+            run(r#"Parse("d MMMM yyyy", "1 septiembre 2002")"#, "form1.Total").unwrap(),
+            "2002-09-01"
+        );
+        assert_eq!(
+            run(r#"Parse("EEE d MMM yy", "zo 1 sep 02")"#, "form1.Total").unwrap(),
+            "2002-09-01"
+        );
+    }
+
+    #[test]
     fn timezone_offset_drives_local_clock_rollover_and_zoned_formatting() {
         let late = crate::XfaFormCalcClock {
             date_serial: 35139,

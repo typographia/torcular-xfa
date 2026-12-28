@@ -2671,6 +2671,66 @@ fn month_names(locale: &str, abbreviated: bool) -> ([&'static str; 12], [&'stati
                 ],
             )
         }
+    } else if lower.starts_with("es") {
+        let short = [
+            "ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic",
+        ];
+        if abbreviated {
+            (short, short)
+        } else {
+            (
+                [
+                    "enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto",
+                    "septiembre", "octubre", "noviembre", "diciembre",
+                ],
+                short,
+            )
+        }
+    } else if lower.starts_with("it") {
+        let short = [
+            "gen", "feb", "mar", "apr", "mag", "giu", "lug", "ago", "set", "ott", "nov", "dic",
+        ];
+        if abbreviated {
+            (short, short)
+        } else {
+            (
+                [
+                    "gennaio", "febbraio", "marzo", "aprile", "maggio", "giugno", "luglio",
+                    "agosto", "settembre", "ottobre", "novembre", "dicembre",
+                ],
+                short,
+            )
+        }
+    } else if lower.starts_with("pt") {
+        let short = [
+            "jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez",
+        ];
+        if abbreviated {
+            (short, short)
+        } else {
+            (
+                [
+                    "janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho", "agosto",
+                    "setembro", "outubro", "novembro", "dezembro",
+                ],
+                short,
+            )
+        }
+    } else if lower.starts_with("nl") {
+        let short = [
+            "jan", "feb", "mrt", "apr", "mei", "jun", "jul", "aug", "sep", "okt", "nov", "dec",
+        ];
+        if abbreviated {
+            (short, short)
+        } else {
+            (
+                [
+                    "januari", "februari", "maart", "april", "mei", "juni", "juli", "augustus",
+                    "september", "oktober", "november", "december",
+                ],
+                short,
+            )
+        }
     } else if abbreviated {
         (
             [
@@ -2750,6 +2810,60 @@ fn weekday_names(locale: &str, abbreviated: bool) -> ([&'static str; 7], [&'stat
                 ["So", "Mo", "Di", "Mi", "Do", "Fr", "Sa"],
             )
         }
+    } else if lower.starts_with("es") {
+        let short = ["dom", "lun", "mar", "mié", "jue", "vie", "sáb"];
+        if abbreviated {
+            (short, short)
+        } else {
+            (
+                [
+                    "domingo", "lunes", "martes", "miércoles", "jueves", "viernes", "sábado",
+                ],
+                short,
+            )
+        }
+    } else if lower.starts_with("it") {
+        let short = ["dom", "lun", "mar", "mer", "gio", "ven", "sab"];
+        if abbreviated {
+            (short, short)
+        } else {
+            (
+                [
+                    "domenica", "lunedì", "martedì", "mercoledì", "giovedì", "venerdì", "sabato",
+                ],
+                short,
+            )
+        }
+    } else if lower.starts_with("pt") {
+        let short = ["dom", "seg", "ter", "qua", "qui", "sex", "sáb"];
+        if abbreviated {
+            (short, short)
+        } else {
+            (
+                [
+                    "domingo",
+                    "segunda-feira",
+                    "terça-feira",
+                    "quarta-feira",
+                    "quinta-feira",
+                    "sexta-feira",
+                    "sábado",
+                ],
+                short,
+            )
+        }
+    } else if lower.starts_with("nl") {
+        let short = ["zo", "ma", "di", "wo", "do", "vr", "za"];
+        if abbreviated {
+            (short, short)
+        } else {
+            (
+                [
+                    "zondag", "maandag", "dinsdag", "woensdag", "donderdag", "vrijdag", "zaterdag",
+                ],
+                short,
+            )
+        }
     } else if abbreviated {
         (
             ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"],
@@ -2767,7 +2881,7 @@ fn weekday_names(locale: &str, abbreviated: bool) -> ([&'static str; 7], [&'stat
 
 fn weekday_from_name(text: &str) -> Option<i64> {
     let lower = normalized_name(text);
-    for locale in ["en_US", "de_DE", "fr_FR"] {
+    for locale in ["en_US", "de_DE", "fr_FR", "es_ES", "it_IT", "pt_BR", "nl_NL"] {
         let (full, abbreviated) = weekday_names(locale, false);
         for names in [&full, &abbreviated] {
             for (index, name) in names.iter().enumerate() {
@@ -2782,7 +2896,7 @@ fn weekday_from_name(text: &str) -> Option<i64> {
 
 fn month_from_name(text: &str) -> Option<i64> {
     let lower = normalized_name(text);
-    for locale in ["en_US", "de_DE", "fr_FR"] {
+    for locale in ["en_US", "de_DE", "fr_FR", "es_ES", "it_IT", "pt_BR", "nl_NL"] {
         let (full, abbreviated) = month_names(locale, false);
         for names in [&full, &abbreviated] {
             for (index, name) in names.iter().enumerate() {
