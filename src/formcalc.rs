@@ -3575,6 +3575,11 @@ mod tests {
             .unwrap(),
             "17:14:15"
         );
+        assert_eq!(
+            run(r#"Parse("KK:MM", "24:05")"#, "form1.Total").unwrap(),
+            "00:05:00"
+        );
+        assert_eq!(run(r#"Parse("KK:MM", "25:05")"#, "form1.Total").unwrap(), "");
     }
 
     #[test]

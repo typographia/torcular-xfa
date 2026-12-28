@@ -3501,10 +3501,13 @@ fn parse_time_pattern(source: &str, pattern: &str) -> Option<(i64, i64, i64, i64
         match first {
             'H' | 'K' => {
                 let value = read_digits(&mut cursor, 1, 2)?;
-                if !(0..=23).contains(&value) {
+                if value == 24 && first == 'K' {
+                    hour = 0;
+                } else if (0..=23).contains(&value) {
+                    hour = value;
+                } else {
                     return None;
                 }
-                hour = value;
                 seen_hour = true;
             }
             'h' | 'k' => {
