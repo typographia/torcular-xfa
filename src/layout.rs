@@ -1346,6 +1346,9 @@ struct PendingRepeat {
     /// Flow geometry of the subform: x and width are reused, y is the first
     /// page's start (continuation pages restart at the content area top).
     pos: Tr,
+    /// Left edge of the column the fragment started in.  A continuation in
+    /// another column keeps the instance offset relative to that column.
+    column_x: f64,
     instances: Vec<XfaDatasetNode>,
     /// Total instances to place (data count or an occur bound), which can be
     /// larger than the data nodes when occur min pads blank instances.
@@ -1364,6 +1367,8 @@ struct PendingFragment {
     /// Instance flow geometry: x and width are reused, y is unused (the
     /// continuation restarts at the content area top).
     pos: Tr,
+    /// Left edge of the column the instance started in.
+    column_x: f64,
     /// Data node the instance binds to, so its children keep their values.
     data: Option<crate::XfaDatasetNode>,
     /// Index of the first direct flow child not placed yet.
@@ -1683,10 +1688,9 @@ impl<'a> Builder<'a> {
             // column is full does the flow move to the next page.  A single
             // column keeps the original page-area geometry.
             let columns = self.column_flow(body, flow).unwrap_or_else(|| vec![flow]);
-            // A table splits at row boundaries only in a single-column flow;
-            // the multi-column path keeps the old "skip a table that does not
-            // fit" behaviour.
-            let split_table = columns.len() == 1;
+            // Tables and repeated instances split inside a column just as they
+            // do in a single-column page flow.
+            let split_table = true;
             let mut column = 0usize;
             // Whether this column already holds content (body child or a
             // table fragment).  A child that does not fit then moves to the
@@ -2667,7 +2671,7 @@ impl<'a> Builder<'a> {
                 instances.get(index).cloned(),
                 0,
                 limit,
-                pos.y <= area.y + 1e-6,
+                y <= area.y + 1e-6,
                 Some(index),
             );
             y = cursor;
@@ -2681,6 +2685,7 @@ impl<'a> Builder<'a> {
                     subform: subform.clone(),
                     path: fragment_path,
                     pos,
+                    column_x: area.x,
                     data: instances.get(index - 1).cloned(),
                     next_child,
                 });
@@ -2717,6 +2722,7 @@ impl<'a> Builder<'a> {
                 subform: subform.clone(),
                 path: self.path.clone(),
                 pos,
+                column_x: area.x,
                 instances,
                 count,
                 next: index,
@@ -2863,6 +2869,7 @@ impl<'a> Builder<'a> {
         let (y, next_child) = self.place_instance_slice(
             &pending.subform,
             Tr {
+                x: area.x + (pending.pos.x - pending.column_x),
                 y: start_y,
                 ..pending.pos
             },
@@ -2899,6 +2906,10 @@ impl<'a> Builder<'a> {
             let limit = area.y + area.h;
             let mut y = start_y;
             let mut placed = 0usize;
+            let pos = Tr {
+                x: area.x + (pending.pos.x - pending.column_x),
+                ..pending.pos
+            };
             while pending.next < pending.count {
                 if y + pending.pitch <= limit + 1e-6 {
                     let next_index = pending.next;
@@ -2907,7 +2918,7 @@ impl<'a> Builder<'a> {
                         Tr {
                             y,
                             h: pending.pitch,
-                            ..pending.pos
+                            ..pos
                         },
                         pending.instances.get(next_index).cloned(),
                         next_index,
@@ -2923,7 +2934,7 @@ impl<'a> Builder<'a> {
                     let instance = pending.instances.get(next_index).cloned();
                     let (cursor, next_child) = self.place_instance_slice(
                         &pending.subform,
-                        Tr { y, ..pending.pos },
+                        Tr { y, ..pos },
                         instance.clone(),
                         0,
                         limit,
@@ -2942,6 +2953,7 @@ impl<'a> Builder<'a> {
                             subform: pending.subform.clone(),
                             path: fragment_path,
                             pos: pending.pos,
+                            column_x: pending.column_x,
                             data: instance,
                             next_child,
                         });
@@ -2964,7 +2976,7 @@ impl<'a> Builder<'a> {
                         Tr {
                             y: area.y,
                             h: pending.pitch,
-                            ..pending.pos
+                            ..pos
                         },
                         pending.instances.get(next_index).cloned(),
                         next_index,
@@ -9643,6 +9655,106 @@ mod tests {
         // Page furniture repeats on both pages.
         assert!(item_texts(&pages[0]).contains(&"F"));
         assert!(item_texts(&pages[1]).contains(&"F"));
+    }
+
+    #[test]
+    fn table_splits_between_columns_at_row_boundaries() {
+        // Two 100pt columns, a ten-row 20pt table with a 100pt total width:
+        // rows 1..5 fill column 1 and rows 6..10 continue at the top of
+        // column 2 instead of moving whole to page 2.
+        let rows: String = (1..=10).map(|index| table_row(index, "20pt")).collect();
+        let body = format!(
+            r#"<subform name="Table" layout="table" columnWidths="40pt 60pt">{rows}</subform>"#
+        );
+        let template = column_template(200.0, 100.0, 2, "100pt 100pt", "", &body);
+        let form = form(&template);
+        let pages = layout_pages(&form).unwrap();
+        assert_eq!(pages.len(), 1, "the table splits across the two columns");
+        let a1 = cell_box(&pages[0], "A1");
+        let b1 = cell_box(&pages[0], "B1");
+        let a6 = cell_box(&pages[0], "A6");
+        let b6 = cell_box(&pages[0], "B6");
+        assert!((a1.left - 0.0).abs() < 0.01);
+        assert!((b1.left - 40.0).abs() < 0.01);
+        assert!((top_from_page(&pages[0], a1) - 0.0).abs() < 0.01);
+        assert!((a6.left - 100.0).abs() < 0.01, "A6 in column 2");
+        assert!((b6.left - 140.0).abs() < 0.01, "B6 in column 2");
+        assert!((top_from_page(&pages[0], a6) - 0.0).abs() < 0.01);
+        assert!((top_from_page(&pages[0], cell_box(&pages[0], "A5")) - 80.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn repeated_instance_splits_between_columns_at_child_boundaries() {
+        // One repeated instance of five 30pt fields in two 100pt columns:
+        // three fields fill column 1 and the remaining two restart at the top
+        // of column 2 with the instance width.
+        let fields: String = ["A", "B", "C", "D", "E"]
+            .iter()
+            .map(|name| {
+                format!(
+                    r#"<field name="{name}" w="80pt" h="30pt">
+                         <ui><textEdit><border><edge/></border></textEdit></ui>
+                         <font typeface="Myriad Pro"/><margin/><para vAlign="middle"/>
+                       </field>"#
+                )
+            })
+            .collect();
+        let body = format!(r#"<subform name="Items" layout="tb"><occur max="-1"/>{fields}</subform>"#);
+        let template = column_template(200.0, 100.0, 2, "100pt 100pt", "", &body);
+        let datasets = r#"<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"><xfa:data><form1>
+            <Items><A>a</A><B>b</B><C>c</C><D>d</D><E>e</E></Items>
+          </form1></xfa:data></xfa:datasets>"#;
+        let form = form_with_datasets(&template, datasets);
+        let pages = layout_pages_with_options(&form, &ApproxMeasure, true, false, false).unwrap();
+        assert_eq!(pages.len(), 1, "the instance splits across the columns");
+        let texts: Vec<String> = item_texts(&pages[0])
+            .into_iter()
+            .filter(|text| *text != "F")
+            .map(str::to_string)
+            .collect();
+        assert_eq!(texts, vec!["a", "b", "c", "d", "e"]);
+        let a = split_boxes(&pages[0], "A");
+        let c = split_boxes(&pages[0], "C");
+        let d = split_boxes(&pages[0], "D");
+        let e = split_boxes(&pages[0], "E");
+        assert!((a[0].left - 0.0).abs() < 0.01);
+        assert!((top_from_page(&pages[0], a[0]) - 0.0).abs() < 0.01);
+        assert!((top_from_page(&pages[0], c[0]) - 60.0).abs() < 0.01);
+        assert!((d[0].left - 100.0).abs() < 0.01);
+        assert!((top_from_page(&pages[0], d[0]) - 0.0).abs() < 0.01);
+        assert!((e[0].left - 100.0).abs() < 0.01);
+        assert!((top_from_page(&pages[0], e[0]) - 30.0).abs() < 0.01);
+        assert!((d[0].width() - 80.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn repeated_instances_continue_in_the_next_column() {
+        // Three 40pt instances fill the first 100pt column with two and the
+        // third starts at the top of column 2 with the instance x offset
+        // relative to that column.
+        let body = r#"<subform name="Items" layout="tb" h="40pt">
+            <occur max="-1"/>
+            <draw name="D" w="80pt" h="40pt"><border><edge/></border><value><text>V</text></value></draw>
+          </subform>"#;
+        let template = column_template(200.0, 100.0, 2, "100pt 100pt", "", body);
+        let datasets = r#"<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"><xfa:data><form1>
+            <Items><D>x1</D></Items><Items><D>x2</D></Items><Items><D>x3</D></Items>
+          </form1></xfa:data></xfa:datasets>"#;
+        let form = form_with_datasets(&template, datasets);
+        let pages = layout_pages_with_options(&form, &ApproxMeasure, true, false, false).unwrap();
+        assert_eq!(pages.len(), 1);
+        let boxes = split_boxes(&pages[0], "D");
+        assert_eq!(boxes.len(), 3);
+        assert!((boxes[0].left - 0.0).abs() < 0.01);
+        assert!((top_from_page(&pages[0], boxes[0]) - 0.0).abs() < 0.01);
+        assert!((boxes[1].left - 0.0).abs() < 0.01);
+        assert!((top_from_page(&pages[0], boxes[1]) - 40.0).abs() < 0.01);
+        assert!(
+            (boxes[2].left - 100.0).abs() < 0.01,
+            "third instance in column 2: {:?}",
+            boxes
+        );
+        assert!((top_from_page(&pages[0], boxes[2]) - 0.0).abs() < 0.01);
     }
 
     #[test]
