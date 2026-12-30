@@ -1060,6 +1060,16 @@ fn tab_align_word(token: &str) -> Option<TabAlign> {
     }
 }
 
+/// Byte offset of the decimal separator that anchors a decimal-aligned tab
+/// piece: the ASCII point plus the fullwidth/small full stops and Arabic
+/// decimal separator used by CJK and RTL numeric text.
+fn decimal_separator_offset(piece: &str) -> Option<usize> {
+    piece
+        .char_indices()
+        .find(|(_, ch)| matches!(ch, '.' | '．' | '﹒' | '٫'))
+        .map(|(index, _)| index)
+}
+
 /// Parse a tabStops attribute.  A measurement takes the alignment word that
 /// precedes it (left when none does) or a trailing l/r/c/d letter such as
 /// `36ptl`; other tokens are ignored.
@@ -4106,9 +4116,9 @@ impl<'a> Builder<'a> {
 
     /// Left edge of the piece that follows a tab stop.  The stop anchors the
     /// piece: left starts on it, right ends on it, center straddles it, and
-    /// decimal puts the first '.' on it (pdfium sums the widths before the dot
-    /// in cxfa_textlayout.cpp DoTabstops).  A piece wider than the gap never
-    /// moves left past the current pen, matching pdfium's
+    /// decimal puts the first decimal separator on it (pdfium sums the widths
+    /// before the dot in cxfa_textlayout.cpp DoTabstops).  A piece wider than
+    /// the gap never moves left past the current pen, matching pdfium's
     /// `left_ = min(fLeft, tab_width_)` clamp.
     fn tab_piece_x(
         &self,
@@ -4123,7 +4133,7 @@ impl<'a> Builder<'a> {
             TabAlign::Left => stop,
             TabAlign::Right => stop - width,
             TabAlign::Center => stop - width / 2.0,
-            TabAlign::Decimal => match piece.find('.') {
+            TabAlign::Decimal => match decimal_separator_offset(piece) {
                 Some(dot) => stop - self.measure.width(&piece[..dot], font),
                 None => stop - width,
             },
@@ -8024,6 +8034,27 @@ mod tests {
         assert_eq!(run.tabs[1].1, "12.3");
         // The prefix is two characters wide, so dot_offset = dx + 20 = 100.
         assert!((dx + 20.0 - 100.0).abs() < 1e-9, "{:?}", run.tabs);
+    }
+
+    #[test]
+    fn decimal_tab_stop_accepts_non_ascii_decimal_separators() {
+        // Fullwidth/small full stops and the Arabic decimal separator anchor
+        // decimal alignment like ASCII '.', putting the separator on the stop.
+        // "12" is 20pt under ApproxMeasure at 20pt, so each piece starts at 80.
+        for separator in ['．', '﹒', '٫'] {
+            let text = format!("A\t12{separator}3");
+            let body = tabbed_draw("Tab", "20pt", r#"<para tabStops="decimal 100pt"/>"#, &text);
+            let page = layout(&form(&page_template(&body))).unwrap();
+            let run = text_item(&page, "Tab");
+            let dx = run.tabs[1].0;
+            assert!((dx - 80.0).abs() < 1e-9, "{separator}: {:?}", run.tabs);
+            assert_eq!(run.tabs[1].1, text.split('\t').nth(1).unwrap());
+            assert!(
+                (dx + 20.0 - 100.0).abs() < 1e-9,
+                "{separator}: {:?}",
+                run.tabs
+            );
+        }
     }
 
     #[test]
