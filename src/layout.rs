@@ -1351,6 +1351,7 @@ struct PendingRepeat {
     /// Left edge of the column the fragment started in.  A continuation in
     /// another column keeps the instance offset relative to that column.
     column_x: f64,
+    y_offset: f64,
     instances: Vec<XfaDatasetNode>,
     /// Total instances to place (data count or an occur bound), which can be
     /// larger than the data nodes when occur min pads blank instances.
@@ -1371,6 +1372,7 @@ struct PendingFragment {
     pos: Tr,
     /// Left edge of the column the instance started in.
     column_x: f64,
+    y_offset: f64,
     /// Data node the instance binds to, so its children keep their values.
     data: Option<crate::XfaDatasetNode>,
     /// Index of the first direct flow child not placed yet.
@@ -2027,8 +2029,15 @@ impl<'a> Builder<'a> {
                     // Only the body flow paginates a repeated subform, and
                     // only when the instance stack follows the flow (an
                     // explicit y is an absolute placement, kept atomic).
-                    let (next, bottom) = if paginate_repeat && explicit_y.is_none() {
-                        self.walk_repeated_paged(child, pos, area, occur, split_flow)
+                    let (next, bottom) = if paginate_repeat {
+                        self.walk_repeated_paged(
+                            child,
+                            pos,
+                            area,
+                            occur,
+                            split_flow,
+                            explicit_y.unwrap_or(0.0),
+                        )
                     } else {
                         let total = self.walk_repeated(child, pos, area, occur);
                         (y + total, y + total)
@@ -2623,6 +2632,7 @@ impl<'a> Builder<'a> {
         area: Tr,
         occur: Occur,
         split: bool,
+        y_offset: f64,
     ) -> (f64, f64) {
         let name = subform.attr("name").unwrap_or("subform").to_string();
         let instances: Vec<crate::XfaDatasetNode> = self
@@ -2688,6 +2698,7 @@ impl<'a> Builder<'a> {
                     path: fragment_path,
                     pos,
                     column_x: area.x,
+                    y_offset,
                     data: instances.get(index - 1).cloned(),
                     next_child,
                 });
@@ -2725,6 +2736,7 @@ impl<'a> Builder<'a> {
                 path: self.path.clone(),
                 pos,
                 column_x: area.x,
+                y_offset,
                 instances,
                 count,
                 next: index,
@@ -2868,6 +2880,11 @@ impl<'a> Builder<'a> {
         let saved_path = std::mem::replace(&mut self.path, pending.path.clone());
         let limit = area.y + area.h;
         let total = flow_children(&pending.subform).len();
+        let start_y = if pending.y_offset > 0.0 {
+            area.y + pending.y_offset
+        } else {
+            start_y
+        };
         let (y, next_child) = self.place_instance_slice(
             &pending.subform,
             Tr {
@@ -2906,7 +2923,11 @@ impl<'a> Builder<'a> {
         let saved_path = std::mem::replace(&mut self.path, pending.path.clone());
         let result = (|| {
             let limit = area.y + area.h;
-            let mut y = start_y;
+            let mut y = if pending.y_offset > 0.0 {
+                area.y + pending.y_offset
+            } else {
+                start_y
+            };
             let mut placed = 0usize;
             let pos = Tr {
                 x: area.x + (pending.pos.x - pending.column_x),
@@ -2956,6 +2977,7 @@ impl<'a> Builder<'a> {
                             path: fragment_path,
                             pos: pending.pos,
                             column_x: pending.column_x,
+                            y_offset: pending.y_offset,
                             data: instance,
                             next_child,
                         });
@@ -9837,6 +9859,32 @@ mod tests {
         assert!((e[0].left - 100.0).abs() < 0.01);
         assert!((top_from_page(&pages[0], e[0]) - 30.0).abs() < 0.01);
         assert!((d[0].width() - 80.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn absolute_repeated_instances_paginate_and_keep_their_offset() {
+        let body = r#"<subform name="Items" layout="tb" x="10pt" y="10pt" h="20pt">
+            <occur max="-1"/>
+            <draw name="D" w="80pt" h="20pt"><border><edge/></border><value><text>V</text></value></draw>
+          </subform>"#;
+        let template = column_template(200.0, 100.0, 1, "", "", body);
+        let datasets = r#"<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"><xfa:data><form1>
+            <Items><D>x1</D></Items><Items><D>x2</D></Items><Items><D>x3</D></Items>
+            <Items><D>x4</D></Items><Items><D>x5</D></Items>
+          </form1></xfa:data></xfa:datasets>"#;
+        let form = form_with_datasets(&template, datasets);
+        let pages = layout_pages_with_options(&form, &ApproxMeasure, true, false, false).unwrap();
+        assert_eq!(pages.len(), 2, "the fifth absolute instance moves to page 2");
+        let first = split_boxes(&pages[0], "D");
+        let second = split_boxes(&pages[1], "D");
+        assert_eq!(first.len(), 4);
+        assert_eq!(second.len(), 1);
+        for (index, box_) in first.iter().enumerate() {
+            assert!((box_.left - 10.0).abs() < 0.01);
+            assert!((top_from_page(&pages[0], *box_) - (10.0 + index as f64 * 20.0)).abs() < 0.01);
+        }
+        assert!((second[0].left - 10.0).abs() < 0.01);
+        assert!((top_from_page(&pages[1], second[0]) - 10.0).abs() < 0.01);
     }
 
     #[test]
