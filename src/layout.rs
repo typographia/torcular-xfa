@@ -1333,6 +1333,8 @@ struct PendingTable {
     columns: Vec<f64>,
     scope: Option<XfaDatasetNode>,
     path: Vec<PathSegment>,
+    leader: Option<TableRowPlan>,
+    leader_height: f64,
 }
 
 /// The tail of a repeated subform that continues on the next page.  Each
@@ -3218,7 +3220,19 @@ impl<'a> Builder<'a> {
             return 0.0;
         }
 
+        let leader_name = table
+            .child("overflow")
+            .and_then(|overflow| overflow.attr("leader"))
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+        let leader_index = leader_name.and_then(|name| {
+            planned
+                .iter()
+                .position(|plan| plan.row.attr("name") == Some(name))
+        });
+        let leader = leader_index.map(|index| planned[index].clone());
         let heights = self.table_row_heights(&table_name, &planned);
+        let leader_height = leader_index.map(|index| heights[index]).unwrap_or(0.0);
         let total: f64 = heights.iter().sum();
         if !split {
             if total > area.h + 0.001 {
@@ -3266,6 +3280,8 @@ impl<'a> Builder<'a> {
                     columns,
                     scope: self.data_scope.clone(),
                     path: self.path.clone(),
+                    leader,
+                    leader_height,
                 });
             }
             return height;
@@ -3293,6 +3309,8 @@ impl<'a> Builder<'a> {
                 columns,
                 scope: self.data_scope.clone(),
                 path: self.path.clone(),
+                leader,
+                leader_height,
             });
         }
         if placed == 0 {
@@ -3416,14 +3434,36 @@ impl<'a> Builder<'a> {
         let saved_scope = std::mem::replace(&mut self.data_scope, pending.scope.clone());
         let result = (|| {
             let heights = self.table_row_heights(&pending.table_name, &pending.rows);
+            let leader_height = if pending.leader.is_some() {
+                pending.leader_height
+            } else {
+                0.0
+            };
+            let available = (area.h - leader_height).max(0.0);
             let mut placed = 0usize;
             let mut used = 0.0;
-            while placed < pending.rows.len()
-                && used + heights[placed] <= area.h + 0.001
-            {
+            while placed < pending.rows.len() && used + heights[placed] <= available + 0.001 {
                 used += heights[placed];
                 placed += 1;
             }
+            if let Some(leader) = &pending.leader {
+                let leader = leader.clone();
+                self.place_table_row(
+                    &pending.table_name,
+                    &leader,
+                    0,
+                    &[leader_height],
+                    &pending.columns,
+                    area,
+                    area.y,
+                    leader_height,
+                );
+            }
+            let rows_area = Tr {
+                y: area.y + leader_height,
+                h: available,
+                ..area
+            };
             let y;
             if placed == 0 && !pending.rows.is_empty() {
                 let height = heights[0];
@@ -3431,7 +3471,7 @@ impl<'a> Builder<'a> {
                     "{}: row \"{}\" is {height:.2}pt tall, taller than the {:.2}pt content area; placed without splitting",
                     pending.table_name,
                     pending.rows[0].row.attr("name").unwrap_or(""),
-                    area.h
+                    available
                 ));
                 self.place_table_row(
                     &pending.table_name,
@@ -3439,11 +3479,11 @@ impl<'a> Builder<'a> {
                     0,
                     &heights[..1],
                     &pending.columns,
-                    area,
-                    area.y,
+                    rows_area,
+                    rows_area.y,
                     height,
                 );
-                y = area.y + height;
+                y = rows_area.y + height;
                 placed = 1;
             } else {
                 if placed > 0 {
@@ -3453,10 +3493,10 @@ impl<'a> Builder<'a> {
                         0,
                         &heights[..placed],
                         &pending.columns,
-                        area,
+                        rows_area,
                     );
                 }
-                y = area.y + used;
+                y = rows_area.y + used;
             }
             pending.rows.drain(..placed);
             let done = pending.rows.is_empty();
@@ -7512,6 +7552,37 @@ mod tests {
         assert!((top_from_page(&pages[1], repeat_boxes(&pages[1])[0]) - 0.0).abs() < 0.01);
     }
 
+    #[test]
+    fn nested_repeats_bind_each_parent_instance() {
+        let template = r#"<subform name="Items" layout="tb" h="60pt">
+            <occur max="-1"/>
+            <subform name="Subs" layout="tb" h="20pt">
+              <occur max="-1"/>
+              <field name="D" w="180pt" h="20pt">
+                <ui><textEdit><border><edge/></border></textEdit></ui>
+                <font size="10pt"/><value><text>placeholder</text></value>
+              </field>
+            </subform>
+          </subform>"#;
+        let datasets = r#"<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"><xfa:data><form1>
+            <Items><Subs><D>a1</D></Subs><Subs><D>a2</D></Subs></Items>
+            <Items><Subs><D>b1</D></Subs><Subs><D>b2</D></Subs></Items>
+          </form1></xfa:data></xfa:datasets>"#;
+        let form = form_with_datasets(
+            &paginated_template(200.0, &simple_area("Page1", None), template, ""),
+            datasets,
+        );
+        let pages = layout_pages_with_options(&form, &ApproxMeasure, true, false, false).unwrap();
+        assert_eq!(pages.len(), 1);
+        assert_eq!(item_texts(&pages[0]), vec!["a1", "a2", "b1", "b2"]);
+        let boxes = split_boxes(&pages[0], "D");
+        assert_eq!(boxes.len(), 4);
+        assert!((top_from_page(&pages[0], boxes[0]) - 0.0).abs() < 0.01);
+        assert!((top_from_page(&pages[0], boxes[1]) - 20.0).abs() < 0.01);
+        assert!((top_from_page(&pages[0], boxes[2]) - 60.0).abs() < 0.01);
+        assert!((top_from_page(&pages[0], boxes[3]) - 80.0).abs() < 0.01);
+    }
+
     /// One 30pt field row of a repeated instance fixture.
     fn split_field(name: &str, h: &str) -> String {
         format!(
@@ -7654,6 +7725,47 @@ mod tests {
                  <draw name="B{index}" h="{height}"><border><edge/></border><value><text>B{index}</text></value></draw>
                </subform>"#
         )
+    }
+
+    #[test]
+    fn table_repeats_its_overflow_leader_row_on_each_page() {
+        let rows: String = (1..=8).map(|index| table_row(index, "20pt")).collect();
+        let header = r#"<subform name="HeaderRow" layout="row">
+            <draw name="H1" h="20pt"><border><edge/></border><value><text>H1</text></value></draw>
+            <draw name="H2" h="20pt"><border><edge/></border><value><text>H2</text></value></draw>
+          </subform>"#;
+        let body = format!(
+            r#"<subform name="Table" layout="table" columnWidths="40pt 60pt">{header}{rows}
+               <overflow leader="HeaderRow"/>
+             </subform>"#
+        );
+        let form = form(&paginated_template(
+            100.0,
+            &simple_area("Page1", None),
+            &body,
+            "",
+        ));
+        let pages = layout_pages(&form).unwrap();
+        assert_eq!(pages.len(), 2);
+        let names = |page: &XfaLayoutPage| -> Vec<String> {
+            page.items
+                .iter()
+                .filter(|item| item.kind == XfaItemKind::Text)
+                .map(|item| item.name.clone())
+                .collect()
+        };
+        assert_eq!(
+            names(&pages[0]),
+            vec!["H1", "H2", "A1", "B1", "A2", "B2", "A3", "B3", "A4", "B4"]
+        );
+        assert_eq!(
+            names(&pages[1]),
+            vec!["H1", "H2", "A5", "B5", "A6", "B6", "A7", "B7", "A8", "B8"]
+        );
+        let header2 = cell_box(&pages[1], "H1");
+        let first2 = cell_box(&pages[1], "A5");
+        assert!((header2.top - pages[1].height).abs() < 0.01);
+        assert!((first2.top - (pages[1].height - 20.0)).abs() < 0.01);
     }
 
     #[test]
